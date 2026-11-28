@@ -321,7 +321,7 @@ impl ResourceDesc {
             && match self.storage() {
                 Storage::RowMajor => true,
                 Storage::Tiled(mode) => mode.tile_bytes() <= SMALL_ALIGNMENT,
-                Storage::Unsupported(_) => false,
+                Storage::Unsupported(mode) => (swizzle::SW_256B_S..=7).contains(&mode),
             };
         let alignment = if self.sample_count > 1 {
             MSAA_ALIGNMENT
