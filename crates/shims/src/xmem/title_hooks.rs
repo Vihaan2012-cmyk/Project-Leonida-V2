@@ -26,7 +26,7 @@
 
 use std::cell::Cell;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use xbox_d3d12::heap::{HeapAllocator, Hooked};
 
@@ -47,14 +47,35 @@ pub(super) struct TitleHooks {
     pub(super) free: Option<FreeHook>,
 }
 
-/// The hooks of the loaded title, read from its table on every call because the title owns the table.
+/// The image whose export directory was searched, and where the table was found; 0 for none yet.
+static FOUND_BASE: AtomicUsize = AtomicUsize::new(0);
+static FOUND_TABLE: AtomicUsize = AtomicUsize::new(0);
+
+/// Forgets the table found for the main module; `set_main_module` calls it, as the next module has its own.
+pub(crate) fn forget_table() {
+    FOUND_BASE.store(0, Ordering::Release);
+}
+
+/// The table of the main module: the export directory is searched once per image, not on every allocation.
+fn table_of(base: usize) -> Option<usize> {
+    if FOUND_BASE.load(Ordering::Acquire) == base {
+        return Some(FOUND_TABLE.load(Ordering::Relaxed));
+    }
+    // SAFETY: `set_main_module` was given the base of a loaded image whose headers and sections stay mapped.
+    let table = unsafe { export_address(base, EXPORT_NAME)? };
+    FOUND_TABLE.store(table, Ordering::Relaxed);
+    FOUND_BASE.store(base, Ordering::Release);
+    Some(table)
+}
+
+/// The hooks of the loaded title; the table's address is found once, its entries are read on every call
+/// because the title owns the table.
 pub(super) fn current() -> Option<TitleHooks> {
     let base = main_module();
     if base == 0 {
         return None;
     }
-    // SAFETY: `set_main_module` was given the base of a loaded image whose headers and sections stay mapped.
-    let table = unsafe { export_address(base, EXPORT_NAME)? };
+    let table = table_of(base)?;
     // SAFETY: the table is two pointers inside the image, found through its export directory.
     let (alloc, free) = unsafe {
         (

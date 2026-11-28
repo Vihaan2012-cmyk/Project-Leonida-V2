@@ -6,6 +6,7 @@
 
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::Shim;
 
@@ -57,14 +58,15 @@ pub(crate) const HR_DISK_FULL: i32 = 0x8007_0070_u32 as i32;
 struct Paths {
     game_dir: Option<PathBuf>,
     output_dir: Option<PathBuf>,
-    main_module: usize,
     main_path: Option<PathBuf>,
 }
+
+/// `main_module` again, readable without the lock: every allocation asks.
+static MAIN_MODULE: AtomicUsize = AtomicUsize::new(0);
 
 static PATHS: Mutex<Paths> = Mutex::new(Paths {
     game_dir: None,
     output_dir: None,
-    main_module: 0,
     main_path: None,
 });
 
@@ -80,9 +82,9 @@ pub fn configure(game_dir: Option<PathBuf>, output_dir: PathBuf) {
 
 /// The image the program runs from, so `GetModuleHandle(NULL)` names it and not Leonida's own executable.
 pub fn set_main_module(base: usize) {
-    if let Ok(mut paths) = PATHS.lock() {
-        paths.main_module = base;
-    }
+    MAIN_MODULE.store(base, Ordering::Release);
+    #[cfg(windows)]
+    crate::xmem::forget_hook_table();
 }
 
 /// Where the game's executable lies, which `GetModuleFileName` reports for it instead of Leonida's own.
@@ -97,7 +99,7 @@ pub(crate) fn main_path() -> Option<PathBuf> {
 }
 
 pub(crate) fn main_module() -> usize {
-    PATHS.lock().map(|p| p.main_module).unwrap_or(0)
+    MAIN_MODULE.load(Ordering::Acquire)
 }
 
 pub(crate) fn game_dir() -> Option<PathBuf> {
