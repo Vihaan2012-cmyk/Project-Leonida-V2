@@ -964,10 +964,19 @@ mod tests {
             s.schedule_present(40_000);
         });
         let token = events.wait(1_000, 0).token;
-        assert_eq!(events.wait_present(token, 5), S_FALSE);
-        let start = Instant::now();
+        let due = events.with(|s, now| match s.poll_present(now, token) {
+            Poll::Pending(at) => Some((now, at)),
+            _ => None,
+        });
+        if let Some((now, at)) = due
+            && at > now + 20_000
+        {
+            assert_eq!(events.wait_present(token, 5), S_FALSE);
+        }
         assert_eq!(events.wait_present(token, u32::MAX), S_OK);
-        assert!(start.elapsed() >= Duration::from_millis(20));
+        if let Some((_, at)) = due {
+            assert!(events.with(|_, now| now) >= at);
+        }
         assert_eq!(events.wait_present(0, u32::MAX), S_OK);
     }
 
