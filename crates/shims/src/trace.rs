@@ -70,6 +70,16 @@ pub fn calling_site() -> Option<usize> {
 }
 
 static NOTES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// When each note was made, in seconds since the first trace or note.
+static NOTE_TIMES: Mutex<Vec<f32>> = Mutex::new(Vec::new());
+static STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+fn seconds() -> f32 {
+    STARTED
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_secs_f32()
+}
 
 /// Call counts for one image's imports. The counters live as long as the process: generated code points at
 /// them.
@@ -87,6 +97,7 @@ impl Default for Trace {
 
 impl Trace {
     pub fn new() -> Trace {
+        seconds();
         let counters: Vec<AtomicU64> = (0..CAPACITY).map(|_| AtomicU64::new(0)).collect();
         Trace {
             counters: Box::leak(counters.into_boxed_slice()),
@@ -154,7 +165,7 @@ impl Trace {
         std::fs::write(folder.join("imports.txt"), self.report())?;
         std::fs::write(folder.join("files.txt"), files().join("\n"))?;
         std::fs::write(folder.join("summary.txt"), summary_text())?;
-        std::fs::write(folder.join("notes.txt"), notes().join("\n"))
+        std::fs::write(folder.join("notes.txt"), timed_notes())
     }
 }
 
@@ -228,7 +239,27 @@ pub fn files() -> Vec<String> {
 pub fn note(text: String) {
     if let Ok(mut notes) = NOTES.lock() {
         notes.push(text);
+        if let Ok(mut times) = NOTE_TIMES.lock() {
+            times.push(seconds());
+        }
     }
+}
+
+/// The notes, each after the seconds into the run it was made at.
+fn timed_notes() -> String {
+    let notes = notes();
+    let times = NOTE_TIMES.lock().map(|t| t.clone()).unwrap_or_default();
+    let mut text = String::new();
+    for (i, note) in notes.iter().enumerate() {
+        if i > 0 {
+            text.push('\n');
+        }
+        match times.get(i) {
+            Some(at) => text.push_str(&format!("[{at:7.1}] {note}")),
+            None => text.push_str(note),
+        }
+    }
+    text
 }
 
 pub fn notes() -> Vec<String> {
