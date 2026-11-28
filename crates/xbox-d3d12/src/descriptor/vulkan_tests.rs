@@ -215,3 +215,19 @@ fn a_depth_stencil_texture_is_sampled_through_its_planes() {
     assert!(view_format(fmt(dxgi::R32G8X24_TYPELESS), 56).is_none());
     assert_eq!(from_gfx10(5).unwrap().kind, Kind::Color);
 }
+
+#[test]
+fn an_alpha_only_texture_reads_its_one_channel_as_alpha() {
+    let a8 = fmt(dxgi::A8_UNORM);
+    assert_eq!(a8.vulkan, vk::Format::R8_UNORM);
+    let mapping = components([SELECT_ZERO, SELECT_ZERO, SELECT_ZERO, SELECT_X], a8);
+    assert_eq!(
+        mapping,
+        [
+            vk::ComponentSwizzle::ZERO,
+            vk::ComponentSwizzle::ZERO,
+            vk::ComponentSwizzle::ZERO,
+            vk::ComponentSwizzle::R
+        ]
+    );
+}

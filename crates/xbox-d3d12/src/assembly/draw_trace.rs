@@ -56,7 +56,7 @@ pub(crate) fn user_data(key: &[u8; 32], sgprs: &[u32; 32]) {
                 let words: [u32; 8] = words.try_into().expect("eight words");
                 if let Some(image) = crate::descriptor::gfx10::decode_image(&words) {
                     text.push_str(&format!(
-                        "; s{index}+{:#x} -> image {:#x} {}x{} format {} tile mode {} mips {} layers {}",
+                        "; s{index}+{:#x} -> image {:#x} {}x{} format {} tile mode {} mips {} layers {} select {:?}",
                         slot * 32,
                         image.address,
                         image.width,
@@ -64,7 +64,8 @@ pub(crate) fn user_data(key: &[u8; 32], sgprs: &[u32; 32]) {
                         image.format,
                         crate::descriptor::gfx10::tile_mode(&words),
                         image.resource_mips,
-                        image.layer_count
+                        image.layer_count,
+                        image.swizzle
                     ));
                 } else if slot > 0 {
                     let base = u64::from(words[0]) | (u64::from(words[1] & 0xFFFF) << 32);

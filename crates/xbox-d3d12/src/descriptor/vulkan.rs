@@ -5,7 +5,7 @@ use ash::vk;
 use super::format::{FORMATS, Format, Kind, format};
 use super::gfx10::{
     self, AddressMode, Border, Compare, Image, ImageType, MipFilter, Reduction, SELECT_ONE,
-    SELECT_W, SELECT_X, Sampler, Swizzle,
+    SELECT_W, SELECT_X, SELECT_ZERO, Sampler, Swizzle,
 };
 
 /// The Vulkan view of a texture a T# describes.
@@ -66,14 +66,20 @@ fn plane_view(resource: &Format, code: u32) -> Option<&'static Format> {
 }
 
 /// `DST_SEL` as a component mapping: the hardware's channels X to W are the view format's red to alpha as its
-/// channel order says, and a channel the format lacks reads as zero.
+/// channel order says, and a channel the format lacks reads as zero. An alpha-only format is stored in a
+/// one-channel Vulkan format, whose red holds the hardware's X (the glyph atlas of the title's text is one).
 pub fn components(swizzle: Swizzle, view: &Format) -> [vk::ComponentSwizzle; 4] {
+    let channels = if view.dxgi == super::format::dxgi::A8_UNORM {
+        [SELECT_X, SELECT_ZERO, SELECT_ZERO, SELECT_ONE]
+    } else {
+        view.channels
+    };
     swizzle.map(|select| {
         if select == SELECT_ONE {
             return vk::ComponentSwizzle::ONE;
         }
         if (SELECT_X..=SELECT_W).contains(&select)
-            && let Some(i) = view.channels.iter().position(|c| *c == select)
+            && let Some(i) = channels.iter().position(|c| *c == select)
         {
             return [
                 vk::ComponentSwizzle::R,
