@@ -485,3 +485,190 @@ fn the_user_holds_no_network_privilege_and_keeps_the_local_ones() {
         );
     }
 }
+
+// ---- the async layer: every call must leave E_PENDING, on the queue the program gave it ----
+
+const E_PENDING: i32 = 0x8000_000A_u32 as i32;
+
+struct Threading(usize);
+
+impl Threading {
+    fn new() -> Threading {
+        Threading(object("XThreadingImpl"))
+    }
+
+    fn create(&self, work: u32, completion: u32) -> usize {
+        // SAFETY: XTaskQueueCreate(work, completion, &queue).
+        unsafe {
+            let create: unsafe extern "win64" fn(usize, u32, u32, *mut usize) -> i32 =
+                slot(self.0, 12);
+            let mut queue = 0usize;
+            assert_eq!(create(self.0, work, completion, &mut queue), 0);
+            queue
+        }
+    }
+
+    fn dispatch(&self, queue: usize, port: u32, timeout: u32) -> bool {
+        // SAFETY: XTaskQueueDispatch(queue, port, timeout).
+        unsafe {
+            let dispatch: unsafe extern "win64" fn(usize, usize, u32, u32) -> u8 = slot(self.0, 16);
+            dispatch(self.0, queue, port, timeout) != 0
+        }
+    }
+
+    fn status(&self, block: &mut Block, wait: bool) -> i32 {
+        // SAFETY: XAsyncGetStatus(block, wait).
+        unsafe {
+            let status: unsafe extern "win64" fn(usize, *mut Block, u8) -> i32 = slot(self.0, 3);
+            status(self.0, block, u8::from(wait))
+        }
+    }
+
+    fn run(&self, block: &mut Block, work: usize) -> i32 {
+        // SAFETY: XAsyncRun(block, work).
+        unsafe {
+            let run: unsafe extern "win64" fn(usize, *mut Block, usize) -> i32 = slot(self.0, 6);
+            run(self.0, block, work)
+        }
+    }
+
+    fn cancel(&self, block: &mut Block) {
+        // SAFETY: XAsyncCancel(block).
+        unsafe {
+            let cancel: unsafe extern "win64" fn(usize, *mut Block) = slot(self.0, 5);
+            cancel(self.0, block)
+        }
+    }
+
+    fn close(&self, queue: usize) {
+        // SAFETY: XTaskQueueCloseHandle(queue).
+        unsafe {
+            let close: unsafe extern "win64" fn(usize, usize) = slot(self.0, 17);
+            close(self.0, queue)
+        }
+    }
+}
+
+#[test]
+fn waiting_for_a_call_does_not_wait_for_its_completion_callback() {
+    static WORKED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    static CALLED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    unsafe extern "win64" fn work(_: *mut Block) -> i32 {
+        WORKED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        0
+    }
+    unsafe extern "win64" fn called(_: *mut Block) {
+        CALLED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    use std::sync::atomic::Ordering::SeqCst;
+    let threading = Threading::new();
+    // the work runs on a pool, the completion only when the program dispatches it
+    let queue = threading.create(1, 0);
+    let mut block = Block {
+        queue,
+        callback: called as *const () as usize,
+        ..Block::default()
+    };
+    assert_eq!(threading.run(&mut block, work as *const () as usize), 0);
+    assert_eq!(
+        threading.status(&mut block, true),
+        0,
+        "the call is complete before its callback runs"
+    );
+    assert_eq!(WORKED.load(SeqCst), 1);
+    assert_eq!(
+        CALLED.load(SeqCst),
+        0,
+        "the callback waits for the dispatch"
+    );
+    assert!(threading.dispatch(queue, 1, 2000));
+    assert_eq!(CALLED.load(SeqCst), 1);
+    assert!(!threading.dispatch(queue, 1, 0));
+    threading.close(queue);
+}
+
+#[test]
+fn cancelling_a_call_that_has_not_run_completes_it_with_abort_and_skips_its_work() {
+    static WORKED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    static CALLED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    unsafe extern "win64" fn work(_: *mut Block) -> i32 {
+        WORKED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        0
+    }
+    unsafe extern "win64" fn called(_: *mut Block) {
+        CALLED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    use std::sync::atomic::Ordering::SeqCst;
+    let threading = Threading::new();
+    let queue = threading.create(0, 0);
+    let mut block = Block {
+        queue,
+        callback: called as *const () as usize,
+        ..Block::default()
+    };
+    assert_eq!(threading.run(&mut block, work as *const () as usize), 0);
+    assert_eq!(threading.status(&mut block, false), E_PENDING);
+    threading.cancel(&mut block);
+    assert_eq!(threading.status(&mut block, false), ABORT);
+    assert_eq!(threading.status(&mut block, true), ABORT);
+    assert!(
+        threading.dispatch(queue, 0, 2000),
+        "the queued work is drained"
+    );
+    assert_eq!(WORKED.load(SeqCst), 0, "a cancelled call does no work");
+    assert!(threading.dispatch(queue, 1, 2000));
+    assert_eq!(
+        CALLED.load(SeqCst),
+        1,
+        "the callback still tells the program"
+    );
+    assert_eq!(threading.status(&mut block, false), ABORT);
+    threading.cancel(&mut block);
+    threading.close(queue);
+}
+
+#[test]
+fn a_runtime_call_completes_on_every_kind_of_queue_and_calls_back_on_the_completion_port() {
+    static CALLED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    unsafe extern "win64" fn called(_: *mut Block) {
+        CALLED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    use std::sync::atomic::Ordering::SeqCst;
+    let threading = Threading::new();
+    let user = object("XUserImpl");
+    // SAFETY: XUserAddAsync(options, block) and XUserAddResult(block, &user).
+    unsafe {
+        let add: unsafe extern "win64" fn(usize, u32, *mut Block) -> i32 = slot(user, 7);
+        let result: unsafe extern "win64" fn(usize, *mut Block, *mut usize) -> i32 = slot(user, 8);
+        // thread pool, serialized and immediate ports, and a manual completion port
+        for (work, completion) in [(1, 1), (2, 2), (3, 3), (1, 0), (0, 0)] {
+            let queue = threading.create(work, completion);
+            let before = CALLED.load(SeqCst);
+            let mut block = Block {
+                queue,
+                callback: called as *const () as usize,
+                ..Block::default()
+            };
+            assert_eq!(add(user, 1, &mut block), 0, "{work}/{completion}");
+            if work == 0 {
+                assert_eq!(threading.status(&mut block, false), E_PENDING);
+                assert!(threading.dispatch(queue, 0, 2000));
+            }
+            assert_eq!(threading.status(&mut block, true), 0, "{work}/{completion}");
+            if completion == 0 {
+                assert_eq!(CALLED.load(SeqCst), before, "not before the dispatch");
+                assert!(threading.dispatch(queue, 1, 2000));
+            } else {
+                let started = std::time::Instant::now();
+                while CALLED.load(SeqCst) == before && started.elapsed().as_secs() < 5 {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            }
+            assert_eq!(CALLED.load(SeqCst), before + 1, "{work}/{completion}");
+            let mut handle = 0usize;
+            assert_eq!(result(user, &mut block, &mut handle), 0);
+            assert_ne!(handle, 0);
+            threading.close(queue);
+        }
+    }
+}

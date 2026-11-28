@@ -697,11 +697,12 @@ pub(super) unsafe fn complete(block: *mut AsyncBlock, result: i32, required: usi
         if inner.completed {
             return;
         }
+        // SAFETY: only the completion that wins the check above writes the size, before anyone can see the status.
+        unsafe { (*state.data.get()).buffer_size = required };
         inner.completed = true;
         inner.status = result;
     }
-    // SAFETY: the provider data is only changed by the call's own completion.
-    unsafe { (*state.data.get()).buffer_size = required };
+    state.changed.notify_all();
     {
         let _guard = lock(&BLOCKS);
         // SAFETY: the blocks stay valid until the call has delivered its result.
@@ -770,7 +771,7 @@ pub(super) unsafe fn get_status(block: *mut AsyncBlock, wait: bool) -> i32 {
     };
     let mut inner = lock(&state.inner);
     if wait {
-        while !inner.finished {
+        while !inner.completed {
             inner = state.changed.wait(inner).unwrap_or_else(|e| e.into_inner());
         }
     }
@@ -864,10 +865,15 @@ pub(super) unsafe fn get_result(
 /// `block` as for [`get_status`].
 pub(super) unsafe fn cancel(block: *mut AsyncBlock) {
     // SAFETY: as the caller promises.
-    if let Some(state) = unsafe { state_of(block) }
-        && !lock(&state.inner).completed
-    {
-        state.call(OP_CANCEL);
+    let Some(state) = (unsafe { state_of(block) }) else {
+        return;
+    };
+    if lock(&state.inner).completed {
+        return;
+    }
+    if state.call(OP_CANCEL) >= 0 {
+        // SAFETY: the provider's own block copy, alive as long as the state.
+        unsafe { complete(state.block(), E_ABORT, 0) };
     }
 }
 

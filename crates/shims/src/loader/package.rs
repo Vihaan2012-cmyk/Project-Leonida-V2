@@ -568,7 +568,7 @@ unsafe extern "win64" fn register_progress(
         let queued = unsafe {
             tasks::submit(
                 queue as *mut c_void,
-                0,
+                1,
                 report as usize,
                 report_progress as *const () as usize,
             )
