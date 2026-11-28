@@ -100,9 +100,102 @@ fn unknown_formats_and_empty_textures_are_refused() {
 
 #[test]
 fn raw_layout_values_map_to_the_enum() {
-    assert_eq!(Layout::from_raw(0x101), Some(Layout::ConsoleTiled));
+    assert_eq!(Layout::from_raw(0x10a), Some(Layout::Swizzle(10)));
+    assert_eq!(Layout::from_raw(0x100), Some(Layout::Swizzle(0)));
+    assert_eq!(Layout::from_raw(0x1ff), Some(Layout::Swizzle(0xff)));
     assert_eq!(Layout::from_raw(1), Some(Layout::RowMajor));
     assert_eq!(Layout::from_raw(7), None);
+    assert_eq!(Layout::from_raw(0x200), None);
     assert_eq!(Dimension::from_raw(3), Some(Dimension::Texture2D));
     assert_eq!(Dimension::from_raw(0), None);
+}
+
+#[test]
+fn every_layout_value_the_title_writes_survives_a_round_trip() {
+    for raw in [0, 1, 2, 3, 0x100, 0x102, 0x105, 0x10a, 0x118] {
+        assert_eq!(Layout::from_raw(raw).unwrap().raw(), raw);
+    }
+}
+
+fn with_layout(layout: Layout) -> ResourceDesc {
+    let mut desc = ResourceDesc::texture_2d(dxgi::R8G8B8A8_UNORM, 100, 60, 1);
+    desc.layout = layout;
+    desc
+}
+
+#[test]
+fn the_swizzle_values_the_title_writes_choose_how_texels_are_read() {
+    use super::tiling::TileMode;
+    assert_eq!(with_layout(Layout::Swizzle(0)).storage(), Storage::RowMajor);
+    assert_eq!(
+        with_layout(Layout::Swizzle(5)).storage(),
+        Storage::Tiled(TileMode::Sw4kS)
+    );
+    assert_eq!(
+        with_layout(Layout::Swizzle(10)).storage(),
+        Storage::Tiled(TileMode::Sw64kD)
+    );
+    // The 1D unordered-access texture, and what a render or depth target is suggested.
+    for mode in [2, 24, 27] {
+        assert_eq!(
+            with_layout(Layout::Swizzle(mode)).storage(),
+            Storage::Unsupported(mode)
+        );
+    }
+    assert_eq!(
+        with_layout(Layout::Unknown).storage(),
+        Storage::Tiled(TileMode::Sw64kD)
+    );
+    assert_eq!(
+        with_layout(Layout::Standard64K).storage(),
+        Storage::RowMajor
+    );
+}
+
+#[test]
+fn a_4k_tiled_texture_is_laid_out_in_4k_tiles() {
+    use super::tiling::TileMode;
+    let small = with_layout(Layout::Swizzle(5));
+    let layout = small.compact_layout().unwrap();
+    assert_eq!(layout.mode, TileMode::Sw4kS);
+    // 100x60 of 4 bytes in 32x32 tiles: 4x2 tiles of 4 KiB, and the allocation rounds to 64 KiB.
+    assert_eq!(layout.size, 8 * 4096);
+    assert_eq!(small.allocation_info().unwrap().size, 65536);
+    let big = with_layout(Layout::Swizzle(10)).compact_layout().unwrap();
+    assert_eq!(big.size, 65536);
+}
+
+#[test]
+fn a_linear_texture_is_sized_by_rows_not_tiles() {
+    let mut desc = with_layout(Layout::Swizzle(0));
+    desc.height = 1000;
+    assert_eq!(
+        desc.allocation_info().unwrap().size,
+        (512u64 * 1000).next_multiple_of(65536)
+    );
+}
+
+#[test]
+fn each_swizzle_mode_detiles_what_the_tiling_formula_places() {
+    use super::tiling::{TileMode, Tiled2D};
+    for (number, mode) in [(5, TileMode::Sw4kS), (10, TileMode::Sw64kD)] {
+        let mut desc = with_layout(Layout::Swizzle(number));
+        desc.width = 70;
+        desc.height = 40;
+        let layout = desc.array_layout().unwrap();
+        let surface = Tiled2D::new(mode, 4, 70, 40).unwrap();
+        let mut memory = vec![0u8; layout.size as usize];
+        let rows: Vec<u8> = (0..70 * 40 * 4).map(|i| (i * 7 + 3) as u8).collect();
+        layout.tile(0, 0, &rows, &mut memory).unwrap();
+        for (x, y) in [(0, 0), (1, 0), (0, 1), (31, 31), (69, 39)] {
+            let at = surface.offset(x, y).unwrap() as usize;
+            let line = (y * 70 + x) as usize * 4;
+            assert_eq!(
+                &memory[at..at + 4],
+                &rows[line..line + 4],
+                "{mode:?} ({x},{y})"
+            );
+        }
+        assert_eq!(layout.detile(0, 0, &memory).unwrap(), rows, "{mode:?}");
+    }
 }

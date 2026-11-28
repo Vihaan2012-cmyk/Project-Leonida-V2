@@ -50,14 +50,14 @@ fn a_resource_description_is_read_with_its_packed_depth_and_mips() {
         .u32(28, 6 | 11 << 16)
         .u32(32, dxgi::R8G8B8A8_UNORM)
         .u32(36, 1)
-        .u32(44, 0x101)
+        .u32(44, 0x10a)
         .u32(48, 0x0300_0001);
     // SAFETY: a 56-byte block.
     let d = unsafe { read_resource_desc(b.p()) }.unwrap();
     assert_eq!(d.dimension, Dimension::Texture2D);
     assert_eq!((d.width, d.height), (1920, 1080));
     assert_eq!((d.depth_or_array_size, d.mip_levels), (6, 11));
-    assert_eq!(d.layout, Layout::ConsoleTiled);
+    assert_eq!(d.layout, Layout::Swizzle(10));
     assert_eq!(d.flags, 0x0300_0001);
     b.u32(0, 9);
     // SAFETY: as above.

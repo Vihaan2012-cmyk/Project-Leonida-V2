@@ -204,13 +204,7 @@ unsafe extern "win64" fn r_unmap(this: *mut c_void, _subresource: u32, written: 
 }
 
 pub fn layout_raw(layout: Layout) -> u32 {
-    match layout {
-        Layout::Unknown => 0,
-        Layout::RowMajor => 1,
-        Layout::Undefined64K => 2,
-        Layout::Standard64K => 3,
-        Layout::ConsoleTiled => 0x101,
-    }
+    layout.raw()
 }
 
 pub fn dimension_raw(dimension: Dimension) -> u32 {

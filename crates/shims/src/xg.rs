@@ -25,8 +25,9 @@
 //! at +0x1e, format at +0x20, sample count at +0x24, the layout (`0x100 | swizzle mode`, the field
 //! `XGSuggestSwizzleMode` is pointed at) at +0x2c and the D3D12 resource flags at +0x30.
 //!
-//! Unmeasured, and so marked with a trace note when reached: the numbering of swizzle modes (the console's
-//! `XG_SWIZZLE_MODE` is used: 4 is `4KB_S`, 9 `64KB_D`, 10 `64KB_R`, 22 `64KB_R_X`), the fields of the resource
+//! Measured: swizzle byte 0 is linear and 5 is the 4 KiB `S` tile (the title's dictionary textures, `assets`).
+//! Unmeasured, and so marked with a trace note when reached: the rest of the numbering of swizzle modes (the
+//! address library's is used: 10 is `64KB_D`, 27 `64KB_R_X`), the fields of the resource
 //! layout structure the title does not read, the tile equations of every mode but `4KB_S` and `64KB_D`
 //! (copies in them answer `E_NOTIMPL`) and volumes (no copy), and the console's own rule for a suggested mode.
 
@@ -36,6 +37,7 @@ pub mod tiling;
 
 pub mod layout {
     use thiserror::Error;
+    use xbox_d3d12::resource::tiling::swizzle;
 
     pub const TILE_256: u32 = 256;
     pub const TILE_4K: u32 = 4096;
@@ -53,24 +55,28 @@ pub mod layout {
         Unsupported(&'static str),
     }
 
-    /// A swizzle mode by AMD's address library number.
+    /// A swizzle mode by AMD's address library number, the numbers the console's description carries as
+    /// `0x100 | mode` (`xbox_d3d12::resource::tiling::swizzle`, which the detiler reads them with).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct SwizzleMode(pub u32);
 
     impl SwizzleMode {
-        pub const LINEAR: SwizzleMode = SwizzleMode(0);
-        pub const SW_4KB_S: SwizzleMode = SwizzleMode(4);
-        pub const SW_64KB_S: SwizzleMode = SwizzleMode(8);
-        pub const SW_64KB_D: SwizzleMode = SwizzleMode(9);
-        pub const SW_64KB_R_X: SwizzleMode = SwizzleMode(22);
+        pub const LINEAR: SwizzleMode = SwizzleMode(swizzle::LINEAR as u32);
+        pub const SW_4KB_S: SwizzleMode = SwizzleMode(swizzle::SW_4KB_S as u32);
+        pub const SW_64KB_S: SwizzleMode = SwizzleMode(swizzle::SW_64KB_S as u32);
+        pub const SW_64KB_D: SwizzleMode = SwizzleMode(swizzle::SW_64KB_D as u32);
+        pub const SW_64KB_Z_X: SwizzleMode = SwizzleMode(swizzle::SW_64KB_Z_X as u32);
+        pub const SW_64KB_R_X: SwizzleMode = SwizzleMode(swizzle::SW_64KB_R_X as u32);
 
-        /// The tile this mode stores a texture in, or `None` for linear.
+        /// The tile this mode stores a texture in, or `None` for linear. The order is the address library's:
+        /// linear, 256 B `S D R`, 4 KiB `Z S D R`, 64 KiB `Z S D R`, variable-size `Z S D R`, the 64 KiB `T`
+        /// four, the 4 KiB `X` four, the 64 KiB `X` four, the variable-size `X` four, general linear.
         pub fn tile_bytes(self) -> Result<Option<u32>, LayoutError> {
             match self.0 {
-                0 | 25 => Ok(None),
-                1 | 2 => Ok(Some(TILE_256)),
-                3..=6 | 15..=18 => Ok(Some(TILE_4K)),
-                7..=14 | 19..=22 => Ok(Some(TILE_64K)),
+                0 | 32 => Ok(None),
+                1..=3 => Ok(Some(TILE_256)),
+                4..=7 | 20..=23 => Ok(Some(TILE_4K)),
+                8..=11 | 16..=19 | 24..=27 => Ok(Some(TILE_64K)),
                 _ => Err(LayoutError::Unsupported("variable-size swizzle modes")),
             }
         }
@@ -512,7 +518,7 @@ pub mod layout {
     /// choices, not measurements.
     pub fn suggest_swizzle_mode(spec: &TextureSpec, bind_flags: u32) -> SwizzleMode {
         if bind_flags & BIND_DEPTH_STENCIL != 0 {
-            return SwizzleMode(19);
+            return SwizzleMode::SW_64KB_Z_X;
         }
         if bind_flags & (BIND_RENDER_TARGET | BIND_UNORDERED_ACCESS) != 0 {
             return SwizzleMode::SW_64KB_R_X;

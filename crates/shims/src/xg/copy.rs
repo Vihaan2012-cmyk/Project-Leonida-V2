@@ -89,7 +89,7 @@ fn place(
         Ok(Some(_)) if dimension == Dimension::D3 => return Err(CopyError::Volume),
         Ok(Some(bytes)) => {
             let tile = match (mode.0, TileSize::from_bytes(bytes)) {
-                (4, Some(tile)) | (9, Some(tile)) => tile,
+                (5 | 10, Some(tile)) => tile,
                 _ => return Err(CopyError::Mode(mode.0)),
             };
             let (tw, _) = tile_dims(tile, element.trailing_zeros());
