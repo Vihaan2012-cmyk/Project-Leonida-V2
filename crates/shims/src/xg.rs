@@ -5,23 +5,34 @@
 //! 356,413 single-slice 2D texture descriptors, 127 arrays, 567 cubemaps and 3 volumes of the package follow
 //! byte for byte (`textures.md`, `textures_arrays.md`).
 //!
-//! The two exports follow what the executable's call sites measured (`runtime_imports.md`,
-//! `audio_hal_exe_calls.md`):
+//! The two exports follow what the executable's call sites measured (decompiled callers at rva 0x3441f0,
+//! 0x979c40, 0x16f7100, 0x5121980 for the computer and 0x4ecc940, 0xc4b030 for the suggestion):
 //!
-//! - `XGSuggestSwizzleMode(desc, 0, &mode)`: the out pointer is a 32-bit field of the description the caller
-//!   zeroed first; the caller writes `0x100 | mode` there when the call succeeds.
-//! - `XGCreateTextureComputer(desc, &computer)`: four call sites, using vtable slots 1 (release), 2 (one out
-//!   pointer to a large structure), 8 (six arguments, in a loop over subresources) and 10 (seven arguments).
-//!   No site reads a return value from slots 2, 8 or 10.
+//! - `XGSuggestSwizzleMode(desc, 0, &desc.layout)`: the out pointer is the description's layout field (+0x2c)
+//!   and nothing is stored after the call, so the answer is written in the field's form, `0x100 | mode`. The
+//!   title itself stores `0x100` (swizzle byte 0), `0x100 | byte`, `0x102` (a 1D unordered-access texture) or
+//!   `0x10a` (sparse textures) there and calls this only when its swizzle byte is 0xff.
+//! - `XGCreateTextureComputer(desc, &computer)`: four call sites. The computer's slots the title uses are 1
+//!   (release), 2 (`GetResourceLayout`, see `abi`), 8 (`CopyIntoSubresource(dst, plane, subresource, src, row
+//!   pitch, slice pitch)`, the title tiling its texture data; subresource is `slice * mips + mip`), 9
+//!   (`CopyFromSubresource(dst, plane, subresource, 0, src, row pitch, slice pitch)`) and 10
+//!   (`GetResourceTiling`, the arguments and structures of `ID3D12Device::GetResourceTiling`). Slots 3 to 7
+//!   are never called by the title; 3 to 5 are the public header's size, alignment and mip layout, 6 and 7
+//!   answer `E_NOTIMPL`.
 //!
 //! The description is a `D3D12_RESOURCE_DESC`, measured in the builder at rva 0x4ecc940: dimension (3 for 2D,
 //! 4 for 3D) at +0, width (64-bit) at +0x10, height at +0x18, depth or array size (16-bit) at +0x1c, mips (16-bit)
-//! at +0x1e, format at +0x20, sample count at +0x24, the swizzle mode (`0x100 | mode`, the field
+//! at +0x1e, format at +0x20, sample count at +0x24, the layout (`0x100 | swizzle mode`, the field
 //! `XGSuggestSwizzleMode` is pointed at) at +0x2c and the D3D12 resource flags at +0x30.
 //!
-//! Unmeasured, and so marked with a trace note when reached: the numbering of swizzle modes (AMD's address library numbering is used), the
-//! resource layout structure slot 2 fills (the public one's leading plane is written) and what slots 8 and 10
-//! do (they answer `E_NOTIMPL` and write nothing).
+//! Unmeasured, and so marked with a trace note when reached: the numbering of swizzle modes (the console's
+//! `XG_SWIZZLE_MODE` is used: 4 is `4KB_S`, 9 `64KB_D`, 10 `64KB_R`, 22 `64KB_R_X`), the fields of the resource
+//! layout structure the title does not read, the tile equations of every mode but `4KB_S` and `64KB_D`
+//! (copies in them answer `E_NOTIMPL`) and volumes (no copy), and the console's own rule for a suggested mode.
+
+pub mod abi;
+pub mod copy;
+pub mod tiling;
 
 pub mod layout {
     use thiserror::Error;
@@ -156,6 +167,9 @@ pub mod layout {
         pub first_tail: u32,
         pub tile_width_elements: u32,
         pub tile_height_elements: u32,
+        /// Distance between array slices of a slice-major resource (each slice holds its whole chain); zero
+        /// for the mip-major arrays of the package.
+        pub slice_bytes: u64,
         pub mips: Vec<MipLayout>,
     }
 
@@ -309,6 +323,7 @@ pub mod layout {
             first_tail: mips,
             tile_width_elements: 0,
             tile_height_elements: 0,
+            slice_bytes: chain,
             mips: out,
         }
     }
@@ -381,6 +396,7 @@ pub mod layout {
                     first_tail: 1,
                     tile_width_elements: bw,
                     tile_height_elements: bh,
+                    slice_bytes: size,
                     mips: vec![MipLayout {
                         offset: 0,
                         size,
@@ -414,6 +430,7 @@ pub mod layout {
                         first_tail: tail,
                         tile_width_elements: bw,
                         tile_height_elements: bh,
+                        slice_bytes: slice_size,
                         mips: chain,
                     });
                 }
@@ -428,6 +445,7 @@ pub mod layout {
                         first_tail: tail,
                         tile_width_elements: bw,
                         tile_height_elements: bh,
+                        slice_bytes: slice_size,
                         mips: chain,
                     });
                 }
@@ -457,10 +475,28 @@ pub mod layout {
                     first_tail: tail,
                     tile_width_elements: bw,
                     tile_height_elements: bh,
+                    slice_bytes: 0,
                     mips: chain,
                 })
             }
         }
+    }
+
+    /// The layout `XGCreateTextureComputer` answers: arrays are slice-major (each slice holds its whole chain,
+    /// the title addresses slice `s` of mip `m` as `s * plane stride + mip offset`), where the package's
+    /// arrays are mip-major.
+    pub fn compute_slice_major(spec: &TextureSpec) -> Result<ResourceLayout, LayoutError> {
+        let layout = compute(spec)?;
+        if !layout.mip_major {
+            return Ok(layout);
+        }
+        let one = compute(&TextureSpec { depth: 1, ..*spec })?;
+        Ok(ResourceLayout {
+            size: one.size * u64::from(layout.slices),
+            slices: layout.slices,
+            slice_bytes: one.size,
+            ..one
+        })
     }
 
     /// Render targets and unordered access views, which the console wants in the 64 KiB `R_X` mode.
@@ -496,7 +532,10 @@ pub mod layout {
 mod imp {
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+    use super::abi::{self, MipOut, ResourceOut};
+    use super::copy;
     use super::layout::{self, Dimension, LayoutError, ResourceLayout, SwizzleMode, TextureSpec};
+    use super::tiling;
     use crate::trace::note;
 
     pub const S_OK: i32 = 0;
@@ -505,8 +544,9 @@ mod imp {
     pub const E_INVALIDARG: i32 = 0x8007_0057_u32 as i32;
 
     static LAYOUT_NOTE: AtomicBool = AtomicBool::new(false);
-    static SLOT_NOTE: AtomicBool = AtomicBool::new(false);
     static SUGGEST_NOTE: AtomicBool = AtomicBool::new(false);
+    static COPY_NOTE: AtomicBool = AtomicBool::new(false);
+    static UNKNOWN_SLOTS: AtomicU32 = AtomicU32::new(0);
 
     fn note_once(flag: &AtomicBool, text: &str) {
         if !flag.swap(true, Ordering::Relaxed) {
@@ -515,7 +555,6 @@ mod imp {
     }
 
     const SLOTS: usize = 32;
-    const MAX_MIPS: usize = 15;
 
     /// The console's `D3D12_RESOURCE_DESC`, with the swizzle mode where the PC's has its layout.
     #[repr(C)]
@@ -540,11 +579,13 @@ mod imp {
     const FLAG_RENDER_TARGET: u32 = 0x1;
     const FLAG_DEPTH_STENCIL: u32 = 0x2;
     const FLAG_UNORDERED_ACCESS: u32 = 0x4;
+    /// The layout field of a description holds `0x100 | mode` for a console swizzle mode.
+    const LAYOUT_MODE_BIT: u32 = 0x100;
 
     impl TextureDesc {
         /// A swizzle field the caller wrote itself carries bit 8 (`0x100 | mode`); anything else is open.
         fn explicit_mode(&self) -> Option<SwizzleMode> {
-            (self.swizzle & 0x100 != 0).then_some(SwizzleMode(self.swizzle & 0xFF))
+            (self.swizzle & LAYOUT_MODE_BIT != 0).then_some(SwizzleMode(self.swizzle & 0xFF))
         }
 
         /// The D3D12 flags as the bind flags the swizzle rule takes.
@@ -562,13 +603,17 @@ mod imp {
             bind
         }
 
+        fn dimension(&self) -> Dimension {
+            if self.dimension == DIMENSION_3D {
+                Dimension::D3
+            } else {
+                Dimension::D2
+            }
+        }
+
         fn spec(&self, swizzle: SwizzleMode) -> TextureSpec {
             TextureSpec {
-                dimension: if self.dimension == DIMENSION_3D {
-                    Dimension::D3
-                } else {
-                    Dimension::D2
-                },
+                dimension: self.dimension(),
                 width: u32::try_from(self.width).unwrap_or(u32::MAX),
                 height: self.height,
                 depth: u32::from(self.depth_or_array.max(1)),
@@ -580,72 +625,26 @@ mod imp {
         }
     }
 
-    #[repr(C)]
-    #[derive(Clone, Copy, Default)]
-    struct MipOut {
-        size_bytes: u64,
-        offset_bytes: u64,
-        slice_2d_size_bytes: u64,
-        pitch_pixels: u32,
-        pitch_bytes: u32,
-        alignment_bytes: u32,
-        padded_width_elements: u32,
-        padded_height_elements: u32,
-        padded_depth_or_array: u32,
-    }
-
-    #[repr(C)]
-    struct PlaneOut {
-        usage: u32,
-        size_bytes: u64,
-        base_offset_bytes: u64,
-        base_alignment_bytes: u32,
-        bytes_per_element: u32,
-        mips: [MipOut; MAX_MIPS],
-    }
-
-    #[repr(C)]
-    struct ResourceOut {
-        size_bytes: u64,
-        base_alignment_bytes: u32,
-        planes: u32,
-        mip_levels: u32,
-        plane: [PlaneOut; 1],
+    struct Texture {
+        layout: ResourceLayout,
+        spec: TextureSpec,
+        dimension: u32,
     }
 
     #[repr(C)]
     pub struct Computer {
         vtable: *const [usize; SLOTS],
         references: AtomicU32,
-        layout: Option<ResourceLayout>,
+        texture: Option<Texture>,
     }
 
-    fn mip_out(layout: &ResourceLayout, i: usize) -> MipOut {
-        let m = &layout.mips[i];
-        MipOut {
-            size_bytes: m.size
-                * if layout.mip_major {
-                    u64::from(layout.slices)
-                } else {
-                    1
-                },
-            offset_bytes: m.offset,
-            slice_2d_size_bytes: m.slice_stride,
-            pitch_pixels: m.padded_width_elements,
-            pitch_bytes: m.pitch_bytes,
-            alignment_bytes: layout.alignment,
-            padded_width_elements: m.padded_width_elements,
-            padded_height_elements: m.padded_height_elements,
-            padded_depth_or_array: if layout.slices > 1 {
-                layout.slices
-            } else {
-                m.padded_depth
-            },
-        }
+    fn texture<'a>(this: *mut Computer) -> Option<&'a Texture> {
+        // SAFETY: `this` is a computer this module made; the table keeps it alive until its last release.
+        unsafe { (*this).texture.as_ref() }
     }
 
     extern "win64" fn add_ref(this: *mut Computer) -> u32 {
-        // SAFETY: `this` is a computer this module made; the table keeps it alive until its last release.
+        // SAFETY: as above.
         unsafe { (*this).references.fetch_add(1, Ordering::AcqRel) + 1 }
     }
 
@@ -664,47 +663,41 @@ mod imp {
         if out.is_null() {
             return E_POINTER;
         }
-        // SAFETY: `this` is a live computer.
-        let Some(layout) = (unsafe { &(*this).layout }) else {
+        let Some(texture) = texture(this) else {
             return E_NOTIMPL;
         };
-        if layout.mips.len() > MAX_MIPS {
+        let Some(head) = abi::resource_out(&texture.layout, texture.dimension) else {
             return E_INVALIDARG;
-        }
-        let mut plane = PlaneOut {
-            usage: 0,
-            size_bytes: layout.size,
-            base_offset_bytes: 0,
-            base_alignment_bytes: layout.alignment,
-            bytes_per_element: layout.element_bytes,
-            mips: [MipOut::default(); MAX_MIPS],
         };
-        for i in 0..layout.mips.len() {
-            plane.mips[i] = mip_out(layout, i);
-        }
-        let head = ResourceOut {
-            size_bytes: layout.size,
-            base_alignment_bytes: layout.alignment,
-            planes: 1,
-            mip_levels: layout.mips.len() as u32,
-            plane: [plane],
-        };
-        let used = std::mem::offset_of!(ResourceOut, plane)
-            + std::mem::offset_of!(PlaneOut, mips)
-            + layout.mips.len() * std::mem::size_of::<MipOut>();
-        // SAFETY: only the leading plane and the levels in use are written, so a caller's structure that is
-        // smaller than ours in its unused tail is not overrun.
+        let used = abi::resource_bytes(texture.layout.mips.len());
+        // SAFETY: only the header, the leading plane's header and the levels in use are written, so a
+        // caller's structure is not overrun past what it holds for them.
         unsafe {
-            std::ptr::copy_nonoverlapping((&raw const head).cast::<u8>(), out.cast::<u8>(), used)
+            std::ptr::copy_nonoverlapping(
+                std::ptr::from_ref(&*head).cast::<u8>(),
+                out.cast::<u8>(),
+                used,
+            )
         };
         note_once(
             &LAYOUT_NOTE,
-            "xg_xs: texture computer slot 2 wrote the public resource layout (structure unmeasured)",
+            "xg_xs: texture computer slot 2 wrote the resource layout (mip entries 0x70 bytes, plane 0x6c8; fields other than size, offset, 2D size, pitch and slice stride are unmeasured)",
         );
         S_OK
     }
 
-    /// Slot 3, the public header's `GetMipLayout(plane, mip, out)`.
+    /// Slot 3, `GetResourceSizeBytes()`: slots 3 to 5 follow the public header's order, which the title does
+    /// not call.
+    extern "win64" fn get_resource_size_bytes(this: *mut Computer) -> u64 {
+        texture(this).map_or(0, |t| t.layout.size)
+    }
+
+    /// Slot 4, `GetResourceBaseAlignmentBytes()`.
+    extern "win64" fn get_base_alignment_bytes(this: *mut Computer) -> u32 {
+        texture(this).map_or(0, |t| t.layout.alignment)
+    }
+
+    /// Slot 5, `GetMipLayout(plane, mip, out)`.
     extern "win64" fn get_mip_layout(
         this: *mut Computer,
         plane: u32,
@@ -714,34 +707,224 @@ mod imp {
         if out.is_null() {
             return E_POINTER;
         }
-        // SAFETY: `this` is a live computer.
-        let Some(layout) = (unsafe { &(*this).layout }) else {
+        let Some(texture) = texture(this) else {
             return E_NOTIMPL;
         };
-        if plane != 0 || mip as usize >= layout.mips.len() {
+        if plane != 0 || mip as usize >= texture.layout.mips.len() {
             return E_INVALIDARG;
         }
         // SAFETY: the caller's out structure.
-        unsafe { out.write_unaligned(mip_out(layout, mip as usize)) };
+        unsafe { out.write_unaligned(abi::mip_out(&texture.layout, mip as usize)) };
         S_OK
     }
 
-    extern "win64" fn not_implemented(_this: *mut Computer) -> i32 {
-        note_once(
-            &SLOT_NOTE,
-            "xg_xs: a texture computer method with no known meaning was called; E_NOTIMPL",
-        );
+    fn copy_status(result: Result<(), copy::CopyError>) -> i32 {
+        match result {
+            Ok(()) => S_OK,
+            Err(error @ (copy::CopyError::Mode(_) | copy::CopyError::Volume)) => {
+                note_once(
+                    &COPY_NOTE,
+                    &format!("xg_xs: texture copy not done: {error}"),
+                );
+                E_NOTIMPL
+            }
+            Err(_) => E_INVALIDARG,
+        }
+    }
+
+    /// Bytes the caller's tiled memory can be taken to span: the resource.
+    fn tiled_len(texture: &Texture) -> usize {
+        usize::try_from(texture.layout.size).unwrap_or(usize::MAX)
+    }
+
+    /// Bytes of row-major memory a subresource spans at the given pitches.
+    fn linear_len(texture: &Texture, subresource: u32, row_pitch: u32, slice_pitch: u32) -> usize {
+        let levels = texture.layout.mips.len().max(1);
+        let m = &texture.layout.mips[subresource as usize % levels];
+        let row = m.width_elements as usize * texture.layout.element_bytes as usize;
+        let row_pitch = if row_pitch == 0 {
+            row
+        } else {
+            row_pitch as usize
+        };
+        let depth = if texture.spec.dimension == Dimension::D3 {
+            m.padded_depth.max(1) as usize
+        } else {
+            1
+        };
+        let slice_pitch = if slice_pitch == 0 {
+            row_pitch * m.height_elements as usize
+        } else {
+            slice_pitch as usize
+        };
+        (depth - 1) * slice_pitch + (m.height_elements as usize - 1) * row_pitch + row
+    }
+
+    fn valid_subresource(texture: &Texture, plane: u32, subresource: u32) -> bool {
+        let levels = texture.layout.mips.len() as u32;
+        plane == 0 && levels != 0 && subresource < levels * texture.layout.slices.max(1)
+    }
+
+    /// Slot 8, `CopyIntoSubresource(tiled destination, plane, subresource, row-major source, row pitch,
+    /// slice pitch)`: the title tiles its texture data through it, subresource `slice * mips + mip`.
+    extern "win64" fn copy_into_subresource(
+        this: *mut Computer,
+        destination: *mut u8,
+        plane: u32,
+        subresource: u32,
+        source: *const u8,
+        row_pitch: u32,
+        slice_pitch: u32,
+    ) -> i32 {
+        let Some(texture) = texture(this) else {
+            return E_NOTIMPL;
+        };
+        if destination.is_null() || source.is_null() {
+            return E_POINTER;
+        }
+        if !valid_subresource(texture, plane, subresource) {
+            return E_INVALIDARG;
+        }
+        let linear = linear_len(texture, subresource, row_pitch, slice_pitch);
+        // SAFETY: the caller's source holds the subresource at its pitches and its destination the
+        // resource, as the call's contract has it.
+        let (source, destination) = unsafe {
+            (
+                std::slice::from_raw_parts(source, linear),
+                std::slice::from_raw_parts_mut(destination, tiled_len(texture)),
+            )
+        };
+        copy_status(copy::copy_into(
+            &texture.layout,
+            texture.spec.swizzle,
+            texture.spec.dimension,
+            subresource,
+            source,
+            row_pitch as usize,
+            slice_pitch as usize,
+            destination,
+        ))
+    }
+
+    /// Slot 9, `CopyFromSubresource(row-major destination, plane, subresource, ?, tiled source, row pitch,
+    /// slice pitch)`: the title detiles through it; the fourth argument is zero at its only caller.
+    extern "win64" fn copy_from_subresource(
+        this: *mut Computer,
+        destination: *mut u8,
+        plane: u32,
+        subresource: u32,
+        _unmeasured: usize,
+        source: *const u8,
+        row_pitch: u32,
+        slice_pitch: u32,
+    ) -> i32 {
+        let Some(texture) = texture(this) else {
+            return E_NOTIMPL;
+        };
+        if destination.is_null() || source.is_null() {
+            return E_POINTER;
+        }
+        if !valid_subresource(texture, plane, subresource) {
+            return E_INVALIDARG;
+        }
+        let linear = linear_len(texture, subresource, row_pitch, slice_pitch);
+        // SAFETY: as for the other copy.
+        let (source, destination) = unsafe {
+            (
+                std::slice::from_raw_parts(source, tiled_len(texture)),
+                std::slice::from_raw_parts_mut(destination, linear),
+            )
+        };
+        copy_status(copy::copy_from(
+            &texture.layout,
+            texture.spec.swizzle,
+            texture.spec.dimension,
+            subresource,
+            source,
+            row_pitch as usize,
+            slice_pitch as usize,
+            destination,
+        ))
+    }
+
+    /// Slot 10, `GetResourceTiling(tiles, packed mips, tile shape, subresource count, first, tilings)`, as
+    /// `ID3D12Device::GetResourceTiling`; any pointer may be null.
+    extern "win64" fn get_resource_tiling(
+        this: *mut Computer,
+        tiles: *mut u32,
+        packed: *mut abi::PackedMipInfo,
+        shape: *mut abi::TileShape,
+        count: *mut u32,
+        first: u32,
+        tilings: *mut abi::SubresourceTilingOut,
+    ) -> i32 {
+        let Some(texture) = texture(this) else {
+            return E_NOTIMPL;
+        };
+        let tiling = match tiling::resource_tiling(&texture.spec) {
+            Ok(tiling) => tiling,
+            Err(error) => {
+                note(format!("xg_xs: GetResourceTiling: {error}"));
+                return describe(&error);
+            }
+        };
+        // SAFETY: each pointer, when not null, is a writable structure of the caller's.
+        unsafe {
+            if !tiles.is_null() {
+                tiles.write_unaligned(tiling.total_tiles);
+            }
+            if !packed.is_null() {
+                packed.write_unaligned(abi::packed_mip_info(&tiling));
+            }
+            if !shape.is_null() {
+                shape.write_unaligned(abi::tile_shape(&tiling));
+            }
+            if !count.is_null() {
+                let room = count.read_unaligned() as usize;
+                let from = (first as usize).min(tiling.subresources.len());
+                let given = room.min(tiling.subresources.len() - from);
+                if !tilings.is_null() {
+                    for (i, entry) in tiling.subresources[from..from + given].iter().enumerate() {
+                        tilings
+                            .add(i)
+                            .write_unaligned(abi::subresource_tiling(entry));
+                    }
+                }
+                count.write_unaligned(given as u32);
+            }
+        }
+        S_OK
+    }
+
+    extern "win64" fn unknown<const SLOT: usize>(_this: *mut Computer) -> i32 {
+        if UNKNOWN_SLOTS.fetch_or(1 << SLOT, Ordering::Relaxed) & (1 << SLOT) == 0 {
+            note(format!(
+                "xg_xs: texture computer slot {SLOT} has no known meaning; E_NOTIMPL"
+            ));
+        }
         E_NOTIMPL
     }
 
     fn vtable() -> &'static [usize; SLOTS] {
         static TABLE: std::sync::OnceLock<[usize; SLOTS]> = std::sync::OnceLock::new();
         TABLE.get_or_init(|| {
-            let mut table = [not_implemented as *const () as usize; SLOTS];
+            let mut table = [0usize; SLOTS];
+            macro_rules! unknown_slots {
+                ($($n:literal),*) => { $( table[$n] = unknown::<$n> as *const () as usize; )* };
+            }
+            unknown_slots!(
+                6, 7, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29,
+                30, 31
+            );
             table[0] = add_ref as *const () as usize;
             table[1] = release as *const () as usize;
             table[2] = get_resource_layout as *const () as usize;
-            table[3] = get_mip_layout as *const () as usize;
+            table[3] = get_resource_size_bytes as *const () as usize;
+            table[4] = get_base_alignment_bytes as *const () as usize;
+            table[5] = get_mip_layout as *const () as usize;
+            table[8] = copy_into_subresource as *const () as usize;
+            table[9] = copy_from_subresource as *const () as usize;
+            table[10] = get_resource_tiling as *const () as usize;
             table
         })
     }
@@ -754,7 +937,7 @@ mod imp {
             Box::into_raw(Box::new(Computer {
                 vtable: vtable(),
                 references: AtomicU32::new(1 << 30),
-                layout: None,
+                texture: None,
             })) as usize
         });
         at as *mut Computer
@@ -792,12 +975,17 @@ mod imp {
         let swizzle = desc.explicit_mode().unwrap_or_else(|| {
             layout::suggest_swizzle_mode(&desc.spec(SwizzleMode::SW_4KB_S), desc.bind_flags())
         });
-        match layout::compute(&desc.spec(swizzle)) {
+        let spec = desc.spec(swizzle);
+        match layout::compute_slice_major(&spec) {
             Ok(layout) => {
                 let computer = Box::into_raw(Box::new(Computer {
                     vtable: vtable(),
                     references: AtomicU32::new(1),
-                    layout: Some(layout),
+                    texture: Some(Texture {
+                        layout,
+                        spec,
+                        dimension: desc.dimension,
+                    }),
                 }));
                 // SAFETY: `out` is writable.
                 unsafe { *out = computer };
@@ -811,7 +999,8 @@ mod imp {
     }
 
     /// # Safety
-    /// `desc` points at a texture description and `mode` at a 32-bit slot.
+    /// `desc` points at a texture description and `mode` at a 32-bit slot, which is the description's layout
+    /// field: the title passes `desc + 0x2c` and stores nothing after the call.
     pub unsafe extern "win64" fn suggest_swizzle_mode(
         desc: *const TextureDesc,
         _flags: u32,
@@ -826,11 +1015,12 @@ mod imp {
         if layout::format_info(spec.format).is_none() || spec.width == 0 || spec.height == 0 {
             return E_INVALIDARG;
         }
+        let chosen = layout::suggest_swizzle_mode(&spec, desc.bind_flags());
         // SAFETY: `mode` is writable.
-        unsafe { *mode = layout::suggest_swizzle_mode(&spec, desc.bind_flags()).0 };
+        unsafe { *mode = LAYOUT_MODE_BIT | chosen.0 };
         note_once(
             &SUGGEST_NOTE,
-            "xg_xs: XGSuggestSwizzleMode chose by its own rule (the console's is unmeasured)",
+            "xg_xs: XGSuggestSwizzleMode chose by its own rule (the console's is unmeasured); it is written as 0x100 | mode, the layout field's form",
         );
         S_OK
     }

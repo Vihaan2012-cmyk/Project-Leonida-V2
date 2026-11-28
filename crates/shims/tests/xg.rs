@@ -1,8 +1,12 @@
 //! The texture layout computer against the package's measured chains, and the two exports.
 
+use shims::xg::abi;
+use shims::xg::copy::{CopyError, copy_from, copy_into};
 use shims::xg::layout::{
-    Dimension, LayoutError, SwizzleMode, TextureSpec, compute, suggest_swizzle_mode,
+    Dimension, LayoutError, ResourceLayout, SwizzleMode, TextureSpec, compute, compute_slice_major,
+    suggest_swizzle_mode,
 };
+use shims::xg::tiling::{NO_TILE, resource_tiling};
 
 fn tex(width: u32, height: u32, mips: u32, format: u32, mode: SwizzleMode) -> TextureSpec {
     TextureSpec::texture_2d(width, height, mips, format, mode)
@@ -262,9 +266,21 @@ mod exports {
         assert_eq!(u32_at(8), 4096, "alignment");
         assert_eq!(u32_at(12), 1, "planes");
         assert_eq!(u32_at(16), 8, "mip levels");
-        assert_eq!(u64_at(32), 90112, "plane size");
-        assert_eq!(u32_at(52), 4, "bytes per element");
-        assert_eq!(u64_at(56 + 8), 24576, "mip 0 offset");
+        let plane = 0x18;
+        assert_eq!(u32_at(plane + 4), 4, "bytes per element");
+        assert_eq!(u64_at(plane + 8), 90112, "plane size");
+        assert_eq!(
+            u64_at(plane + 0x10),
+            90112,
+            "slice stride of a single slice"
+        );
+        let mip = |i: usize| plane + 0x38 + i * 0x70;
+        assert_eq!(u64_at(mip(0)), 65536, "mip 0 size");
+        assert_eq!(u64_at(mip(0) + 8), 24576, "mip 0 offset");
+        assert_eq!(u64_at(mip(0) + 0x10), 65536, "mip 0 2D slice size");
+        assert_eq!(u32_at(mip(0) + 0x1c), 512, "mip 0 pitch in bytes");
+        assert_eq!(u64_at(mip(1) + 8), 8192, "mip 1 offset");
+        assert_eq!(u32_at(mip(1) + 0x1c), 256, "mip 1 pitch in bytes");
         let release: Release = slot(computer, 1);
         // SAFETY: the one reference this call made.
         assert_eq!(unsafe { release(computer) }, 0);
@@ -277,7 +293,7 @@ mod exports {
         let d = desc(64, 64, 1, 71, 0, 0x104);
         // SAFETY: as above.
         assert_eq!(unsafe { create(&d, &mut computer) }, 0);
-        for index in [8, 10] {
+        for index in [6, 7, 11, 31] {
             let call: Unknown = slot(computer, index);
             // SAFETY: the shim ignores its arguments.
             assert_eq!(unsafe { call(computer, 0, 0, 0, 0, 0) }, E_NOTIMPL);
@@ -312,16 +328,127 @@ mod exports {
         let d = desc(64, 64, 1, 71, 0, 0);
         // SAFETY: valid pointers.
         assert_eq!(unsafe { suggest(&d, 0, &mut mode) }, 0);
-        assert_eq!(mode, 4);
+        assert_eq!(mode, 0x100 | 4);
         let d = desc(1920, 1080, 1, 28, 1, 0);
         // SAFETY: as above.
         assert_eq!(unsafe { suggest(&d, 0, &mut mode) }, 0);
-        assert_eq!(mode, 22);
+        assert_eq!(mode, 0x100 | 22);
         let d = desc(0, 0, 1, 28, 0, 0);
         mode = 0;
         // SAFETY: as above.
         assert_eq!(unsafe { suggest(&d, 0, &mut mode) }, E_INVALIDARG);
         assert_eq!(mode, 0);
+    }
+
+    type Tiling = unsafe extern "win64" fn(
+        *mut usize,
+        *mut u32,
+        *mut [u8; 12],
+        *mut [u32; 3],
+        *mut u32,
+        u32,
+        *mut [u8; 12],
+    ) -> i32;
+    type CopyInto =
+        unsafe extern "win64" fn(*mut usize, *mut u8, u32, u32, *const u8, u32, u32) -> i32;
+    type CopyFrom =
+        unsafe extern "win64" fn(*mut usize, *mut u8, u32, u32, usize, *const u8, u32, u32) -> i32;
+
+    #[test]
+    fn slot_10_is_get_resource_tiling() {
+        let create: Create = shim("XGCreateTextureComputer");
+        let mut computer = std::ptr::null_mut();
+        // 256x256 RGBA8, a full chain, in 64KB_D.
+        let d = desc(256, 256, 9, 28, 0, 0x100 | 9);
+        // SAFETY: valid description and out pointer.
+        assert_eq!(unsafe { create(&d, &mut computer) }, 0);
+        let tiling: Tiling = slot(computer, 10);
+        let (mut tiles, mut packed, mut shape) = (0u32, [0u8; 12], [0u32; 3]);
+        let mut count = 16u32;
+        let mut entries = [[0u8; 12]; 16];
+        // SAFETY: every pointer is a writable structure of the D3D12 shapes.
+        let status = unsafe {
+            tiling(
+                computer,
+                &mut tiles,
+                &mut packed,
+                &mut shape,
+                &mut count,
+                0,
+                entries.as_mut_ptr(),
+            )
+        };
+        assert_eq!(status, 0);
+        assert_eq!(shape, [128, 128, 1]);
+        assert_eq!((packed[0], packed[1]), (2, 7), "standard and packed mips");
+        assert_eq!(tiles, 4 + 1 + 1);
+        assert_eq!(count, 9, "one entry per subresource");
+        let width = |i: usize| u32::from_le_bytes(entries[i][0..4].try_into().unwrap());
+        let height = |i: usize| u16::from_le_bytes(entries[i][4..6].try_into().unwrap());
+        let start = |i: usize| u32::from_le_bytes(entries[i][8..12].try_into().unwrap());
+        assert_eq!((width(0), height(0), start(0)), (2, 2, 0));
+        assert_eq!((width(1), height(1), start(1)), (1, 1, 4));
+        assert_eq!(width(2), 0);
+        let release: Release = slot(computer, 1);
+        // SAFETY: the one reference this call made.
+        unsafe { release(computer) };
+    }
+
+    #[test]
+    fn slots_8_and_9_tile_and_detile_every_subresource() {
+        let create: Create = shim("XGCreateTextureComputer");
+        let mut computer = std::ptr::null_mut();
+        let d = desc(128, 64, 8, 28, 0, 0x100 | 4);
+        // SAFETY: valid description and out pointer.
+        assert_eq!(unsafe { create(&d, &mut computer) }, 0);
+        let mut out = vec![0u8; 4096];
+        let layout: GetLayout = slot(computer, 2);
+        // SAFETY: the buffer is larger than the structure.
+        assert_eq!(unsafe { layout(computer, out.as_mut_ptr()) }, 0);
+        let size = u64::from_le_bytes(out[0..8].try_into().unwrap()) as usize;
+        let mut tiled = vec![0u8; size];
+        let into: CopyInto = slot(computer, 8);
+        let from: CopyFrom = slot(computer, 9);
+        let mut sources = Vec::new();
+        for mip in 0..8u32 {
+            let (w, h) = ((128u32 >> mip).max(1), (64u32 >> mip).max(1));
+            let source: Vec<u8> = (0..w * h * 4).map(|i| (i * 7 + mip) as u8).collect();
+            // SAFETY: the buffers hold the subresource and the resource.
+            let status = unsafe {
+                into(
+                    computer,
+                    tiled.as_mut_ptr(),
+                    0,
+                    mip,
+                    source.as_ptr(),
+                    w * 4,
+                    0,
+                )
+            };
+            assert_eq!(status, 0, "mip {mip}");
+            sources.push((w, source));
+        }
+        for (mip, (w, source)) in sources.iter().enumerate() {
+            let mut back = vec![0u8; source.len()];
+            // SAFETY: as above.
+            let status = unsafe {
+                from(
+                    computer,
+                    back.as_mut_ptr(),
+                    0,
+                    mip as u32,
+                    0,
+                    tiled.as_ptr(),
+                    w * 4,
+                    0,
+                )
+            };
+            assert_eq!(status, 0, "mip {mip}");
+            assert_eq!(&back, source, "mip {mip}");
+        }
+        let release: Release = slot(computer, 1);
+        // SAFETY: the one reference this call made.
+        unsafe { release(computer) };
     }
 }
 
@@ -340,4 +467,168 @@ fn the_256_byte_modes_pad_each_level_to_256_byte_tiles() {
     let r8 = compute(&tex(16, 16, 1, 61, SwizzleMode(2))).unwrap();
     assert_eq!((r8.tile_width_elements, r8.tile_height_elements), (16, 16));
     assert_eq!(r8.size, 256);
+}
+
+fn runtime(w: u32, h: u32, mips: u32, format: u32, mode: SwizzleMode) -> ResourceLayout {
+    compute_slice_major(&tex(w, h, mips, format, mode)).unwrap()
+}
+
+#[test]
+fn runtime_arrays_are_slice_major() {
+    let mut spec = tex(256, 256, 6, 83, SwizzleMode::SW_64KB_D);
+    spec.depth = 3;
+    let l = compute_slice_major(&spec).unwrap();
+    let one = compute(&tex(256, 256, 6, 83, SwizzleMode::SW_64KB_D)).unwrap();
+    assert!(!l.mip_major);
+    assert_eq!(l.slices, 3);
+    assert_eq!(l.slice_bytes, one.size);
+    assert_eq!(l.size, 3 * one.size);
+    assert_eq!(l.mips, one.mips);
+    let single = compute_slice_major(&tex(64, 64, 3, 71, SwizzleMode::SW_4KB_S)).unwrap();
+    assert_eq!(single.slice_bytes, single.size);
+}
+
+#[test]
+fn the_resource_structure_has_the_measured_strides() {
+    assert_eq!(std::mem::size_of::<abi::MipOut>(), 0x70);
+    assert_eq!(std::mem::size_of::<abi::PlaneOut>(), 0x6c8);
+    assert_eq!(
+        std::mem::offset_of!(abi::PlaneOut, slice_stride_bytes),
+        0x10
+    );
+    assert_eq!(std::mem::offset_of!(abi::ResourceOut, plane), 0x18);
+    assert_eq!(abi::resource_bytes(3), 0x18 + 0x38 + 3 * 0x70);
+    let mut spec = tex(128, 128, 4, 28, SwizzleMode::SW_4KB_S);
+    spec.depth = 4;
+    let layout = compute_slice_major(&spec).unwrap();
+    let out = abi::resource_out(&layout, 3).unwrap();
+    assert_eq!(out.plane[0].slice_stride_bytes, layout.slice_bytes);
+    assert_eq!(out.plane[0].mips[1].offset_bytes, layout.mips[1].offset);
+    assert_eq!(out.plane[0].mips[1].pitch_bytes, layout.mips[1].pitch_bytes);
+    assert_eq!(out.plane[0].mips[1].size_bytes, layout.mips[1].size);
+}
+
+#[test]
+fn tiling_counts_64k_tiles_and_packs_small_mips() {
+    // 1024x1024 BC1: 4x4 blocks of 8 bytes, a 128x64 block tile, which is 512x256 texels.
+    let t = resource_tiling(&tex(1024, 1024, 0, 71, SwizzleMode::SW_64KB_D)).unwrap();
+    assert_eq!(t.shape, [512, 256, 1]);
+    assert_eq!((t.standard_mips, t.packed_mips), (2, 9));
+    assert_eq!(t.total_tiles, 8 + 2 + 1);
+    assert_eq!(t.packed_start_tile, 10);
+    assert_eq!(t.subresources[0].width_tiles, 2);
+    assert_eq!(t.subresources[0].height_tiles, 4);
+    assert_eq!(t.subresources[1].start_tile, 8);
+    assert_eq!(t.subresources[2].start_tile, NO_TILE);
+    // A texture smaller than a tile is all packed.
+    let t = resource_tiling(&tex(64, 64, 1, 28, SwizzleMode::SW_64KB_D)).unwrap();
+    assert_eq!((t.standard_mips, t.packed_mips, t.total_tiles), (0, 1, 1));
+    // An array keeps every slice's chain together.
+    let mut spec = tex(256, 256, 3, 28, SwizzleMode::SW_64KB_D);
+    spec.depth = 3;
+    let t = resource_tiling(&spec).unwrap();
+    assert_eq!(t.total_tiles, 3 * (4 + 1 + 1));
+    assert_eq!(t.subresources.len(), 9);
+    assert_eq!(t.subresources[3].start_tile, 6);
+    // Volumes use the standard 3D tile.
+    let t = resource_tiling(&TextureSpec {
+        dimension: Dimension::D3,
+        depth: 32,
+        ..tex(64, 64, 1, 28, SwizzleMode::SW_64KB_D)
+    })
+    .unwrap();
+    assert_eq!(t.shape, [32, 32, 16]);
+    assert_eq!(t.total_tiles, 2 * 2 * 2);
+    assert!(resource_tiling(&tex(64, 64, 1, 9999, SwizzleMode::SW_64KB_D)).is_err());
+}
+
+fn fill(len: usize, salt: u8) -> Vec<u8> {
+    (0..len)
+        .map(|i| (i.wrapping_mul(31) as u8) ^ salt)
+        .collect()
+}
+
+#[test]
+fn copies_round_trip_through_both_measured_modes() {
+    for (mode, format, mips) in [
+        (SwizzleMode::SW_4KB_S, 28, 8),
+        (SwizzleMode::SW_64KB_D, 28, 9),
+        (SwizzleMode::SW_4KB_S, 71, 6),
+        (SwizzleMode::SW_64KB_D, 61, 4),
+    ] {
+        let l = runtime(512, 256, mips, format, mode);
+        let mut tiled = vec![0u8; l.size as usize];
+        for m in 0..l.mips.len() {
+            let row = l.mips[m].width_elements as usize * l.element_bytes as usize;
+            let source = fill(row * l.mips[m].height_elements as usize, m as u8);
+            copy_into(&l, mode, Dimension::D2, m as u32, &source, 0, 0, &mut tiled).unwrap();
+            let mut back = vec![0u8; source.len()];
+            copy_from(&l, mode, Dimension::D2, m as u32, &tiled, 0, 0, &mut back).unwrap();
+            assert_eq!(back, source, "mode {} format {format} mip {m}", mode.0);
+        }
+    }
+}
+
+#[test]
+fn a_copied_mip_lands_where_the_tile_equation_puts_it() {
+    use assets::texture::tiling::{Region, TileSize, detile};
+    let mode = SwizzleMode::SW_4KB_S;
+    let l = runtime(256, 128, 1, 28, mode);
+    let source = fill(256 * 128 * 4, 3);
+    let mut tiled = vec![0u8; l.size as usize];
+    copy_into(&l, mode, Dimension::D2, 0, &source, 0, 0, &mut tiled).unwrap();
+    let region = Region {
+        tile: TileSize::K4,
+        log2_element: 2,
+        tiles_per_row: l.mips[0].padded_width_elements / l.tile_width_elements,
+        origin_x: 0,
+        origin_y: 0,
+        width: 256,
+        height: 128,
+    };
+    assert_eq!(detile(&region, &tiled).unwrap(), source);
+}
+
+#[test]
+fn array_slices_sit_a_slice_apart_and_pitches_are_honoured() {
+    let mode = SwizzleMode::SW_4KB_S;
+    let mut spec = tex(64, 64, 1, 28, mode);
+    spec.depth = 3;
+    let l = compute_slice_major(&spec).unwrap();
+    let mut tiled = vec![0u8; l.size as usize];
+    // Rows padded to 300 bytes.
+    let mut padded = vec![0xEEu8; 300 * 64];
+    let tight = fill(64 * 4 * 64, 9);
+    for y in 0..64 {
+        padded[y * 300..y * 300 + 256].copy_from_slice(&tight[y * 256..(y + 1) * 256]);
+    }
+    copy_into(&l, mode, Dimension::D2, 2, &padded, 300, 0, &mut tiled).unwrap();
+    assert!(tiled[..2 * l.slice_bytes as usize].iter().all(|&b| b == 0));
+    let mut back = vec![0u8; tight.len()];
+    copy_from(&l, mode, Dimension::D2, 2, &tiled, 0, 0, &mut back).unwrap();
+    assert_eq!(back, tight);
+}
+
+#[test]
+fn linear_and_unmeasured_modes_are_told_apart() {
+    let l = runtime(100, 10, 1, 28, SwizzleMode::LINEAR);
+    let mut memory = vec![0u8; l.size as usize];
+    let source = fill(100 * 4 * 10, 5);
+    let mode = SwizzleMode::LINEAR;
+    copy_into(&l, mode, Dimension::D2, 0, &source, 0, 0, &mut memory).unwrap();
+    assert_eq!(&memory[512..512 + 400], &source[400..800]);
+    let mode = SwizzleMode::SW_64KB_R_X;
+    let l = runtime(64, 64, 1, 28, mode);
+    let mut memory = vec![0u8; l.size as usize];
+    let result = copy_into(
+        &l,
+        mode,
+        Dimension::D2,
+        0,
+        &[0u8; 64 * 64 * 4],
+        0,
+        0,
+        &mut memory,
+    );
+    assert_eq!(result, Err(CopyError::Mode(22)));
 }
