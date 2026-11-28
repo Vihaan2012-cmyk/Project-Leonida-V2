@@ -8,8 +8,9 @@ use std::time::Duration;
 
 use xbox_d3d12::com::{self, Guid, iid};
 use xbox_d3d12::device::{Integration, create_device};
-use xbox_d3d12::queue::{Executor, QueueInfo};
+use xbox_d3d12::queue::{Executor, QueueInfo, TileCall};
 use xbox_d3d12::stream::{Command, CommandStream, GlobalBarrier};
+use xbox_d3d12::tilex::{TileEntry, TileMapX};
 
 type Ptr = *mut c_void;
 
@@ -35,12 +36,19 @@ fn guid_bytes(g: &Guid) -> [u8; 16] {
 struct Capture {
     streams: Mutex<Vec<Arc<CommandStream>>>,
     queues: Mutex<Vec<u32>>,
+    tiles: Mutex<Vec<TileMapX>>,
 }
 
 impl Executor for Capture {
     fn execute(&self, queue: &QueueInfo, lists: &[Arc<CommandStream>]) {
         self.queues.lock().unwrap().push(queue.queue_type);
         self.streams.lock().unwrap().extend(lists.iter().cloned());
+    }
+
+    fn tile_mappings(&self, _queue: &QueueInfo, call: TileCall) {
+        if let TileCall::MapX(map) = call {
+            self.tiles.lock().unwrap().push(map);
+        }
     }
 }
 
@@ -763,14 +771,9 @@ fn the_queue_answers_the_slots_the_executable_calls() {
         assert_eq!(get_desc(desc.as_mut_ptr(), queue), desc.as_mut_ptr());
         assert_eq!(desc[0], 0);
 
-        let tiles: unsafe extern "win64" fn(Ptr, u32, *const u8, *const u8, u32, u32) -> u32 =
+        let tiles: unsafe extern "win64" fn(Ptr, u32, *const u8, u64, u32, u32) -> u32 =
             slot(queue, 31);
-        assert_eq!(tiles(queue, 0, std::ptr::null(), std::ptr::null(), 0, 0), 0);
-        assert!(
-            com::notes()
-                .iter()
-                .any(|n| n.starts_with("ID3D12CommandQueue slot 31"))
-        );
+        assert_eq!(tiles(queue, 0, std::ptr::null(), 0, 0, 0), 0);
 
         let close: unsafe extern "win64" fn(Ptr) -> u32 = slot(list, 9);
         assert_eq!(close(list), 0);
@@ -947,4 +950,69 @@ fn the_pool_reset_slot_and_the_allocator_callback_slot_succeed() {
         assert_eq!(reset_x(list, allocator, std::ptr::null_mut(), 0), 0);
         assert_eq!(close(list), 0);
     }
+}
+
+#[test]
+fn queue_slot_31_copies_the_titles_regions_and_hands_them_to_the_executor_in_order() {
+    let capture = Arc::new(Capture::default());
+    let device = new_device(capture.clone());
+    let queue = make_queue(device, 0, true);
+
+    let gpu = 0x2_0000_0000u64;
+    let pool = 0x4_0000_0000u64;
+    let words = |entries: &[[u32; 3]]| -> Vec<u32> { entries.iter().flatten().copied().collect() };
+    let first = words(&[[1, 7, 1], [1, 8, 1]]);
+    let second = words(&[[2, 0, 3]]);
+    let mut records = Vec::new();
+    for (address, entries, count) in [(gpu, &first, 2u32), (gpu + 0x40_0000, &second, 1)] {
+        records.extend_from_slice(&address.to_le_bytes());
+        records.extend_from_slice(&count.to_le_bytes());
+        records.extend_from_slice(&0u32.to_le_bytes());
+        records.extend_from_slice(&(entries.as_ptr() as u64).to_le_bytes());
+    }
+    // SAFETY: slot 31 takes `(count, regions, pool, pool_tiles, 0)`; the arrays outlive the call.
+    let result = unsafe {
+        let map_tiles: unsafe extern "win64" fn(Ptr, u32, *const u8, u64, u32, u32) -> u32 =
+            slot(queue, 31);
+        let result = map_tiles(queue, 2, records.as_ptr(), pool, 4096, 0);
+        // the arrays are gone once the call returns
+        records.fill(0xFF);
+        result
+    };
+    assert_eq!(result, 0);
+    // SAFETY: the object is a queue of this layer.
+    unsafe { xbox_d3d12::queue::queue_of(queue) }
+        .expect("a queue")
+        .flush();
+
+    let tiles = capture.tiles.lock().unwrap();
+    assert_eq!(tiles.len(), 1);
+    let map = &tiles[0];
+    assert_eq!((map.pool, map.pool_tiles), (pool, 4096));
+    assert_eq!(map.regions.len(), 2);
+    assert_eq!(map.regions[0].address, gpu);
+    assert_eq!(
+        map.regions[0].entries,
+        vec![
+            TileEntry {
+                kind: 1,
+                tile: 7,
+                count: 1
+            },
+            TileEntry {
+                kind: 1,
+                tile: 8,
+                count: 1
+            }
+        ]
+    );
+    assert_eq!(map.regions[1].address, gpu + 0x40_0000);
+    assert_eq!(
+        map.regions[1].entries,
+        vec![TileEntry {
+            kind: 2,
+            tile: 0,
+            count: 3
+        }]
+    );
 }

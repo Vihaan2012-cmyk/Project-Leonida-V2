@@ -935,8 +935,9 @@ unsafe extern "win64" fn d_register_crash_callback_50(
     S_OK
 }
 
-/// Slot 74, `(address, pages, &out)`: the title registers the range of 64 KiB pages it reserved before mapping
-/// it with queue slot 31, and keeps the word written to `out` without reading it again. Accepted; the word is 1.
+/// Slot 74, `(address, pages, &out)`: the title registers its pool of 64 KiB pages (the `pool` it later gives queue
+/// slot 31, which maps tiles of it, see `tilex`), and keeps the word written to `out` without reading it again.
+/// Accepted; the word is 1.
 unsafe extern "win64" fn d_register_virtual_range_74(
     _this: *mut c_void,
     _address: u64,
