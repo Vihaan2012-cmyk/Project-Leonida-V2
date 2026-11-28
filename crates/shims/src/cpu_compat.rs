@@ -10,6 +10,19 @@
 //!   which grows at a fixed rate as MPERF does. Any other `ecx` reads 0, as the instruction does for an
 //!   unsupported register.
 //!
+//! The SSE4a field instructions, which Intel processors lack, fault the same way: a boot stopped on
+//! `INSERTQ xmm0, xmm1, 16, 16` (`F2 0F 78 C1 10 10`) at rva 0x2e7ff1 once the start screen was passed. Both forms of
+//! each work on the low 64 bits of an XMM register; the upper 64 bits, which the instructions leave undefined,
+//! are kept:
+//!
+//! - `EXTRQ` (`66 0F 78 /0 ib ib`, `66 0F 79 /r`): the field `length` bits long at bit `index` moves to bit 0, the
+//!   rest becomes zeros. The register form takes `length` from bits 5:0 of the second register and `index` from
+//!   bits 13:8.
+//! - `INSERTQ` (`F2 0F 78 /r ib ib`, `F2 0F 79 /r`): the low `length` bits of the second register replace the field
+//!   at bit `index` of the first. The register form takes `length` from bits 69:64 and `index` from bits 77:72.
+//!
+//! A `length` of 0 means 64. A REX prefix between the mandatory prefix and `0F` selects `xmm8`-`xmm15`.
+//!
 //! Each emulated instruction costs an exception; the first one at each address is noted with its count so far,
 //! and a hot site can be patched instead.
 
@@ -34,6 +47,8 @@ pub enum Emulated {
     Monitorx,
     Mwaitx,
     Rdpru,
+    Extrq,
+    Insertq,
 }
 
 impl Emulated {
@@ -48,6 +63,108 @@ impl Emulated {
     }
 
     pub const LENGTH: u64 = 3;
+}
+
+/// An SSE4a field instruction: `EXTRQ` or `INSERTQ`, with its registers, its field for the immediate forms, and
+/// its length in bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Field {
+    pub insert: bool,
+    pub dest: usize,
+    pub source: usize,
+    /// `(length, index)` of an immediate form; a register form reads them from `source`.
+    pub field: Option<(u32, u32)>,
+    pub bytes: u64,
+}
+
+impl Field {
+    pub fn decode(bytes: [u8; 7]) -> Option<Field> {
+        let insert = match bytes[0] {
+            0x66 => false,
+            0xF2 => true,
+            _ => return None,
+        };
+        let (rex, at) = if bytes[1] & 0xF0 == 0x40 {
+            (bytes[1], 2)
+        } else {
+            (0, 1)
+        };
+        if bytes[at] != 0x0F {
+            return None;
+        }
+        let immediate = match bytes[at + 1] {
+            0x78 => true,
+            0x79 => false,
+            _ => return None,
+        };
+        let modrm = bytes[at + 2];
+        if modrm >> 6 != 3 {
+            return None;
+        }
+        let reg_field = (modrm >> 3) & 7;
+        if !insert && immediate && reg_field != 0 {
+            return None;
+        }
+        let reg = usize::from(reg_field) | if rex & 4 != 0 { 8 } else { 0 };
+        let rm = usize::from(modrm & 7) | if rex & 1 != 0 { 8 } else { 0 };
+        let (dest, source) = if !insert && immediate {
+            (rm, rm)
+        } else {
+            (reg, rm)
+        };
+        let field = immediate.then(|| {
+            (
+                u32::from(bytes[at + 3] & 0x3F),
+                u32::from(bytes[at + 4] & 0x3F),
+            )
+        });
+        Some(Field {
+            insert,
+            dest,
+            source,
+            field,
+            bytes: at as u64 + 3 + if immediate { 2 } else { 0 },
+        })
+    }
+
+    /// The new low 64 bits of the destination, given the destination's low half and the source's two halves.
+    pub fn apply(&self, dest: u64, source_low: u64, source_high: u64) -> u64 {
+        match (self.insert, self.field) {
+            (false, Some((length, index))) => extract(dest, length, index),
+            (false, None) => extract(
+                dest,
+                (source_low & 0x3F) as u32,
+                ((source_low >> 8) & 0x3F) as u32,
+            ),
+            (true, Some((length, index))) => insert(dest, source_low, length, index),
+            (true, None) => insert(
+                dest,
+                source_low,
+                (source_high & 0x3F) as u32,
+                ((source_high >> 8) & 0x3F) as u32,
+            ),
+        }
+    }
+}
+
+/// The mask of a field `length` bits long; 0 means 64.
+fn field_mask(length: u32) -> u64 {
+    if length == 0 || length >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << length) - 1
+    }
+}
+
+/// `EXTRQ`: the field `length` bits long at bit `index` of `value`, at bit 0.
+pub fn extract(value: u64, length: u32, index: u32) -> u64 {
+    (value >> index) & field_mask(length)
+}
+
+/// `INSERTQ`: `dest` with the field `length` bits long at bit `index` replaced by the low bits of `source`.
+pub fn insert(dest: u64, source: u64, length: u32, index: u32) -> u64 {
+    let mask = field_mask(length);
+    (dest & !(mask << index)) | ((source & mask) << index)
 }
 
 /// The start of the cache line `CLZERO` clears for the address in `rax`.
@@ -85,7 +202,29 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     // SAFETY: the faulting instruction's bytes were just fetched by the CPU, so they are readable.
     let bytes = unsafe { std::ptr::read_unaligned(rip as *const [u8; 3]) };
     let Some(what) = Emulated::decode(bytes) else {
-        return EXCEPTION_CONTINUE_SEARCH;
+        // SAFETY: as above; an SSE4a field instruction is at most seven bytes long.
+        let longer = unsafe { std::ptr::read_unaligned(rip as *const [u8; 7]) };
+        let Some(field) = Field::decode(longer) else {
+            return EXCEPTION_CONTINUE_SEARCH;
+        };
+        // SAFETY: the context of a fault on x86-64 carries the XMM registers in its legacy save area.
+        let xmm = unsafe { &mut context.Anonymous.FltSave.XmmRegisters };
+        let (source_low, source_high) = (xmm[field.source].Low, xmm[field.source].High as u64);
+        xmm[field.dest].Low = field.apply(xmm[field.dest].Low, source_low, source_high);
+        context.Rip = rip + field.bytes;
+        let count = EMULATED.fetch_add(1, Ordering::Relaxed) + 1;
+        let what = if field.insert {
+            Emulated::Insertq
+        } else {
+            Emulated::Extrq
+        };
+        if first_at(rip, what) {
+            note(format!(
+                "{what:?} at {} is emulated (this CPU lacks it); {count} emulated so far",
+                image_offset(rip as usize)
+            ));
+        }
+        return EXCEPTION_CONTINUE_EXECUTION;
     };
     match what {
         Emulated::Clzero => {
@@ -94,6 +233,7 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
             unsafe { std::ptr::write_bytes(start as *mut u8, 0, LINE as usize) };
         }
         Emulated::Monitorx | Emulated::Mwaitx => std::hint::spin_loop(),
+        Emulated::Extrq | Emulated::Insertq => return EXCEPTION_CONTINUE_SEARCH,
         Emulated::Rdpru => {
             // SAFETY: `rdtsc` is available on every x86-64 processor.
             let tsc = unsafe { core::arch::x86_64::_rdtsc() };
@@ -161,6 +301,96 @@ mod tests {
         assert_eq!(rdpru(0, 0x1_2345_6789), (0x1, 0x2345_6789));
         assert_eq!(rdpru(1, 0x1_2345_6789), (0x1, 0x2345_6789));
         assert_eq!(rdpru(2, 0x1_2345_6789), (0, 0));
+    }
+
+    #[test]
+    fn sse4a_field_instructions_are_decoded_with_their_registers_and_lengths() {
+        let pad = |b: &[u8]| {
+            let mut out = [0x90u8; 7];
+            out[..b.len()].copy_from_slice(b);
+            out
+        };
+        assert_eq!(
+            Field::decode(pad(&[0xF2, 0x0F, 0x78, 0xC1, 0x10, 0x10])),
+            Some(Field {
+                insert: true,
+                dest: 0,
+                source: 1,
+                field: Some((16, 16)),
+                bytes: 6
+            })
+        );
+        assert_eq!(
+            Field::decode(pad(&[0xF2, 0x45, 0x0F, 0x79, 0xC1])),
+            Some(Field {
+                insert: true,
+                dest: 8,
+                source: 9,
+                field: None,
+                bytes: 5
+            })
+        );
+        assert_eq!(
+            Field::decode(pad(&[0x66, 0x0F, 0x78, 0xC2, 0x08, 0x04])),
+            Some(Field {
+                insert: false,
+                dest: 2,
+                source: 2,
+                field: Some((8, 4)),
+                bytes: 6
+            })
+        );
+        assert_eq!(
+            Field::decode(pad(&[0x66, 0x0F, 0x78, 0xCA, 0x08, 0x04])),
+            None,
+            "the immediate form of EXTRQ has 0 in its reg field"
+        );
+        assert_eq!(
+            Field::decode(pad(&[0x66, 0x0F, 0x58, 0xC1])),
+            None,
+            "addpd is not ours"
+        );
+    }
+
+    #[test]
+    fn extract_and_insert_move_a_field_and_zero_length_means_64() {
+        assert_eq!(extract(0x1234_5678, 8, 8), 0x56);
+        assert_eq!(extract(0xFFFF_0000_0000_0001, 0, 0), 0xFFFF_0000_0000_0001);
+        assert_eq!(insert(0xAAAA_AAAA, 0x1234, 16, 16), 0x1234_AAAA);
+        assert_eq!(insert(0x1111, 0xFFFF_FFFF, 4, 60), 0xF000_0000_0000_1111);
+        assert_eq!(insert(5, 9, 0, 0), 9);
+    }
+
+    /// Real SSE4a instructions run through the handler on a CPU that lacks them (on AMD they simply run).
+    #[test]
+    fn insertq_and_extrq_in_running_code_give_what_the_hardware_gives() {
+        install();
+        let inserted: u64;
+        let extracted: u64;
+        // SAFETY: the instructions only touch xmm0, xmm1 and xmm2, which the blocks declare they clobber.
+        unsafe {
+            core::arch::asm!(
+                "movq xmm0, {a}",
+                "movq xmm1, {b}",
+                ".byte 0xf2, 0x0f, 0x78, 0xc1, 0x10, 0x10",
+                "movq {r}, xmm0",
+                a = in(reg) 0x1111_2222_3333_4444u64,
+                b = in(reg) 0xABCDu64,
+                r = out(reg) inserted,
+                out("xmm0") _,
+                out("xmm1") _,
+            );
+            core::arch::asm!(
+                "movq xmm2, {a}",
+                ".byte 0x66, 0x0f, 0x78, 0xc2, 0x08, 0x04",
+                "movq {r}, xmm2",
+                a = in(reg) 0x0000_0000_0000_0ab0u64,
+                r = out(reg) extracted,
+                out("xmm2") _,
+            );
+        }
+        assert_eq!(inserted, 0x1111_2222_ABCD_4444);
+        assert_eq!(extracted, 0xAB);
     }
 
     /// A real `CLZERO` run through the handler on a CPU that lacks it (on AMD it simply runs).
