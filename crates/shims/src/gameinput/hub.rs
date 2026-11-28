@@ -493,9 +493,11 @@ impl Hub {
         jobs
     }
 
+    /// The newest two readings stay however old they are, so a title that polls late still finds the reading
+    /// before the current one and sees the edge between them.
     fn prune(device: &mut Device, now: u64) {
         while device.history.len() > HISTORY_MAX
-            || (device.history.len() >= 2 && device.history[1].timestamp + HISTORY_AGE_US < now)
+            || (device.history.len() > 2 && device.history[1].timestamp + HISTORY_AGE_US < now)
         {
             if let Some(old) = device.history.pop_front() {
                 device.dropped = device.dropped.max(old.order);

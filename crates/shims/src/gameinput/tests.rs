@@ -1081,3 +1081,92 @@ fn wheel_notches_press_the_bound_button_once_each() {
     }
     assert_eq!(presses, 2);
 }
+
+fn press_enter(hub: &Hub, down: bool) {
+    hub.input(RawInput::Key {
+        virtual_key: vk::RETURN,
+        scan_code: 0x1C,
+        down,
+    });
+}
+
+/// The title registers one blocking gamepad device callback, files the device by the id in its info block,
+/// and reads gamepad readings of that device: a held Enter has to be a held A there.
+#[test]
+fn a_held_enter_is_a_held_a_on_the_pad_the_title_enumerated() {
+    let (hub, clock) = merged();
+    let gi = Gi::new(&hub);
+    let (log, context) = Log::leak();
+    gi.register_device(
+        std::ptr::null_mut(),
+        kind::GAMEPAD,
+        status::CONNECTED,
+        2,
+        context,
+        on_device,
+    );
+    assert_eq!(log.lines(), ["device 0x7 0x0 true"]);
+    let pad = hub.device_com(super::hub::VIRTUAL_PAD).unwrap() as P;
+    let id = Device(pad).info().device_id;
+    assert_ne!(id, [0; 32]);
+    let (hr, found) = gi.find_device(&id);
+    assert_eq!(hr, S_OK);
+    assert_eq!(found.0, pad);
+
+    hub.input(RawInput::Focus(true));
+    press_enter(&hub, true);
+    clock.advance_ms(3000);
+    hub.tick();
+    let (hr, held) = gi.current(kind::GAMEPAD, pad);
+    assert_eq!(hr, S_OK);
+    assert_eq!(held.gamepad().unwrap().buttons, buttons::A);
+    assert_eq!(held.ui(), Some(ui::ACCEPT));
+    assert_eq!(held.device().0, pad);
+
+    press_enter(&hub, false);
+    clock.advance_ms(2000);
+    hub.tick();
+    let (hr, released) = gi.current(kind::GAMEPAD, pad);
+    assert_eq!(hr, S_OK);
+    assert_eq!(released.gamepad().unwrap().buttons, 0);
+    let (hr, before) = gi.previous(&released, kind::GAMEPAD, pad);
+    assert_eq!(hr, S_OK, "a late poll still finds the reading before");
+    assert_eq!(before.gamepad().unwrap().buttons, buttons::A);
+}
+
+#[test]
+fn a_held_space_is_a_held_a_and_ignored_until_the_window_has_focus() {
+    let (hub, _) = merged();
+    let gi = Gi::new(&hub);
+    hub.input(RawInput::Focus(false));
+    hub.input(RawInput::Key {
+        virtual_key: vk::SPACE,
+        scan_code: 0x39,
+        down: true,
+    });
+    let (_, r) = gi.current(kind::GAMEPAD, std::ptr::null_mut());
+    assert_eq!(r.gamepad().unwrap().buttons, 0);
+    hub.input(RawInput::Focus(true));
+    hub.input(RawInput::Key {
+        virtual_key: vk::SPACE,
+        scan_code: 0x39,
+        down: true,
+    });
+    let (_, r) = gi.current(kind::GAMEPAD, std::ptr::null_mut());
+    assert_eq!(r.gamepad().unwrap().buttons, buttons::A);
+}
+
+#[test]
+fn a_controller_a_button_reaches_the_title_through_the_keyboard_pad_in_merged_mode() {
+    let (hub, _) = merged();
+    let gi = Gi::new(&hub);
+    hub.connect_pad(1, &pad("Pad", 1));
+    hub.pad_state(1, state(buttons::A, 0.0));
+    let (hr, r) = gi.current(kind::GAMEPAD, std::ptr::null_mut());
+    assert_eq!(hr, S_OK);
+    assert_eq!(r.gamepad().unwrap().buttons, buttons::A);
+    assert_eq!(
+        hub.device_of_com(r.device().0 as usize),
+        Some(super::hub::VIRTUAL_PAD)
+    );
+}
