@@ -43,27 +43,36 @@ pub fn parse_holds(text: &str) -> Option<Holds> {
 /// keyboard gamepad) for `hold` seconds every `every` seconds from `first` seconds after start, as a player would
 /// at a "hold to continue" screen.
 fn hold_accept(holds: Holds) {
-    use shims::gameinput::{RawInput, submit_input};
-    const RETURN: u8 = 0x0D;
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_secs(holds.first));
         loop {
             shims::trace::note("LEONIDA_HOLD_ACCEPT: holding Enter".to_string());
-            submit_input(RawInput::Focus(true));
-            submit_input(RawInput::Key {
-                virtual_key: RETURN,
-                scan_code: 0x1C,
-                down: true,
-            });
+            for event in accept_events(true) {
+                shims::gameinput::submit_input(event);
+            }
             std::thread::sleep(std::time::Duration::from_secs(holds.hold));
-            submit_input(RawInput::Key {
-                virtual_key: RETURN,
-                scan_code: 0x1C,
-                down: false,
-            });
+            for event in accept_events(false) {
+                shims::gameinput::submit_input(event);
+            }
             std::thread::sleep(std::time::Duration::from_secs(holds.every - holds.hold));
         }
     });
+}
+
+/// What the window forwards for Enter going down (after the window gained focus) or up.
+fn accept_events(down: bool) -> Vec<shims::gameinput::RawInput> {
+    use shims::gameinput::RawInput;
+    const RETURN: u8 = 0x0D;
+    let key = RawInput::Key {
+        virtual_key: RETURN,
+        scan_code: 0x1C,
+        down,
+    };
+    if down {
+        vec![RawInput::Focus(true), key]
+    } else {
+        vec![key]
+    }
 }
 
 #[cfg(test)]
@@ -257,5 +266,27 @@ up = \"jump\"
                 || name.starts_with("Wheel");
             assert!(known, "{name}");
         }
+    }
+
+    #[test]
+    fn the_test_hold_reaches_the_title_as_a_held_a_on_the_pad_it_enumerates() {
+        use shims::gameinput::abi::kind;
+        use shims::gameinput::{Hub, InputConfig};
+        let hub = Hub::new(InputConfig::default());
+        let held = |hub: &Hub| {
+            hub.current_reading(kind::GAMEPAD, None)
+                .unwrap()
+                .pad
+                .buttons
+        };
+        assert_eq!(held(&hub), 0);
+        for event in accept_events(true) {
+            hub.input(event);
+        }
+        assert_eq!(held(&hub), buttons::A);
+        for event in accept_events(false) {
+            hub.input(event);
+        }
+        assert_eq!(held(&hub), 0);
     }
 }
