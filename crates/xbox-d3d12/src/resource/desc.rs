@@ -172,6 +172,16 @@ impl ResourceDesc {
         self.flags & flag != 0
     }
 
+    /// A texture that asks for 4 KiB placement with its layout left open, which the title does for every texture of
+    /// at most 64 KiB of texels: the console lays those out in 4 KiB tiles, which is how the title's packs hold them
+    /// and how it sizes their streamed reads. One the GPU renders to keeps the 64 KiB tiling.
+    pub fn small_placement(&self) -> bool {
+        self.alignment == SMALL_ALIGNMENT
+            && !self.is_buffer()
+            && self.sample_count <= 1
+            && !self.has_flag(ALLOW_RENDER_TARGET | ALLOW_DEPTH_STENCIL)
+    }
+
     /// A texture only sampled: nothing renders to it or writes it from a shader, so its game memory is read only
     /// once, to make its image.
     pub fn detiles_for_sampling(&self) -> bool {
@@ -239,13 +249,15 @@ impl ResourceDesc {
     }
 
     /// How the texture's memory is arranged. A volume, a multisampled texture and the PC's own layouts are read
-    /// as rows; a texture the title left the layout of takes the 64 KiB tiling.
+    /// as rows; a texture the title left the layout of takes the 64 KiB tiling, or the 4 KiB one when it asks for
+    /// small placement and nothing renders to it (`small_placement`).
     pub fn storage(&self) -> Storage {
         if self.is_buffer() || self.dimension == Dimension::Texture3D || self.sample_count > 1 {
             return Storage::RowMajor;
         }
         match self.layout {
             Layout::RowMajor | Layout::Standard64K => Storage::RowMajor,
+            Layout::Unknown if self.small_placement() => Storage::Tiled(TileMode::Sw4kS),
             Layout::Unknown | Layout::Undefined64K => Storage::Tiled(TileMode::Sw64kD),
             Layout::Swizzle(swizzle::LINEAR) => Storage::RowMajor,
             Layout::Swizzle(number) => match TileMode::from_swizzle(number) {

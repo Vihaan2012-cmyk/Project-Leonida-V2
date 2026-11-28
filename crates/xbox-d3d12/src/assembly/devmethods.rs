@@ -204,13 +204,21 @@ unsafe extern "win64" fn d_resource_allocation_info(
         let Some(desc) = (unsafe { read_resource_desc(descs.add(56 * i)) }) else {
             continue;
         };
-        if let Ok(AllocationInfo {
-            size: s,
-            alignment: a,
-        }) = desc.allocation_info()
-        {
-            size = size.next_multiple_of(a) + s;
-            alignment = alignment.max(a);
+        match desc.allocation_info() {
+            Ok(AllocationInfo {
+                size: s,
+                alignment: a,
+            }) => {
+                if desc.alignment == crate::resource::desc::SMALL_ALIGNMENT && a != desc.alignment {
+                    note_small_refused(&desc, s, a);
+                }
+                size = size.next_multiple_of(a) + s;
+                alignment = alignment.max(a);
+            }
+            Err(e) => com::note_once(format!(
+                "GetResourceAllocationInfo: no answer for a {:?} {}x{} of format {}: {e}",
+                desc.dimension, desc.width, desc.height, desc.format
+            )),
         }
     }
     // SAFETY: `buffer` has room for 16 bytes.
@@ -219,6 +227,30 @@ unsafe extern "win64" fn d_resource_allocation_info(
         *buffer.add(1) = alignment.max(1);
     }
     buffer
+}
+
+/// Notes the first few 4 KiB placement requests answered with a larger alignment, one per distinct shape.
+fn note_small_refused(desc: &crate::resource::desc::ResourceDesc, size: u64, alignment: u64) {
+    static SEEN: std::sync::Mutex<Vec<(u32, u32, u32)>> = std::sync::Mutex::new(Vec::new());
+    let key = (desc.format, desc.layout.raw(), desc.flags);
+    let mut seen = SEEN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if seen.len() >= 32 || seen.contains(&key) {
+        return;
+    }
+    seen.push(key);
+    com::note_once(format!(
+        "GetResourceAllocationInfo: 4 KiB placement asked for a {:?} {}x{}x{} with {} mips, format {}, layout {:#x}, flags {:#x}; answered {size:#x} bytes at {alignment:#x}",
+        desc.dimension,
+        desc.width,
+        desc.height,
+        desc.depth_or_array_size,
+        desc.mip_levels,
+        desc.format,
+        desc.layout.raw(),
+        desc.flags
+    ));
 }
 
 /// Slot 108, `GetResourceAllocationInfo1`: slot 25's arguments and a sixth, an array of `count` 24-byte

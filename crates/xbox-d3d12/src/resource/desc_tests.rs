@@ -181,6 +181,23 @@ fn a_4k_tiled_texture_that_asks_for_small_placement_gets_4k_alignment() {
 }
 
 #[test]
+fn an_open_layout_with_small_placement_is_4k_tiled_and_4k_aligned() {
+    use super::tiling::TileMode;
+    let mut desc = ResourceDesc::texture_2d(dxgi::R8G8B8A8_UNORM, 32, 32, 1);
+    desc.layout = Layout::Unknown;
+    desc.alignment = 4096;
+    assert_eq!(desc.storage(), Storage::Tiled(TileMode::Sw4kS));
+    let info = desc.allocation_info().unwrap();
+    assert_eq!((info.size, info.alignment), (4096, 4096));
+    desc.flags = ALLOW_RENDER_TARGET;
+    assert_eq!(desc.storage(), Storage::Tiled(TileMode::Sw64kD));
+    assert_eq!(desc.allocation_info().unwrap().alignment, 65536);
+    desc.flags = 0;
+    desc.alignment = 0;
+    assert_eq!(desc.storage(), Storage::Tiled(TileMode::Sw64kD));
+}
+
+#[test]
 fn a_linear_texture_is_sized_by_rows_not_tiles() {
     let mut desc = with_layout(Layout::Swizzle(0));
     desc.height = 1000;
