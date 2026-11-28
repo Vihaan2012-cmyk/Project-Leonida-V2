@@ -26,7 +26,7 @@ use super::shared::SharedImages;
 use super::va::{VaAllocator, commit_host, release_host};
 use crate::descriptor::format::Kind;
 use crate::descriptor::gfx10;
-use crate::descriptor::vulkan::{ViewInfo, view_info};
+use crate::descriptor::vulkan::{ViewInfo, fit_view, view_info};
 use crate::memory::{AddressSpace, Handles, LOW_LIMIT, MemoryError, PAGE, SyncPolicy};
 
 pub type ResourceId = u32;
@@ -545,6 +545,13 @@ impl Resources {
         if format.kind != Kind::Color {
             info.format = gpu.format;
         }
+        fit_view(
+            &mut info,
+            gpu.format,
+            gpu.mutable_format,
+            gpu.mips,
+            gpu.layers,
+        );
         Some((r, info))
     }
 

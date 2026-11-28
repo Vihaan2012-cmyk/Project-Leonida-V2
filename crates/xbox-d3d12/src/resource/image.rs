@@ -18,6 +18,8 @@ pub enum ImageError {
     Unsupported(vk::Format),
     #[error("no device-local memory type fits the image")]
     NoMemory,
+    #[error("a multisampled image has no texels to copy")]
+    Multisampled,
     #[error("subresource {mip}/{layer} is outside the image")]
     Subresource { mip: u32, layer: u32 },
     #[error("{0}")]
@@ -35,6 +37,10 @@ pub struct GpuImage {
     pub layers: u32,
     pub samples: u32,
     pub aspect: vk::ImageAspectFlags,
+    /// The usages the image was made with: `supported_usage` may have dropped some the description asked for.
+    pub usage: vk::ImageUsageFlags,
+    /// Whether views of the image may take other formats of its class.
+    pub mutable_format: bool,
 }
 
 fn usage_for(desc: &ResourceDesc, info: &Format) -> vk::ImageUsageFlags {
@@ -170,6 +176,8 @@ impl GpuImage {
             layers: self.layers,
             samples: self.samples,
             aspect: self.aspect,
+            usage: self.usage,
+            mutable_format: self.mutable_format,
         }
     }
 
@@ -191,6 +199,28 @@ impl GpuImage {
         if info.typeless
             || info.vulkan != format
             || desc.has_flag(super::desc::ALLOW_UNORDERED_ACCESS)
+        {
+            flags |= vk::ImageCreateFlags::MUTABLE_FORMAT;
+        }
+        let fits = |flags: vk::ImageCreateFlags| {
+            // SAFETY: a pure query on the physical device the handles name.
+            unsafe {
+                h.instance
+                    .get_physical_device_image_format_properties(
+                        h.physical,
+                        format,
+                        ty,
+                        vk::ImageTiling::OPTIMAL,
+                        usage,
+                        flags,
+                    )
+                    .is_ok()
+            }
+        };
+        // A descriptor may view the image as another format of its class (an sRGB image as UNORM).
+        if info.kind == Kind::Color
+            && !flags.contains(vk::ImageCreateFlags::MUTABLE_FORMAT)
+            && fits(flags | vk::ImageCreateFlags::MUTABLE_FORMAT)
         {
             flags |= vk::ImageCreateFlags::MUTABLE_FORMAT;
         }
@@ -271,6 +301,8 @@ impl GpuImage {
                 layers,
                 samples: desc.sample_count.max(1),
                 aspect: aspect_of(info, format),
+                usage,
+                mutable_format: flags.contains(vk::ImageCreateFlags::MUTABLE_FORMAT),
             };
             made.to_general(h)?;
             Ok(made)
@@ -424,6 +456,9 @@ impl GpuImage {
     /// Writes one subresource from tightly packed rows of blocks, and waits for the copy.
     pub fn upload(&self, h: &Handles, mip: u32, layer: u32, rows: &[u8]) -> Result<(), ImageError> {
         self.check(mip, layer)?;
+        if self.samples > 1 {
+            return Ok(());
+        }
         let (buffer, memory, mapped) = Self::staging(h, rows.len().max(1) as u64)?;
         // SAFETY: `mapped` is a mapping of at least `rows.len()` bytes.
         unsafe { std::ptr::copy_nonoverlapping(rows.as_ptr(), mapped, rows.len()) };
@@ -461,6 +496,9 @@ impl GpuImage {
         bytes: usize,
     ) -> Result<Vec<u8>, ImageError> {
         self.check(mip, layer)?;
+        if self.samples > 1 {
+            return Err(ImageError::Multisampled);
+        }
         let (buffer, memory, mapped) = Self::staging(h, bytes.max(1) as u64)?;
         let region = [vk::BufferImageCopy::default()
             .image_subresource(

@@ -52,7 +52,7 @@ impl AddressSpace {
         len: u64,
     ) -> Result<(vk::DeviceMemory, Option<Mirror>, Grant), MemoryError> {
         // SAFETY: the caller of `map_host` keeps the memory mapped until `unmap`.
-        let (memory, _) = unsafe { self.import_memory(host, len, true, SPILL_MEMORY)? };
+        let (memory, _) = unsafe { self.import_memory(host, len, true, SPILL_MEMORY, u32::MAX)? };
         Ok((memory, None, self.h.budget.record_spill(Class::Mirror, len)))
     }
 
@@ -88,7 +88,8 @@ impl AddressSpace {
             }
         }
         // SAFETY: as the caller promises.
-        let Ok((memory, _)) = (unsafe { self.import_memory(host, PAGE, true, SPILL_MEMORY) })
+        let Ok((memory, _)) =
+            (unsafe { self.import_memory(host, PAGE, true, SPILL_MEMORY, u32::MAX) })
         else {
             return Ok(false);
         };

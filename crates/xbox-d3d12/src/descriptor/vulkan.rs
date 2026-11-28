@@ -99,6 +99,61 @@ pub fn view_info(image: &Image, resource: &Format) -> Option<ViewInfo> {
     })
 }
 
+/// The group of block-compressed formats a view may switch within (UNORM and sRGB, signed and unsigned).
+fn compressed_class(format: vk::Format) -> Option<u32> {
+    use vk::Format as F;
+    Some(match format {
+        F::BC1_RGB_UNORM_BLOCK | F::BC1_RGB_SRGB_BLOCK => 1,
+        F::BC1_RGBA_UNORM_BLOCK | F::BC1_RGBA_SRGB_BLOCK => 2,
+        F::BC2_UNORM_BLOCK | F::BC2_SRGB_BLOCK => 3,
+        F::BC3_UNORM_BLOCK | F::BC3_SRGB_BLOCK => 4,
+        F::BC4_UNORM_BLOCK | F::BC4_SNORM_BLOCK => 5,
+        F::BC5_UNORM_BLOCK | F::BC5_SNORM_BLOCK => 6,
+        F::BC6H_UFLOAT_BLOCK | F::BC6H_SFLOAT_BLOCK => 7,
+        F::BC7_UNORM_BLOCK | F::BC7_SRGB_BLOCK => 8,
+        _ => return None,
+    })
+}
+
+/// Whether a view of format `view` is allowed on an image of format `image` made with `mutable_format`.
+fn view_fits(view: vk::Format, image: vk::Format, mutable_format: bool) -> bool {
+    if view == image {
+        return true;
+    }
+    if !mutable_format {
+        return false;
+    }
+    if compressed_class(image).is_some() || compressed_class(view).is_some() {
+        return compressed_class(image) == compressed_class(view);
+    }
+    let size = |f: vk::Format| {
+        FORMATS
+            .iter()
+            .find(|c| c.vulkan == f && c.kind == Kind::Color)
+            .map(|c| (c.block, c.bytes))
+    };
+    matches!((size(view), size(image)), (Some(a), Some(b)) if a == b)
+}
+
+/// Brings a view a descriptor asked for inside the image it landed on: a descriptor can name an address another
+/// texture has since taken, with more mips than it has or another format class. The range is cut to the image and
+/// a format the image cannot be viewed as becomes its own.
+pub fn fit_view(
+    info: &mut ViewInfo,
+    image_format: vk::Format,
+    mutable_format: bool,
+    mips: u32,
+    layers: u32,
+) {
+    info.base_mip = info.base_mip.min(mips.saturating_sub(1));
+    info.mips = info.mips.min(mips - info.base_mip).max(1);
+    info.base_layer = info.base_layer.min(layers.saturating_sub(1));
+    info.layers = info.layers.min(layers - info.base_layer).max(1);
+    if !view_fits(info.format, image_format, mutable_format) {
+        info.format = image_format;
+    }
+}
+
 /// The sampler an S# asks for.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SamplerParams {
@@ -219,5 +274,87 @@ impl SamplerParams {
             .max_lod(self.max_lod)
             .border_color(self.border)
             .unnormalized_coordinates(self.unnormalized)
+    }
+}
+
+#[cfg(test)]
+mod fit_tests {
+    use super::*;
+
+    fn info(format: vk::Format, base_mip: u32, mips: u32) -> ViewInfo {
+        ViewInfo {
+            view_type: vk::ImageViewType::TYPE_2D,
+            format,
+            base_mip,
+            mips,
+            base_layer: 0,
+            layers: 1,
+            components: [vk::ComponentSwizzle::IDENTITY; 4],
+            min_lod: 0.0,
+            samples: 1,
+        }
+    }
+
+    #[test]
+    fn a_view_with_more_mips_than_the_image_is_cut_to_it() {
+        let mut v = info(vk::Format::R8_UNORM, 0, 8);
+        fit_view(&mut v, vk::Format::R8_UNORM, false, 1, 1);
+        assert_eq!((v.base_mip, v.mips), (0, 1));
+        let mut v = info(vk::Format::R8_UNORM, 5, 3);
+        fit_view(&mut v, vk::Format::R8_UNORM, false, 4, 1);
+        assert_eq!((v.base_mip, v.mips), (3, 1));
+        let mut v = info(vk::Format::R8_UNORM, 1, 2);
+        fit_view(&mut v, vk::Format::R8_UNORM, false, 6, 1);
+        assert_eq!((v.base_mip, v.mips), (1, 2));
+    }
+
+    #[test]
+    fn layers_are_cut_to_the_image() {
+        let mut v = info(vk::Format::R8_UNORM, 0, 1);
+        v.layers = 6;
+        fit_view(&mut v, vk::Format::R8_UNORM, false, 1, 2);
+        assert_eq!((v.base_layer, v.layers), (0, 2));
+    }
+
+    #[test]
+    fn a_block_format_over_an_uncompressed_image_becomes_the_image_format() {
+        let mut v = info(vk::Format::BC7_UNORM_BLOCK, 0, 1);
+        fit_view(&mut v, vk::Format::R8_UNORM, true, 1, 1);
+        assert_eq!(v.format, vk::Format::R8_UNORM);
+    }
+
+    #[test]
+    fn another_format_of_the_class_needs_a_mutable_image() {
+        let srgb = vk::Format::R8G8B8A8_SRGB;
+        let mut v = info(vk::Format::R8G8B8A8_UNORM, 0, 1);
+        fit_view(&mut v, srgb, false, 1, 1);
+        assert_eq!(v.format, srgb);
+        let mut v = info(vk::Format::R8G8B8A8_UNORM, 0, 1);
+        fit_view(&mut v, srgb, true, 1, 1);
+        assert_eq!(v.format, vk::Format::R8G8B8A8_UNORM);
+    }
+
+    #[test]
+    fn block_formats_switch_only_within_their_class() {
+        assert!(view_fits(
+            vk::Format::BC7_UNORM_BLOCK,
+            vk::Format::BC7_SRGB_BLOCK,
+            true
+        ));
+        assert!(!view_fits(
+            vk::Format::BC3_UNORM_BLOCK,
+            vk::Format::BC7_UNORM_BLOCK,
+            true
+        ));
+        assert!(view_fits(
+            vk::Format::R32_UINT,
+            vk::Format::E5B9G9R9_UFLOAT_PACK32,
+            true
+        ));
+        assert!(!view_fits(
+            vk::Format::R16_UNORM,
+            vk::Format::R32_UINT,
+            true
+        ));
     }
 }

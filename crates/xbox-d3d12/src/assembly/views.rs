@@ -15,6 +15,7 @@ struct ViewKey {
     mips: (u32, u32),
     layers: (u32, u32),
     components: [i32; 4],
+    usage: u32,
 }
 
 pub struct ViewCache {
@@ -34,13 +35,15 @@ impl ViewCache {
         }
     }
 
-    /// The view of `image` that `info` describes, over `aspect`, with `components` as the channel mapping.
+    /// The view of `image` that `info` describes, over `aspect`, with `components` as the channel mapping. A
+    /// non-empty `usage` limits what the view may be used for, as its format must support each use named.
     pub fn get(
         &self,
         image: vk::Image,
         info: &ViewInfo,
         aspect: vk::ImageAspectFlags,
         components: [vk::ComponentSwizzle; 4],
+        usage: vk::ImageUsageFlags,
     ) -> Result<vk::ImageView, vk::Result> {
         let key = ViewKey {
             view_type: info.view_type.as_raw(),
@@ -49,12 +52,14 @@ impl ViewCache {
             mips: (info.base_mip, info.mips),
             layers: (info.base_layer, info.layers),
             components: components.map(|c| c.as_raw()),
+            usage: usage.as_raw(),
         };
         let mut views = self.views.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(view) = views.get(&(image, key)) {
             return Ok(*view);
         }
-        let create = vk::ImageViewCreateInfo::default()
+        let mut limit = vk::ImageViewUsageCreateInfo::default().usage(usage);
+        let mut create = vk::ImageViewCreateInfo::default()
             .image(image)
             .view_type(info.view_type)
             .format(info.format)
@@ -72,6 +77,9 @@ impl ViewCache {
                     .base_array_layer(info.base_layer)
                     .layer_count(info.layers),
             );
+        if !usage.is_empty() {
+            create = create.push_next(&mut limit);
+        }
         // SAFETY: a plain create call on a live image of this device; the view is destroyed by `forget` or Drop.
         let view = unsafe { self.device.create_image_view(&create, None)? };
         views.insert((image, key), view);
