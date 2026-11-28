@@ -275,20 +275,53 @@ pub extern "win64" fn open_with_options(
     movie.word(AUDIO_TRACKS, tracks);
     movie.sync();
     let handle = movie.image.as_ptr() as usize;
+    note(format!(
+        "Bink: opened {} ({}x{}, {} frames at {}/{} fps, {} audio track(s) of {}, alpha {}, flags {flags:#x}, handle {handle:#x})",
+        movie_name(source, flags),
+        info.width,
+        info.height,
+        info.frames,
+        info.fps_num,
+        info.fps_den.max(1),
+        tracks,
+        info.audio.len(),
+        info.has_alpha
+    ));
     if let Ok(mut movies) = MOVIES.lock() {
         movies.insert(handle, Arc::new(Mutex::new(movie)));
     }
     handle
 }
 
+/// The path the game asked for, from its name block (`+0x10` resolved path, else `+0x00` raw), or "a stream".
+fn movie_name(source: *const u8, flags: u32) -> String {
+    const FROM_MEMORY: u32 = 0x0400_0000;
+    if source.is_null() || flags & FROM_MEMORY != 0 {
+        return "a movie in memory".into();
+    }
+    let text_at = |field: usize| -> Option<String> {
+        let words = crate::trace::crash::read_memory(source as usize + field, 8)?;
+        let pointer = usize::from_le_bytes(words.try_into().ok()?);
+        let bytes = crate::trace::crash::read_memory(pointer, 260)?;
+        let end = bytes.iter().position(|&b| b == 0)?;
+        (end > 0).then(|| String::from_utf8_lossy(&bytes[..end]).into_owned())
+    };
+    text_at(0x10)
+        .or_else(|| text_at(0))
+        .unwrap_or_else(|| "a movie".into())
+}
+
 pub extern "win64" fn close(handle: usize) {
     let movie = MOVIES.lock().ok().and_then(|mut m| m.remove(&handle));
     if let Some(movie) = movie {
-        movie
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .player
-            .close();
+        let mut movie = movie.lock().unwrap_or_else(|p| p.into_inner());
+        note(format!(
+            "Bink: closed handle {handle:#x} at frame {} of {} (ended {})",
+            movie.player.current(),
+            movie.player.info().frames,
+            movie.player.ended()
+        ));
+        movie.player.close();
     }
 }
 

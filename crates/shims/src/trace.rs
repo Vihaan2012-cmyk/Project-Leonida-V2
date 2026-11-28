@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use pe_loader::ImportRef;
 
 #[cfg(windows)]
-mod crash;
+pub(crate) mod crash;
 #[cfg(windows)]
 mod memmap;
 #[cfg(windows)]
