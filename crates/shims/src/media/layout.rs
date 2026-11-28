@@ -146,6 +146,7 @@ pub unsafe fn fill(desc: *mut u8, frame: &DecodedFrame, set: u32) {
                         )
                     };
                 }
+                xbox_d3d12::assembly::state::host_wrote(t.buffer as u64, (t.pitch * rows) as u64);
             }
             None if plane == ALPHA => {
                 for row in 0..t.height {
@@ -158,6 +159,10 @@ pub unsafe fn fill(desc: *mut u8, frame: &DecodedFrame, set: u32) {
                         )
                     };
                 }
+                xbox_d3d12::assembly::state::host_wrote(
+                    t.buffer as u64,
+                    (t.pitch * t.height) as u64,
+                );
             }
             None => {}
         }

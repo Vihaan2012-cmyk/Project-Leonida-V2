@@ -665,6 +665,18 @@ impl Assembly {
         let filter = hooks::content_filter();
         let resources = self.resources();
         self.refresh_placed_textures(&resources, lists);
+        let host_writes = std::mem::take(
+            &mut *self
+                .pending_writes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        if !host_writes.is_empty() {
+            let mut space = resources.space();
+            for (va, len) in host_writes {
+                space.mark_dirty(va, len);
+            }
+        }
         resources.refresh_written();
         if let Some(filter) = &filter {
             self.filter_uploads(filter, &resources, lists);

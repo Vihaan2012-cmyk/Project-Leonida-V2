@@ -234,6 +234,9 @@ pub struct Assembly {
     /// resource lock they would otherwise take is held through each submission's GPU wait, and the title makes
     /// views on its UI and render threads every frame.
     pub(super) pending_hot: Mutex<Vec<(u64, u64)>>,
+    /// Game memory Leonida's own code wrote for the title since the last submission (`host_wrote`), marked dirty
+    /// by the next one before the images of detiled textures there are made again.
+    pub(super) pending_writes: Mutex<Vec<(u64, u64)>>,
 }
 
 /// Places each descriptor heap as `inner` says and keeps the resource step's own addresses out of it.
@@ -407,6 +410,7 @@ impl Assembly {
             neutral: Mutex::new(None),
             uploaded: Mutex::new(std::collections::HashSet::new()),
             pending_hot: Mutex::new(Vec::new()),
+            pending_writes: Mutex::new(Vec::new()),
             latest_token: std::sync::atomic::AtomicU64::new(0),
         }))
     }
@@ -515,4 +519,21 @@ pub fn current() -> Option<Arc<Assembly>> {
         .read()
         .unwrap_or_else(PoisonError::into_inner)
         .clone()
+}
+
+/// Tells the device that Leonida's own code wrote `va..va + len` of the title's memory on the title's behalf, as
+/// the movie player does into the frame textures it fills. Neither the write watch nor the title reports those
+/// writes, and a texture only sampled is otherwise made into an image once. Cheap: the range is queued for the
+/// next submission, which takes no lock this call would wait on.
+pub fn host_wrote(va: u64, len: u64) {
+    if len == 0 {
+        return;
+    }
+    if let Some(assembly) = current() {
+        assembly
+            .pending_writes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((va, len));
+    }
 }
