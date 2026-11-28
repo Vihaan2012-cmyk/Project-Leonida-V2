@@ -25,6 +25,9 @@ pub struct Features {
     pub full_subgroups: bool,
     pub min_subgroup_size: u32,
     pub max_subgroup_size: u32,
+    /// `VK_NV_fill_rectangle` with the polygon mode dynamic (`VK_EXT_extended_dynamic_state3`): the console's rect
+    /// lists are drawn as the rectangles they describe rather than as one of their halves.
+    pub rect_lists: bool,
 }
 
 pub struct VkContext {
@@ -37,6 +40,8 @@ pub struct VkContext {
     pub memory: vk::PhysicalDeviceMemoryProperties,
     pub features: Features,
     pub mesh: Option<ash::ext::mesh_shader::Device>,
+    /// Loaded when `features.rect_lists` is set: the polygon mode is set per draw.
+    pub dynamic_state3: Option<ash::ext::extended_dynamic_state3::Device>,
     owned: Option<Owned>,
 }
 
@@ -66,6 +71,9 @@ impl VkContext {
         let mesh = features
             .mesh_shaders
             .then(|| ash::ext::mesh_shader::Device::new(&instance, &device));
+        let dynamic_state3 = features
+            .rect_lists
+            .then(|| ash::ext::extended_dynamic_state3::Device::new(&instance, &device));
         VkContext {
             instance,
             physical,
@@ -76,6 +84,7 @@ impl VkContext {
             memory,
             features,
             mesh,
+            dynamic_state3,
             owned: None,
         }
     }
@@ -155,12 +164,15 @@ impl VkContext {
             let mut mesh = vk::PhysicalDeviceMeshShaderFeaturesEXT::default();
             let mut interlock = vk::PhysicalDeviceFragmentShaderInterlockFeaturesEXT::default();
             let mut atomics64 = vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT::default();
+            let mut state3 = vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT::default();
             let (has_bary, has_mesh, has_interlock, has_atomics) = (
                 has(ash::khr::fragment_shader_barycentric::NAME),
                 has(ash::ext::mesh_shader::NAME),
                 has(ash::ext::fragment_shader_interlock::NAME),
                 has(ash::ext::shader_image_atomic_int64::NAME),
             );
+            let has_rect_lists =
+                has(ash::nv::fill_rectangle::NAME) && has(ash::ext::extended_dynamic_state3::NAME);
             let mut query = vk::PhysicalDeviceFeatures2::default()
                 .push_next(&mut f13)
                 .push_next(&mut f12)
@@ -177,8 +189,13 @@ impl VkContext {
             if has_atomics {
                 query = query.push_next(&mut atomics64);
             }
+            if has_rect_lists {
+                query = query.push_next(&mut state3);
+            }
             instance.get_physical_device_features2(physical, &mut query);
             let base = query.features;
+            let rect_lists =
+                has_rect_lists && state3.extended_dynamic_state3_polygon_mode == vk::TRUE;
             let mut v13 = vk::PhysicalDeviceVulkan13Properties::default();
             let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut v13);
             instance.get_physical_device_properties2(physical, &mut props2);
@@ -206,6 +223,7 @@ impl VkContext {
                 full_subgroups: f13.compute_full_subgroups == vk::TRUE,
                 min_subgroup_size: v13.min_subgroup_size,
                 max_subgroup_size: v13.max_subgroup_size,
+                rect_lists,
             };
             let indexing = f12.runtime_descriptor_array == vk::TRUE
                 && f12.shader_sampled_image_array_non_uniform_indexing == vk::TRUE;
@@ -253,12 +271,19 @@ impl VkContext {
                 .fragment_shader_pixel_interlock(true);
             let mut e_atomics = vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT::default()
                 .shader_image_int64_atomics(true);
+            let mut e_state3 = vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT::default()
+                .extended_dynamic_state3_polygon_mode(true);
             let mut chain = vk::PhysicalDeviceFeatures2::default()
                 .features(enabled)
                 .push_next(&mut e13)
                 .push_next(&mut e12)
                 .push_next(&mut e11);
             let mut names = Vec::new();
+            if rect_lists {
+                chain = chain.push_next(&mut e_state3);
+                names.push(ash::nv::fill_rectangle::NAME.as_ptr());
+                names.push(ash::ext::extended_dynamic_state3::NAME.as_ptr());
+            }
             if pixel_shaders {
                 chain = chain.push_next(&mut e_bary);
                 names.push(ash::khr::fragment_shader_barycentric::NAME.as_ptr());

@@ -296,6 +296,9 @@ pub struct Pipeline {
     pub stages: Vec<StageInfo>,
     pub layouts: Vec<StageLayout>,
     pub vertex_slots: Vec<VertexSlot>,
+    /// The vertex attributes: location, binding, format and byte offset, and the input layout element each came
+    /// from (semantic, index, DXGI format); for traces.
+    pub vertex_attributes: Vec<String>,
     pub topology: TopologyType,
     pub render_targets: Vec<vk::Format>,
     pub depth_format: vk::Format,
@@ -303,6 +306,10 @@ pub struct Pipeline {
     pub has_geometry: bool,
     /// The pipeline tests depth bounds, which the command buffer then supplies as dynamic state.
     pub depth_bounds: bool,
+    /// The polygon mode the title's rasterizer state asks for, and whether it is set per draw instead of fixed in
+    /// the pipeline (so rect lists can fill their rectangles).
+    pub polygon_mode: vk::PolygonMode,
+    pub dynamic_polygon_mode: bool,
     /// The thread-group size of a compute or mesh shader.
     pub threads: Option<[u32; 3]>,
     pub key: [u8; 32],
@@ -634,6 +641,60 @@ impl PipelineEnv {
         } else {
             self.vertex_input(desc, &first)
         };
+        let vertex_attributes = attributes
+            .iter()
+            .map(|a| {
+                let element = desc.input_layout.iter().find(|e| {
+                    e.slot == a.binding
+                        && dxgi_to_vk(e.format) == Some(a.format)
+                        && (e.offset == a.offset || e.offset == 0xFFFF_FFFF)
+                });
+                format!(
+                    "location {} binding {} {:?} offset {}{}",
+                    a.location,
+                    a.binding,
+                    a.format,
+                    a.offset,
+                    element.map_or(String::new(), |e| format!(
+                        " ({}{} format {})",
+                        e.semantic, e.semantic_index, e.format
+                    ))
+                )
+            })
+            .chain(desc.input_layout.iter().map(|e| {
+                format!(
+                    "layout element {}{} slot {} format {} offset {:#x}",
+                    e.semantic, e.semantic_index, e.slot, e.format, e.offset
+                )
+            }))
+            .chain(
+                first
+                    .interface
+                    .iter()
+                    .flat_map(|i| i.inputs.iter())
+                    .map(|i| {
+                        format!(
+                            "signature register {} {}{}",
+                            i.register, i.semantic, i.semantic_index
+                        )
+                    }),
+            )
+            .collect();
+        let vertex_attributes = {
+            let mut list: Vec<String> = vertex_attributes;
+            list.push(format!(
+                "raster {:?}; blend target 0 {:?} (independent {}, alpha to coverage {}); depth stencil {:?}; sample mask {:#x}, strip cut {}, topology type {}",
+                desc.raster,
+                desc.blend.targets[0],
+                desc.blend.independent,
+                desc.blend.alpha_to_coverage,
+                desc.depth_stencil,
+                desc.sample_mask,
+                desc.strip_cut,
+                desc.topology
+            ));
+            list
+        };
         let handle = self.build_graphics(
             desc,
             &stages,
@@ -661,12 +722,19 @@ impl PipelineEnv {
             stages,
             layouts,
             vertex_slots,
+            vertex_attributes,
             topology: desc.topology,
             render_targets: formats,
             depth_format,
             sample_count: desc.sample_count.max(1),
             has_geometry,
             depth_bounds: desc.depth_stencil.depth_bounds && self.ctx.features.depth_bounds,
+            polygon_mode: if desc.raster.fill == 2 && self.ctx.features.fill_mode_non_solid {
+                vk::PolygonMode::LINE
+            } else {
+                vk::PolygonMode::FILL
+            },
+            dynamic_polygon_mode: self.ctx.features.rect_lists && !mesh,
             threads,
             key: desc.key(),
         }))
@@ -794,13 +862,15 @@ impl PipelineEnv {
             let viewport = vk::PipelineViewportStateCreateInfo::default();
             let r = &desc.raster;
             let line = r.fill == 2 && features.fill_mode_non_solid;
+            let polygon_mode = if line {
+                vk::PolygonMode::LINE
+            } else {
+                vk::PolygonMode::FILL
+            };
+            let dynamic_polygon_mode = features.rect_lists && !mesh;
             let raster = vk::PipelineRasterizationStateCreateInfo::default()
                 .depth_clamp_enable(!r.depth_clip && features.depth_clamp)
-                .polygon_mode(if line {
-                    vk::PolygonMode::LINE
-                } else {
-                    vk::PolygonMode::FILL
-                })
+                .polygon_mode(polygon_mode)
                 .cull_mode(match r.cull {
                     2 => vk::CullModeFlags::FRONT,
                     3 => vk::CullModeFlags::BACK,
@@ -881,6 +951,9 @@ impl PipelineEnv {
             ];
             if depth_bounds {
                 dynamic.push(vk::DynamicState::DEPTH_BOUNDS);
+            }
+            if dynamic_polygon_mode {
+                dynamic.push(vk::DynamicState::POLYGON_MODE_EXT);
             }
             if !mesh {
                 dynamic.push(vk::DynamicState::PRIMITIVE_TOPOLOGY);
@@ -1019,12 +1092,15 @@ impl PipelineEnv {
             stages: vec![stage],
             layouts: vec![layout],
             vertex_slots: Vec::new(),
+            vertex_attributes: Vec::new(),
             topology: 0,
             render_targets: Vec::new(),
             depth_format: vk::Format::UNDEFINED,
             sample_count: 1,
             has_geometry: false,
             depth_bounds: false,
+            polygon_mode: vk::PolygonMode::FILL,
+            dynamic_polygon_mode: false,
             key: hash.finalize().into(),
         }))
     }

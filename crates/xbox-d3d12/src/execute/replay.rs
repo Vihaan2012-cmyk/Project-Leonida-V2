@@ -195,6 +195,8 @@ pub struct Replayer<'a> {
     dirty: DynamicDirty,
     /// The topology the command buffer holds; `None` when the bound pipeline does not take it dynamically.
     topology_applied: Option<vk::PrimitiveTopology>,
+    /// The polygon mode the command buffer holds, as `topology_applied`.
+    polygon_applied: Option<vk::PolygonMode>,
     vertex: VertexBinder,
     index: Option<IndexBufferView>,
     index_applied: Option<(u64, vk::IndexType)>,
@@ -225,6 +227,7 @@ impl<'a> Replayer<'a> {
             topology: None,
             dirty: DynamicDirty::all(),
             topology_applied: None,
+            polygon_applied: None,
             vertex: VertexBinder::default(),
             index: None,
             index_applied: None,
@@ -321,6 +324,7 @@ impl<'a> Replayer<'a> {
         self.pushed_by = None;
         self.dirty = DynamicDirty::all();
         self.topology_applied = None;
+        self.polygon_applied = None;
         self.vertex.invalidate();
         self.index_applied = None;
     }

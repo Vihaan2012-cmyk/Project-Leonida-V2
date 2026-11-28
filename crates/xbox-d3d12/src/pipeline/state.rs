@@ -224,6 +224,12 @@ pub fn vk_stencil_op(value: u32) -> vk::StencilOp {
     }
 }
 
+/// The console's rect list (the hardware's primitive type 0x11): each three vertices are the top-left, bottom-left
+/// and top-right corners of a screen-aligned rectangle, whose fourth corner the rasterizer adds. A boot showed the
+/// title drawing its full-screen layers this way. Drawn as triangles whose polygon mode fills their bounding
+/// rectangle where the GPU has it (`Features::rect_lists`), else as the triangle of the three corners.
+pub const RECT_LIST: u32 = 17;
+
 /// A D3D primitive topology (`D3D_PRIMITIVE_TOPOLOGY`) as Vulkan's.
 pub fn vk_topology(value: u32) -> Option<vk::PrimitiveTopology> {
     Some(match value {
@@ -236,6 +242,7 @@ pub fn vk_topology(value: u32) -> Option<vk::PrimitiveTopology> {
         11 => vk::PrimitiveTopology::LINE_STRIP_WITH_ADJACENCY,
         12 => vk::PrimitiveTopology::TRIANGLE_LIST_WITH_ADJACENCY,
         13 => vk::PrimitiveTopology::TRIANGLE_STRIP_WITH_ADJACENCY,
+        RECT_LIST => vk::PrimitiveTopology::TRIANGLE_LIST,
         33..=64 => vk::PrimitiveTopology::PATCH_LIST,
         _ => return None,
     })

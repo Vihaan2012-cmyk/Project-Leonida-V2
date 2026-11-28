@@ -1018,6 +1018,7 @@ fn null_context(real: &VkContext) -> VkContext {
     };
     let features = xbox_d3d12::execute::Features {
         mesh_shaders: false,
+        rect_lists: false,
         ..real.features
     };
     VkContext::from_parts(

@@ -300,12 +300,15 @@ impl Gpu {
             let mut mesh = vk::PhysicalDeviceMeshShaderFeaturesEXT::default();
             let mut interlock = vk::PhysicalDeviceFragmentShaderInterlockFeaturesEXT::default();
             let mut atomics64 = vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT::default();
+            let mut state3 = vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT::default();
             let (has_bary, has_mesh, has_interlock, has_atomics) = (
                 has(&extensions, ash::khr::fragment_shader_barycentric::NAME),
                 has(&extensions, ash::ext::mesh_shader::NAME),
                 has(&extensions, ash::ext::fragment_shader_interlock::NAME),
                 has(&extensions, ash::ext::shader_image_atomic_int64::NAME),
             );
+            let has_rect_lists = has(&extensions, ash::nv::fill_rectangle::NAME)
+                && has(&extensions, ash::ext::extended_dynamic_state3::NAME);
             let mut query = vk::PhysicalDeviceFeatures2::default()
                 .push_next(&mut f13)
                 .push_next(&mut f12)
@@ -322,8 +325,13 @@ impl Gpu {
             if has_atomics {
                 query = query.push_next(&mut atomics64);
             }
+            if has_rect_lists {
+                query = query.push_next(&mut state3);
+            }
             instance.get_physical_device_features2(physical, &mut query);
             let base = query.features;
+            let rect_lists =
+                has_rect_lists && state3.extended_dynamic_state3_polygon_mode == vk::TRUE;
             let mut v13 = vk::PhysicalDeviceVulkan13Properties::default();
             let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut v13);
             instance.get_physical_device_properties2(physical, &mut props2);
@@ -352,6 +360,7 @@ impl Gpu {
                 full_subgroups: f13.compute_full_subgroups == vk::TRUE,
                 min_subgroup_size: v13.min_subgroup_size,
                 max_subgroup_size: v13.max_subgroup_size,
+                rect_lists,
             };
             let indexing = f12.runtime_descriptor_array == vk::TRUE
                 && f12.shader_sampled_image_array_non_uniform_indexing == vk::TRUE
@@ -409,6 +418,8 @@ impl Gpu {
                 .fragment_shader_pixel_interlock(true);
             let mut e_atomics = vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT::default()
                 .shader_image_int64_atomics(true);
+            let mut e_state3 = vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT::default()
+                .extended_dynamic_state3_polygon_mode(true);
             let memory_extensions = memory::MemoryExtensions::available(&instance, physical);
             let mut e_priority =
                 vk::PhysicalDeviceMemoryPriorityFeaturesEXT::default().memory_priority(true);
@@ -482,6 +493,11 @@ impl Gpu {
                 chain = chain.push_next(&mut e_atomics);
                 add(ash::ext::shader_image_atomic_int64::NAME);
                 optional.image_atomics_64 = true;
+            }
+            if rect_lists {
+                chain = chain.push_next(&mut e_state3);
+                add(ash::nv::fill_rectangle::NAME);
+                add(ash::ext::extended_dynamic_state3::NAME);
             }
             let device = instance.create_device(
                 physical,

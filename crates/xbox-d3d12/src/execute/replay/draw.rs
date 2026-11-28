@@ -7,7 +7,7 @@ use super::util::{flip, rect2d};
 use super::{Bound, PUSH_WORDS, Replayer};
 use crate::execute::ReplayError;
 use crate::execute::command::*;
-use crate::pipeline::state::{default_topology, vk_topology};
+use crate::pipeline::state::{RECT_LIST, default_topology, vk_topology};
 use crate::pipeline::{Pipeline, PipelineKind};
 use crate::root::{self, RootArguments, StageLayout};
 
@@ -59,6 +59,20 @@ impl Replayer<'_> {
             unsafe { d.cmd_set_primitive_topology(cb, topology) };
             self.topology_applied = Some(topology);
             self.report.stats.topology_sets += 1;
+        }
+        if pipeline.dynamic_polygon_mode
+            && let Some(state3) = &self.ctx.dynamic_state3
+        {
+            let mode = if self.topology == Some(RECT_LIST) {
+                vk::PolygonMode::FILL_RECTANGLE_NV
+            } else {
+                pipeline.polygon_mode
+            };
+            if self.polygon_applied != Some(mode) {
+                // SAFETY: the pipeline declares the polygon mode dynamic, and the device has fill rectangles.
+                unsafe { state3.cmd_set_polygon_mode(cb, mode) };
+                self.polygon_applied = Some(mode);
+            }
         }
         if self.vertex.any_unset() {
             let unset: Vec<u32> = self.vertex.unset().collect();
@@ -208,6 +222,9 @@ impl Replayer<'_> {
                 }
                 if pipeline.kind == PipelineKind::Mesh {
                     self.topology_applied = None;
+                }
+                if !pipeline.dynamic_polygon_mode {
+                    self.polygon_applied = None;
                 }
             }
         }
@@ -377,6 +394,7 @@ fn rebuild_block(
         user.sgprs[0] = va as u32;
         user.sgprs[1] = (va >> 32) as u32 & 0xFF;
     }
+    crate::assembly::draw_trace::user_data(&pipeline.key, &user.sgprs);
     let words: [u32; PUSH_WORDS] = pipeline.push_words(&user, heap_base);
     bound.block = words;
     bound.block_valid = true;

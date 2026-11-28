@@ -429,21 +429,27 @@ fn stage_with_code(
 }
 
 fn triangle_stages() -> Vec<(u8, Arc<TranslatedStage>)> {
-    let vertex = lifted(
+    corner_stages("4.0")
+}
+
+/// Vertices `(-1, -1)`, `(span - 1, -1)` and `(-1, span - 1)` by vertex index, and a pixel shader writing
+/// (1, 0.5, 0, 1). A span of 4 covers the target with one triangle; a span of 2 gives three corners of the target.
+fn corner_stages(span: &str) -> Vec<(u8, Arc<TranslatedStage>)> {
+    let vertex = lifted(&format!(
         "v_and_b32_e32 v1, 1, v0
          v_lshrrev_b32_e32 v2, 1, v0
          v_and_b32_e32 v2, 1, v2
          v_cvt_f32_u32_e32 v1, v1
          v_cvt_f32_u32_e32 v2, v2
-         v_mul_f32_e32 v1, 4.0, v1
-         v_mul_f32_e32 v2, 4.0, v2
+         v_mul_f32_e32 v1, {span}, v1
+         v_mul_f32_e32 v2, {span}, v2
          v_add_f32_e32 v1, -1.0, v1
          v_add_f32_e32 v2, -1.0, v2
          v_mov_b32_e32 v3, 0
          v_mov_b32_e32 v4, 1.0
          exp pos0 v1, v2, v3, v4 done
-         s_endpgm",
-    );
+         s_endpgm"
+    ));
     let vertex_options = shader_translate::VertexOptions {
         user_sgprs: 0,
         inputs: Vec::new(),
@@ -682,6 +688,15 @@ const SIZE: u32 = 8;
 /// Draws the full-target triangle of the `vertex` and `pixel` test shaders into a cleared 8x8 target and
 /// returns the pipeline with the pixels read back.
 fn draw_triangle(setup: &Setup, vertex: u8, pixel: u8) -> Option<(Arc<Pipeline>, Vec<u32>)> {
+    draw_three(setup, vertex, pixel, 4)
+}
+
+fn draw_three(
+    setup: &Setup,
+    vertex: u8,
+    pixel: u8,
+    topology: u32,
+) -> Option<(Arc<Pipeline>, Vec<u32>)> {
     if !setup.ctx.features.pixel_shaders {
         eprintln!("skipping: no translated pixel shaders on this GPU");
         return None;
@@ -793,7 +808,7 @@ fn draw_triangle(setup: &Setup, vertex: u8, pixel: u8) -> Option<(Arc<Pipeline>,
             color: [0.0; 4],
             rects: Default::default(),
         },
-        Command::SetTopology(4),
+        Command::SetTopology(topology),
         Command::Draw {
             vertices: 3,
             instances: 1,
@@ -842,6 +857,46 @@ fn a_draw_replays_through_a_graphics_pipeline_and_fills_the_target() {
             "pixel {i}: {word:08x}"
         );
     }
+}
+
+#[test]
+fn a_rect_list_fills_the_rectangle_its_three_corners_describe() {
+    let Some(setup) = setup(Arc::new(Fixed(corner_stages("2.0"))), None) else {
+        return;
+    };
+    if !setup.ctx.features.rect_lists {
+        eprintln!("skipping: no fill rectangles on this GPU");
+        return;
+    }
+    let Some((_, pixels)) = draw_three(&setup, 1, 2, 17) else {
+        return;
+    };
+    let unfilled = pixels
+        .iter()
+        .filter(|w| **w != 0xFF00_80FF && **w != 0xFF00_7FFF)
+        .count();
+    assert_eq!(
+        unfilled,
+        0,
+        "{unfilled} of {} pixels unfilled",
+        pixels.len()
+    );
+}
+
+#[test]
+fn three_corners_as_a_triangle_list_fill_half_the_target() {
+    let Some(setup) = setup(Arc::new(Fixed(corner_stages("2.0"))), None) else {
+        return;
+    };
+    let Some((_, pixels)) = draw_three(&setup, 1, 2, 4) else {
+        return;
+    };
+    let filled = pixels.iter().filter(|w| **w != 0).count();
+    assert!(
+        filled > pixels.len() / 3 && filled < pixels.len() * 2 / 3,
+        "{filled} of {} pixels filled",
+        pixels.len()
+    );
 }
 
 fn run_commands<'a>(

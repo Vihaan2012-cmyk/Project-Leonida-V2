@@ -24,6 +24,7 @@ pub mod arena;
 pub mod bindless;
 pub mod bridge;
 mod devmethods;
+pub(crate) mod draw_trace;
 mod executor;
 pub mod frames;
 pub mod gpu;

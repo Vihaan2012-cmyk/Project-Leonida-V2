@@ -102,6 +102,9 @@ struct State {
     compute_root: Option<Arc<RootSignature>>,
     vertex: Vec<Option<VertexBufferView>>,
     index: Option<IndexBufferView>,
+    /// The topology and first viewport last set, for `draw_trace`.
+    topology: Option<u32>,
+    viewport: Option<Viewport>,
 }
 
 fn bind(compute: bool) -> BindPoint {
@@ -228,7 +231,16 @@ fn convert_into(
                 start_vertex,
                 start_instance,
             } => {
-                if !skipped(state, r) && pipeline_ready(state, out, false, r) {
+                if !skipped(state, r) && pipeline_ready(state, out, false, r) && !left_out(state) {
+                    if super::draw_trace::enabled() {
+                        trace_draw(
+                            state,
+                            r,
+                            format!(
+                                "{vertex_count} vertices from {start_vertex}, {instance_count} instances"
+                            ),
+                        );
+                    }
                     out.commands.push(Command::Draw {
                         vertices: *vertex_count,
                         instances: *instance_count,
@@ -244,7 +256,28 @@ fn convert_into(
                 base_vertex,
                 start_instance,
             } => {
-                if !skipped(state, r) && pipeline_ready(state, out, false, r) {
+                if !skipped(state, r) && pipeline_ready(state, out, false, r) && !left_out(state) {
+                    if super::draw_trace::enabled() {
+                        trace_draw(
+                            state,
+                            r,
+                            format!(
+                                "{index_count} indices from {start_index} (base vertex {base_vertex}, index buffer {}), {instance_count} instances",
+                                state.index.map_or("none".to_string(), |i| format!(
+                                    "{:#x} format {} size {}{}",
+                                    i.va,
+                                    i.format,
+                                    i.size,
+                                    super::draw_trace::indexed_vertices(
+                                        state.index,
+                                        *start_index,
+                                        *base_vertex,
+                                        &state.vertex
+                                    )
+                                ))
+                            ),
+                        );
+                    }
                     out.commands.push(Command::DrawIndexed {
                         indices: *index_count,
                         instances: *instance_count,
@@ -306,9 +339,13 @@ fn convert_into(
                 }
                 _ => r.note("ResolveSubresource between resources that are not both textures"),
             },
-            C::SetPrimitiveTopology(topology) => out.commands.push(Command::SetTopology(*topology)),
-            C::SetViewports(list) => out.commands.push(Command::SetViewports(
-                list.iter()
+            C::SetPrimitiveTopology(topology) => {
+                state.topology = Some(*topology);
+                out.commands.push(Command::SetTopology(*topology))
+            }
+            C::SetViewports(list) => {
+                let viewports: Vec<Viewport> = list
+                    .iter()
                     .map(|v| Viewport {
                         x: v.x,
                         y: v.y,
@@ -317,8 +354,11 @@ fn convert_into(
                         min_depth: v.min_depth,
                         max_depth: v.max_depth,
                     })
-                    .collect(),
-            )),
+                    .collect();
+                state.viewport = viewports.first().copied();
+                out.commands
+                    .push(Command::SetViewports(viewports.into_iter().collect()))
+            }
             C::SetScissorRects(list) => out.commands.push(Command::SetScissors(rects(list))),
             C::SetBlendFactor(factor) => out
                 .commands
@@ -661,6 +701,39 @@ fn pipeline_ready(state: &mut State, out: &mut Converted, compute: bool, r: &dyn
     bound.emitted = true;
     out.commands.push(Command::SetPipeline(built));
     true
+}
+
+/// Whether `LEONIDA_SKIP_PIPELINES` leaves out draws with the bound pipeline.
+fn left_out(state: &State) -> bool {
+    state
+        .graphics_pipeline
+        .as_ref()
+        .and_then(|b| b.built.as_ref())
+        .is_some_and(|p| super::draw_trace::skips(p))
+}
+
+/// Notes the draw about to be recorded when `LEONIDA_DRAW_TRACE` asks and it is one not seen before.
+fn trace_draw(state: &State, r: &dyn Resolver, counts: String) {
+    if !super::draw_trace::enabled() {
+        return;
+    }
+    let Some(pipeline) = state
+        .graphics_pipeline
+        .as_ref()
+        .and_then(|b| b.built.as_ref())
+    else {
+        return;
+    };
+    let draw = super::draw_trace::Draw {
+        pipeline,
+        topology: state.topology,
+        viewport: state.viewport.as_ref(),
+        vertex: &state.vertex,
+        counts,
+    };
+    if let Some(text) = super::draw_trace::first_sight(&draw) {
+        r.note(&text);
+    }
 }
 
 /// Whether the draw about to be recorded reads a buffer the content filter hides.
