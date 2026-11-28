@@ -162,13 +162,8 @@ fn list_programs(pipeline: &Pipeline) {
         let t = &stage.translated;
         let (listing, invalid) = rdna::disassemble(&t.code, !t.wave64, t.code_start as usize);
         text.push_str(&format!(
-            "== {:?} at {:#x}: first half {}, wave64 {}, user sgprs {}, {invalid} undecodable
-             vertex inputs {:?}
-exports {:?}
-interpolants {:?}
-outputs {:?}
-{listing}
-",
+            "== {:?} at {:#x}: first half {}, wave64 {}, user sgprs {}, {invalid} undecodable\n\
+             vertex inputs {:?}\nexports {:?}\ninterpolants {:?}\noutputs {:?}\nsignature {:?}\n{listing}\n",
             stage.user,
             stage.code_va,
             t.first_half,
@@ -178,6 +173,7 @@ outputs {:?}
             t.exports,
             t.interpolants,
             t.outputs,
+            t.interface,
         ));
     }
     let _ = std::fs::create_dir_all(&folder);

@@ -298,6 +298,7 @@ impl Resources {
         let AllocationInfo { size, .. } = desc.allocation_info()?;
         if desc.is_buffer() {
             let (policy, watch) = match heap {
+                HeapKind::Upload if upload_copied_whole() => (SyncPolicy::Always, false),
                 HeapKind::Upload => (SyncPolicy::WriteWatch, true),
                 _ => (SyncPolicy::Marked, false),
             };
@@ -714,4 +715,11 @@ impl Resources {
         }
         Ok(())
     }
+}
+
+/// `LEONIDA_UPLOAD_WHOLE=1`: upload-heap buffers are copied to the GPU whole before every submission instead of
+/// by the pages write watch finds written, for telling a missed write from other faults.
+fn upload_copied_whole() -> bool {
+    static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WHOLE.get_or_init(|| std::env::var("LEONIDA_UPLOAD_WHOLE").is_ok_and(|v| v == "1"))
 }
