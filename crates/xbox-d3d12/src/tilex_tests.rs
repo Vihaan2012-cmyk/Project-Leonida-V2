@@ -248,14 +248,16 @@ fn the_address_space_shows_pool_tiles_at_gpu_addresses_and_clears_them() {
         )
         .unwrap();
         let pool = Region::new(8 * TILE, false);
-        let view = 1u64 << 36;
+        // Near the pool: some GPUs bound the window to 4 GiB.
+        let view = 1u64 << 31;
         let call = Call::new(&[
             (view, &[(KIND_MAP, 5, 1), (KIND_MAP, 2, 1)]),
             (view + 6 * TILE, &[(KIND_MAP, 7, 1)]),
         ]);
         let mut map = call.read(2);
         map.pool = pool.address - 2 * TILE;
-        assert!(apply_to_space(&map, &mut space).is_empty());
+        let problems = apply_to_space(&map, &mut space);
+        assert!(problems.is_empty(), "{problems:?}");
         let bound = |tile: u64| space.is_bound(view + tile * TILE);
         assert!(bound(0) && bound(1) && !bound(2) && bound(6));
 

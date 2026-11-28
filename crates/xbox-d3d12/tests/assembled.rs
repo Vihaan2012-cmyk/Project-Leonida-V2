@@ -437,10 +437,15 @@ fn games_stream(root: Ptr, vs: &[u8], ps: &[u8]) -> Vec<u8> {
 }
 
 fn create_stream(h: &Harness, bytes: &[u8]) -> u32 {
+    create_stream_object(h, bytes).0
+}
+
+/// Slot 86's result and the pipeline object it made (null when refused).
+fn create_stream_object(h: &Harness, bytes: &[u8]) -> (u32, Ptr) {
     let wrapper = [bytes.len() as u64, bytes.as_ptr() as u64];
     let mut pipeline = std::ptr::null_mut();
     // SAFETY: device slot 86.
-    unsafe {
+    let result = unsafe {
         let create: unsafe extern "win64" fn(Ptr, *const u64, *const u8, *mut Ptr) -> u32 =
             slot(h.device, 86);
         create(
@@ -449,7 +454,8 @@ fn create_stream(h: &Harness, bytes: &[u8]) -> u32 {
             guid(&iid::PIPELINE_STATE).as_ptr(),
             &mut pipeline,
         )
-    }
+    };
+    (result, pipeline)
 }
 
 #[test]
@@ -457,9 +463,15 @@ fn the_games_graphics_stream_reaches_graphics_pipeline_creation_through_slot_86(
     let Some(h) = harness() else { return };
     let root = empty_root(&h);
     let (vs, ps) = (vec![1u8, 2, 3, 4], vec![9u8, 8, 7]);
-    // not shader containers: the call returns at once with the pipeline object, and the build fails on a worker
+    // not shader containers: the call returns at once with the pipeline object; the build, which a draw starts
+    // when it first uses the pipeline, fails on a worker
     let before = xbox_d3d12::com::notes().len();
-    assert_eq!(create_stream(&h, &games_stream(root, &vs, &ps)), 0);
+    let (result, pipeline) = create_stream_object(&h, &games_stream(root, &vs, &ps));
+    assert_eq!(result, 0);
+    // SAFETY: the pipeline object slot 86 just made.
+    let pending =
+        unsafe { xbox_d3d12::assembly::objects::pipeline_of(pipeline) }.expect("a pipeline");
+    let _ = pending.resolve();
     assert!(
         h.asm
             .pipeline_service

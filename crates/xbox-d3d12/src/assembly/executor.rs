@@ -854,10 +854,8 @@ impl Assembly {
         t.gpu += gpu;
         t.finish += finish;
         t.total += begun.elapsed();
-        let due = exec
-            .timings_noted
-            .is_none_or(|at| at.elapsed() >= TIMINGS_EVERY);
-        if due {
+        let noted = *exec.timings_noted.get_or_insert_with(Instant::now);
+        if noted.elapsed() >= TIMINGS_EVERY {
             exec.timings_noted = Some(Instant::now());
             com::note_once(format!("submissions: {}", exec.timings.take().summary()));
         }

@@ -9,11 +9,17 @@ pub struct TestGpu {
     pub dedicated: Option<TransferQueue>,
     /// A second queue of the main family, where the GPU has one.
     pub sibling: Option<TransferQueue>,
+    /// The tests' turn on the GPUs: address spaces reserve large windows and much device memory, so tests that
+    /// make them run one at a time instead of failing each other's allocations.
+    _turn: std::rc::Rc<std::sync::MutexGuard<'static, ()>>,
 }
+
+static GPU_TURN: Mutex<()> = Mutex::new(());
 
 impl TestGpu {
     /// One for each GPU that can host an address space.
     pub fn open_all() -> Vec<TestGpu> {
+        let turn = std::rc::Rc::new(GPU_TURN.lock().unwrap_or_else(|e| e.into_inner()));
         // SAFETY: loads the system loader; every object lives as long as the returned values.
         unsafe {
             let Ok(entry) = ash::Entry::load() else {
@@ -120,6 +126,7 @@ impl TestGpu {
                         budget: Budget::new(&instance, physical, extra),
                     },
                     family: family as u32,
+                    _turn: turn.clone(),
                 });
             }
             all
