@@ -106,6 +106,11 @@ pub struct AssemblyConfig {
     pub draw_policy: DrawPolicy,
     /// Threads that build pipelines; `None` leaves two processors to the game.
     pub pipeline_workers: Option<usize>,
+    /// Build each pipeline when the game creates it rather than when a draw first uses it
+    /// (`LEONIDA_PIPELINE_PREFETCH=1`): see `ServiceConfig::prefetch`.
+    pub pipeline_prefetch: bool,
+    /// Build the pipelines `pipelines_seen` logged in earlier sessions at start (`LEONIDA_PIPELINE_WARM=1`).
+    pub pipeline_replay: bool,
     pub gpu: GpuConfig,
     /// Make the `XMem*` shims report the game's memory to this device's address space.
     pub memory_hooks: bool,
@@ -122,6 +127,8 @@ impl AssemblyConfig {
             pipelines_seen: std::env::var_os("LEONIDA_PIPELINES_SEEN").map(PipelinesSeen::beside),
             draw_policy: DrawPolicy::Wait,
             pipeline_workers: None,
+            pipeline_prefetch: std::env::var("LEONIDA_PIPELINE_PREFETCH").is_ok_and(|v| v == "1"),
+            pipeline_replay: std::env::var("LEONIDA_PIPELINE_WARM").is_ok_and(|v| v == "1"),
             gpu: GpuConfig::from_env(true),
             memory_hooks: true,
         }
@@ -293,6 +300,8 @@ impl Assembly {
         let pipeline_service = pipelines::start(
             config.pipelines_seen.as_ref(),
             config.pipeline_workers,
+            config.pipeline_prefetch,
+            config.pipeline_replay,
             config.draw_policy,
             wrap(pipelines.clone()),
         );

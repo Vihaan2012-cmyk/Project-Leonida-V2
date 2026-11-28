@@ -111,12 +111,16 @@ impl PendingPipeline for Created {
 pub fn start(
     seen: Option<&PipelinesSeen>,
     workers: Option<usize>,
+    prefetch: bool,
+    replay: bool,
     policy: DrawPolicy,
     builder: SharedBuilder,
 ) -> Service {
     let mut config = crate::compile_queue::ServiceConfig {
         draw_policy: policy,
         seen: seen.map(|s| (s.path.clone(), s.bytecode.clone())),
+        prefetch,
+        replay,
         ..Default::default()
     };
     let from_env = std::env::var("LEONIDA_PIPELINE_WORKERS")

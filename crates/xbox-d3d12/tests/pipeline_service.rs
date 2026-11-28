@@ -275,6 +275,8 @@ fn config(workers: usize, seen: Option<(&Path, &Arc<MemoryBytecode>)>) -> Servic
         seen: seen
             .map(|(path, store)| (path.to_path_buf(), store.clone() as Arc<dyn BytecodeStore>)),
         save_every: Duration::from_millis(20),
+        prefetch: true,
+        replay: true,
         ..ServiceConfig::default()
     }
 }
@@ -308,6 +310,25 @@ fn creating_a_pipeline_returns_before_its_build_and_a_draw_waits_for_it() {
     assert_eq!(drawing.join().unwrap().ready(), Some(7));
     assert_eq!(service.stats().draws_waited, 1);
     assert_eq!(handle.cached_blob().unwrap(), handle.key().to_vec());
+}
+
+#[test]
+fn without_prefetch_a_pipeline_is_built_when_a_draw_first_uses_it() {
+    let fake = Fake::new(false);
+    let machine = fake.clone();
+    let lazy = ServiceConfig {
+        prefetch: false,
+        replay: false,
+        ..config(2, None)
+    };
+    let service = PipelineService::start(lazy, move || Ok(machine));
+    let used = service.create(graphics(3));
+    let unused = service.create(graphics(4));
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(fake.built().is_empty(), "nothing is built at creation");
+    assert_eq!(used.resolve().ready(), Some(3));
+    assert_eq!(fake.built(), vec![3], "only the pipeline a draw used");
+    assert!(unused.ready().is_none());
 }
 
 #[test]

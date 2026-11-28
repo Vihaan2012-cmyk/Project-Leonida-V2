@@ -12,6 +12,58 @@ pub fn input_config(input: &Input) -> (InputConfig, Vec<String>) {
 /// Gives the input shim the settings. The window that feeds `submit_input` is the presentation side's.
 pub fn configure(config: &InputConfig) {
     set_config(config.clone());
+    if let Some(holds) = std::env::var("LEONIDA_HOLD_ACCEPT")
+        .ok()
+        .and_then(|v| parse_holds(&v))
+    {
+        hold_accept(holds);
+    }
+}
+
+/// When test holds of the accept button start, how often they repeat and how long each lasts, in seconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Holds {
+    pub first: u64,
+    pub every: u64,
+    pub hold: u64,
+}
+
+/// Reads `<first>/<every>/<hold>` seconds, as in `120/15/3`.
+pub fn parse_holds(text: &str) -> Option<Holds> {
+    let mut parts = text.split('/').map(|p| p.trim().parse::<u64>().ok());
+    let holds = Holds {
+        first: parts.next()??,
+        every: parts.next()??,
+        hold: parts.next()??,
+    };
+    (parts.next().is_none() && holds.every > holds.hold && holds.hold > 0).then_some(holds)
+}
+
+/// `LEONIDA_HOLD_ACCEPT=<first>/<every>/<hold>`: for tests left running, holds Enter (the accept button of the
+/// keyboard gamepad) for `hold` seconds every `every` seconds from `first` seconds after start, as a player would
+/// at a "hold to continue" screen.
+fn hold_accept(holds: Holds) {
+    use shims::gameinput::{RawInput, submit_input};
+    const RETURN: u8 = 0x0D;
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(holds.first));
+        loop {
+            shims::trace::note("LEONIDA_HOLD_ACCEPT: holding Enter".to_string());
+            submit_input(RawInput::Focus(true));
+            submit_input(RawInput::Key {
+                virtual_key: RETURN,
+                scan_code: 0x1C,
+                down: true,
+            });
+            std::thread::sleep(std::time::Duration::from_secs(holds.hold));
+            submit_input(RawInput::Key {
+                virtual_key: RETURN,
+                scan_code: 0x1C,
+                down: false,
+            });
+            std::thread::sleep(std::time::Duration::from_secs(holds.every - holds.hold));
+        }
+    });
 }
 
 #[cfg(test)]
@@ -26,6 +78,21 @@ mod tests {
             .bindings
             .iter()
             .any(|binding| binding.source == source && binding.control == control)
+    }
+
+    #[test]
+    fn test_holds_read_first_every_and_hold() {
+        assert_eq!(
+            parse_holds("120/15/3"),
+            Some(Holds {
+                first: 120,
+                every: 15,
+                hold: 3
+            })
+        );
+        assert_eq!(parse_holds("120/3/3"), None);
+        assert_eq!(parse_holds("120/15"), None);
+        assert_eq!(parse_holds("a/15/3"), None);
     }
 
     #[test]

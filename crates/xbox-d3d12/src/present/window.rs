@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use winit::application::ApplicationHandler;
-use winit::dpi::PhysicalSize;
+use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{DeviceEvent, DeviceId, ElementState, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
@@ -226,6 +226,53 @@ fn native_of(window: &Window) -> Result<NativeWindow, String> {
     }
 }
 
+/// Where `LEONIDA_WINDOW` puts the window: its size, and its top-left corner on the desktop when given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Placement {
+    pub size: (u32, u32),
+    pub position: Option<(i32, i32)>,
+}
+
+/// Reads `<width>x<height>[+<x>+<y>]`, as in `640x360` or `640x360+0+0`.
+pub fn parse_placement(text: &str) -> Option<Placement> {
+    let (size, at) = match text.trim().split_once('+') {
+        Some((size, at)) => (size, Some(at)),
+        None => (text.trim(), None),
+    };
+    let (w, h) = size.split_once(['x', 'X'])?;
+    let size = (w.trim().parse().ok()?, h.trim().parse().ok()?);
+    let position = match at {
+        Some(at) => {
+            let (x, y) = at.split_once('+')?;
+            Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
+        }
+        None => None,
+    };
+    (size.0 > 0 && size.1 > 0).then_some(Placement { size, position })
+}
+
+/// `LEONIDA_WINDOW=<width>x<height>[+<x>+<y>]`: a window of that size, windowed whatever the settings say, at that
+/// position or else in the bottom-right corner of the main screen, opened without taking the focus so a boot left
+/// running stays out of the way.
+fn placement_from_env() -> Option<Placement> {
+    std::env::var("LEONIDA_WINDOW")
+        .ok()
+        .and_then(|v| parse_placement(&v))
+}
+
+/// The top-left corner that puts a window of `size` in the bottom-right corner of the main screen, above the
+/// taskbar.
+fn bottom_right(event_loop: &ActiveEventLoop, size: (u32, u32)) -> Option<(i32, i32)> {
+    let monitor = event_loop
+        .primary_monitor()
+        .or_else(|| event_loop.available_monitors().next())?;
+    let (origin, area) = (monitor.position(), monitor.size());
+    Some((
+        origin.x + area.width as i32 - size.0 as i32 - 24,
+        origin.y + area.height as i32 - size.1 as i32 - 72,
+    ))
+}
+
 fn fullscreen_for(mode: WindowMode) -> Option<Fullscreen> {
     (mode == WindowMode::Borderless).then_some(Fullscreen::Borderless(None))
 }
@@ -287,10 +334,20 @@ impl ApplicationHandler<Command> for App {
         if self.window.is_some() {
             return;
         }
-        let attributes = Window::default_attributes()
+        let placement = placement_from_env();
+        let size = placement.map_or(self.options.size, |p| p.size);
+        let mut attributes = Window::default_attributes()
             .with_title(self.options.title.clone())
-            .with_inner_size(PhysicalSize::new(self.options.size.0, self.options.size.1))
-            .with_fullscreen(fullscreen_for(self.options.mode));
+            .with_inner_size(PhysicalSize::new(size.0, size.1));
+        match placement {
+            Some(p) => {
+                if let Some((x, y)) = p.position.or_else(|| bottom_right(event_loop, size)) {
+                    attributes = attributes.with_position(PhysicalPosition::new(x, y));
+                }
+                attributes = attributes.with_active(false);
+            }
+            None => attributes = attributes.with_fullscreen(fullscreen_for(self.options.mode)),
+        }
         let made = event_loop
             .create_window(attributes)
             .map_err(|e| e.to_string())
@@ -630,6 +687,27 @@ mod tests {
         keep.focus(true);
         assert_eq!(keep.escape(), None);
         assert!(keep.captured());
+    }
+
+    #[test]
+    fn a_placement_is_a_size_and_maybe_a_position() {
+        assert_eq!(
+            parse_placement("640x360"),
+            Some(Placement {
+                size: (640, 360),
+                position: None
+            })
+        );
+        assert_eq!(
+            parse_placement("800X450+10+20"),
+            Some(Placement {
+                size: (800, 450),
+                position: Some((10, 20))
+            })
+        );
+        assert_eq!(parse_placement("0x360"), None);
+        assert_eq!(parse_placement("wide"), None);
+        assert_eq!(parse_placement("640x360+5"), None);
     }
 
     #[test]

@@ -121,6 +121,8 @@ fn config() -> AssemblyConfig {
         pipeline_cache: Some(cache_file()),
         pipelines_seen: Some(seen()),
         pipeline_workers: Some(2),
+        pipeline_prefetch: true,
+        pipeline_replay: true,
         ..AssemblyConfig::offscreen(256, 256)
     }
 }

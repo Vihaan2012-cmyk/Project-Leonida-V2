@@ -68,6 +68,14 @@ pub struct ServiceConfig {
     pub keep_sessions: u64,
     /// How often the pipeline cache file is written while builds are finishing.
     pub save_every: Duration,
+    /// Build each pipeline as soon as the game creates it, rather than when a draw or dispatch first uses it. The
+    /// game creates about 60,000 at start, as a console's are cheap; built, each keeps driver memory, and a boot
+    /// held 24 GB of it within minutes.
+    pub prefetch: bool,
+    /// Build the pipelines earlier sessions created when the service starts. With a warm driver cache each is
+    /// quick to build when a draw first uses it, and building them all at once kept every one of them in the
+    /// driver's memory: a boot took 10 GB more within seconds while the replay ran.
+    pub replay: bool,
 }
 
 impl Default for ServiceConfig {
@@ -81,6 +89,8 @@ impl Default for ServiceConfig {
             seen: None,
             keep_sessions: 8,
             save_every: Duration::from_secs(30),
+            prefetch: false,
+            replay: false,
         }
     }
 }
@@ -206,7 +216,21 @@ impl<B: PipelineBuilder> Shared<B> {
             .get(key)
             .cloned()
             .ok_or_else(|| BuildError::from("no description for the pipeline"))?;
+        let (started, before) = (Instant::now(), private_bytes());
         let built = self.build_from(&env, wanted);
+        let (took, grew) = (started.elapsed(), private_bytes().saturating_sub(before));
+        if took >= SLOW_BUILD || grew >= HEAVY_BUILD {
+            crate::com::note(format!(
+                "pipeline {} built in {:.1} s, and the process grew {} MiB meanwhile ({})",
+                key[..8]
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>(),
+                took.as_secs_f64(),
+                grew >> 20,
+                if built.is_ok() { "built" } else { "failed" }
+            ));
+        }
         self.descs.lock().expect("descriptions").remove(key);
         built
     }
@@ -238,6 +262,7 @@ struct Inner<B: PipelineBuilder> {
     shared: Arc<Shared<B>>,
     queue: Arc<CompileQueue<PsoKey, B::Built>>,
     skip: AtomicBool,
+    prefetch: bool,
     seen: Mutex<Option<mpsc::Sender<Arc<Pso>>>>,
     threads: Mutex<Vec<JoinHandle<()>>>,
 }
@@ -413,13 +438,16 @@ impl<B: PipelineBuilder> PipelineService<B> {
         if let Some((path, bytecode)) = config.seen {
             let shared = shared.clone();
             let queue = queue.clone();
-            let keep = config.keep_sessions;
-            let every = config.save_every;
+            let settings = LogSettings {
+                keep: config.keep_sessions,
+                save_every: config.save_every,
+                replay: config.replay,
+            };
             threads.push(
                 std::thread::Builder::new()
                     .name("leonida-pipeline-seen".into())
                     .spawn(move || {
-                        seen_thread(&shared, &queue, &path, bytecode, keep, every, &receiver)
+                        seen_thread(&shared, &queue, &path, bytecode, settings, &receiver)
                     })
                     .expect("spawning the log thread"),
             );
@@ -429,6 +457,7 @@ impl<B: PipelineBuilder> PipelineService<B> {
                 shared,
                 queue,
                 skip: AtomicBool::new(config.draw_policy == DrawPolicy::Skip),
+                prefetch: config.prefetch,
                 seen: Mutex::new(seen),
                 threads: Mutex::new(threads),
             }),
@@ -471,9 +500,11 @@ impl<B: PipelineBuilder> PipelineService<B> {
                     .lock()
                     .expect("descriptions")
                     .insert(key, Wanted::Loaded(pso.clone()));
-                let after = inner.queue.request(&key, Priority::Prefetch);
-                if !after.is_pending() {
-                    shared.descs.lock().expect("descriptions").remove(&key);
+                if inner.prefetch {
+                    let after = inner.queue.request(&key, Priority::Prefetch);
+                    if !after.is_pending() {
+                        shared.descs.lock().expect("descriptions").remove(&key);
+                    }
                 }
             }
         }
@@ -555,11 +586,49 @@ impl<B: PipelineBuilder> PipelineService<B> {
     }
 }
 
-/// `LEONIDA_PIPELINE_WARM=0`: the pipelines earlier sessions created are not built when the service starts. With a
-/// warm driver cache each is quick to build when the game asks for it, and building them all at once kept every
-/// one of them in the driver's memory: a boot took 10 GB more within seconds while the replay ran.
-fn replay_enabled() -> bool {
-    std::env::var("LEONIDA_PIPELINE_WARM").map_or(true, |v| v != "0")
+/// How often the counts of pipelines created and built are noted.
+const COUNT_EVERY: Duration = Duration::from_secs(30);
+
+/// A build this slow is noted with its key, to find the shaders the driver struggles with.
+const SLOW_BUILD: Duration = Duration::from_secs(2);
+/// A build while the process grew this much is noted too: the driver's compiler keeps its working memory.
+const HEAVY_BUILD: u64 = 512 << 20;
+
+/// The process's private (committed) bytes.
+#[cfg(windows)]
+fn private_bytes() -> u64 {
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: an all-zero counters structure sized for the call, which fills it for this process.
+    unsafe {
+        let mut counters: PROCESS_MEMORY_COUNTERS_EX = std::mem::zeroed();
+        counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+        let ok = K32GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            (&mut counters as *mut PROCESS_MEMORY_COUNTERS_EX).cast(),
+            counters.cb,
+        );
+        if ok == 0 {
+            0
+        } else {
+            counters.PrivateUsage as u64
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn private_bytes() -> u64 {
+    0
+}
+
+/// What the log thread keeps, how often it saves the cache, and whether it builds what earlier sessions created.
+#[derive(Clone, Copy)]
+struct LogSettings {
+    keep: u64,
+    save_every: Duration,
+    replay: bool,
 }
 
 /// Opens the log, queues what earlier sessions created, then writes what this session creates and saves the
@@ -569,10 +638,14 @@ fn seen_thread<B: PipelineBuilder>(
     queue: &CompileQueue<PsoKey, B::Built>,
     path: &std::path::Path,
     bytecode: Arc<dyn BytecodeStore>,
-    keep: u64,
-    save_every: Duration,
+    settings: LogSettings,
     receiver: &mpsc::Receiver<Arc<Pso>>,
 ) {
+    let LogSettings {
+        keep,
+        save_every,
+        replay,
+    } = settings;
     let log = match SeenLog::open(path, bytecode, keep) {
         Ok(log) => Arc::new(log),
         Err(_) => {
@@ -585,7 +658,7 @@ fn seen_thread<B: PipelineBuilder>(
         }
     };
     let _ = shared.log.set(log.clone());
-    let warm = if replay_enabled() {
+    let warm = if replay {
         log.warm_list()
     } else {
         Default::default()
@@ -606,7 +679,20 @@ fn seen_thread<B: PipelineBuilder>(
 
     let mut saved_at = (Instant::now(), queue.stats().built);
     let mut swept_at = 0;
+    let mut counted_at = Instant::now();
     loop {
+        if counted_at.elapsed() >= COUNT_EVERY {
+            counted_at = Instant::now();
+            let s = queue.stats();
+            crate::com::note(format!(
+                "pipelines: {} created by the game, {} built, {} building, {} queued, {} failed",
+                shared.counters.created.load(Ordering::Relaxed),
+                s.built,
+                s.building,
+                s.queued,
+                s.failed
+            ));
+        }
         match receiver.recv_timeout(
             save_every
                 .min(Duration::from_secs(5))
