@@ -328,6 +328,36 @@ pub mod iid {
         0x4b63,
         [0xa0, 0x8c, 0x23, 0x85, 0x52, 0xdd, 0x8a, 0xcc],
     );
+    pub const DXGI_OBJECT: Guid = Guid::new(
+        0xaec22fb8,
+        0x76f3,
+        0x4639,
+        [0x9b, 0xe0, 0x28, 0xeb, 0x43, 0xa6, 0x7a, 0x2e],
+    );
+    pub const DXGI_DEVICE: Guid = Guid::new(
+        0x54ec77fa,
+        0x1377,
+        0x44e6,
+        [0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c],
+    );
+    pub const DXGI_DEVICE1: Guid = Guid::new(
+        0x77db970f,
+        0x6276,
+        0x48ba,
+        [0xba, 0x28, 0x07, 0x01, 0x43, 0xb4, 0x39, 0x2c],
+    );
+    pub const DXGI_ADAPTER: Guid = Guid::new(
+        0x2411e7e1,
+        0x12ac,
+        0x4ccf,
+        [0xbd, 0x14, 0x97, 0x98, 0xe8, 0x53, 0x4d, 0xc0],
+    );
+    pub const DXGI_OUTPUT: Guid = Guid::new(
+        0xae02eedb,
+        0xc735,
+        0x4690,
+        [0x8d, 0x52, 0x5a, 0x8d, 0xc2, 0x02, 0x13, 0xaa],
+    );
 }
 
 /// What an object is; it picks the slot table and the interfaces `QueryInterface` answers.
@@ -348,6 +378,9 @@ pub enum Kind {
     CommandSignature,
     Other,
     Trap,
+    DxgiDevice,
+    DxgiAdapter,
+    DxgiOutput,
 }
 
 impl Kind {
@@ -368,11 +401,14 @@ impl Kind {
             Kind::CommandSignature => "ID3D12CommandSignature",
             Kind::Other => "object",
             Kind::Trap => "trap",
+            Kind::DxgiDevice => "IDXGIDevice",
+            Kind::DxgiAdapter => "IDXGIAdapter",
+            Kind::DxgiOutput => "IDXGIOutput",
         }
     }
 
     fn from_u32(value: u32) -> Option<Kind> {
-        const ALL: [Kind; 14] = [
+        const ALL: [Kind; 17] = [
             Kind::Device,
             Kind::CommandQueue,
             Kind::CommandAllocator,
@@ -387,6 +423,9 @@ impl Kind {
             Kind::CommandSignature,
             Kind::Other,
             Kind::Trap,
+            Kind::DxgiDevice,
+            Kind::DxgiAdapter,
+            Kind::DxgiOutput,
         ];
         ALL.into_iter().find(|k| *k as u32 == value)
     }
@@ -834,6 +873,14 @@ pub fn base_iids(kind: Kind) -> &'static [Guid] {
             iid::PAGEABLE,
             iid::COMMAND_SIGNATURE,
         ],
+        Kind::DxgiDevice => &[
+            iid::UNKNOWN,
+            iid::DXGI_OBJECT,
+            iid::DXGI_DEVICE,
+            iid::DXGI_DEVICE1,
+        ],
+        Kind::DxgiAdapter => &[iid::UNKNOWN, iid::DXGI_OBJECT, iid::DXGI_ADAPTER],
+        Kind::DxgiOutput => &[iid::UNKNOWN, iid::DXGI_OBJECT, iid::DXGI_OUTPUT],
         _ => &[iid::UNKNOWN],
     }
 }

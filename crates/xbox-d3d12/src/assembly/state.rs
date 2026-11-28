@@ -399,6 +399,9 @@ impl Assembly {
             placement,
             frame_events: Arc::new(AssemblyFrames::new(self.clone())),
             upload: self.upload.clone(),
+            display: Arc::new(crate::display::PresentedDisplay::new(
+                self.presentation.clone(),
+            )),
             device_methods: super::devmethods::table(),
             queue_methods: super::frames::queue_table(),
             list_methods: Vec::new(),
