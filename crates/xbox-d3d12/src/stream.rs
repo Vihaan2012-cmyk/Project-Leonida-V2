@@ -221,6 +221,8 @@ pub enum Command {
     SetScissorRects(Rects),
     SetBlendFactor(Option<[f32; 4]>),
     SetStencilRef(u32),
+    /// Console slot 70: the bounds `(min, max)` the depth bounds test keeps.
+    SetDepthBounds(f32, f32),
     SetPipelineState(Option<ComPtr>),
     ResourceBarrier(Vec<Barrier>),
     EnhancedBarrier(Vec<BarrierGroup>),

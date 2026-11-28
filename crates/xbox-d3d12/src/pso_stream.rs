@@ -563,6 +563,7 @@ impl PipelineStream {
                     stencil_write_mask,
                     front,
                     back,
+                    depth_bounds: self.depth_stencil_extra.depth_bounds_test,
                 });
             }
             Kind::DepthStencil2 => {
@@ -591,6 +592,7 @@ impl PipelineStream {
                     stencil_write_mask: front_write,
                     front,
                     back,
+                    depth_bounds: self.depth_stencil_extra.depth_bounds_test,
                 });
             }
             Kind::InputLayout => {
@@ -763,9 +765,6 @@ impl PipelineStream {
             .is_some_and(|s| !s.entries.is_empty())
         {
             list.push("stream output");
-        }
-        if self.depth_stencil_extra.depth_bounds_test {
-            list.push("depth bounds test");
         }
         if self
             .depth_stencil_extra

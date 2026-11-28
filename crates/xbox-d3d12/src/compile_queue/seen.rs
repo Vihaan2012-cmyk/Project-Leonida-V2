@@ -25,7 +25,7 @@ use crate::pipeline::{Bytecode, ComputePsoDesc, GraphicsPsoDesc};
 use crate::root::{RootError, RootSignature};
 
 const MAGIC: [u8; 4] = *b"LPSN";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const HEADER: usize = 8;
 const SESSION: u8 = 1;
 const PIPELINE: u8 = 2;
@@ -300,6 +300,7 @@ fn encode(pso: &Pso) -> Vec<u8> {
             out.u8(d.stencil_write_mask);
             write_stencil(&mut out, &d.front);
             write_stencil(&mut out, &d.back);
+            out.bool(d.depth_bounds);
             out.u32(desc.input_layout.len() as u32);
             for element in &desc.input_layout {
                 out.bytes(element.semantic.as_bytes());
@@ -391,6 +392,7 @@ fn decode(body: &[u8], store: &dyn BytecodeStore) -> Result<Pso, SeenError> {
                 stencil_write_mask: input.u8()?,
                 front: read_stencil(&mut input)?,
                 back: read_stencil(&mut input)?,
+                depth_bounds: input.bool()?,
             };
             let elements = input.u32()? as usize;
             for _ in 0..elements {
@@ -687,5 +689,39 @@ impl SeenLog {
                 path: self.path.clone(),
                 source,
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::root::RootVersion;
+
+    fn roundtrip(bounds: bool) -> GraphicsPsoDesc {
+        let root = Arc::new(RootSignature {
+            version: RootVersion::V1_0,
+            parameters: Vec::new(),
+            static_samplers: Vec::new(),
+            flags: 0,
+        });
+        let store = MemoryBytecode::default();
+        let mut desc = GraphicsPsoDesc::new(root);
+        desc.depth_stencil.depth_bounds = bounds;
+        let Ok(Pso::Graphics(back)) = decode(&encode(&Pso::Graphics(Box::new(desc))), &store)
+        else {
+            panic!("a graphics pipeline decodes as one");
+        };
+        *back
+    }
+
+    #[test]
+    fn the_depth_bounds_flag_survives_the_log() {
+        assert!(roundtrip(true).depth_stencil.depth_bounds);
+        assert!(!roundtrip(false).depth_stencil.depth_bounds);
+    }
+
+    #[test]
+    fn the_bounds_flag_changes_the_pipeline_key() {
+        assert_ne!(roundtrip(true).key(), roundtrip(false).key());
     }
 }

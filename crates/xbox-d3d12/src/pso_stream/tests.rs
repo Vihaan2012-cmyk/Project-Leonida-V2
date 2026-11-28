@@ -209,7 +209,40 @@ fn depth_stencil1_adds_the_bounds_test() {
     b.words(21, &depth_words(Some(1)));
     let s = parse(&b).unwrap();
     assert!(s.depth_stencil_extra.depth_bounds_test);
-    assert_eq!(s.unsupported(), ["depth bounds test"]);
+    assert!(s.depth_stencil.unwrap().depth_bounds);
+    assert!(s.unsupported().is_empty());
+    assert!(s.graphics(empty_root()).is_err(), "no vertex shader");
+}
+
+#[test]
+fn the_bounds_test_reaches_the_graphics_description_from_both_depth_stencil_kinds() {
+    let shaders = |b: &mut Builder| {
+        b.pointer_pair(1, 0x1000, 4);
+    };
+    let mut with_bounds = Builder::default();
+    shaders(&mut with_bounds);
+    with_bounds.words(21, &depth_words(Some(1)));
+    let desc = parse(&with_bounds).unwrap().graphics(empty_root()).unwrap();
+    assert!(desc.depth_stencil.depth_bounds);
+
+    let mut without = Builder::default();
+    shaders(&mut without);
+    without.words(21, &depth_words(Some(0)));
+    let desc = parse(&without).unwrap().graphics(empty_root()).unwrap();
+    assert!(!desc.depth_stencil.depth_bounds);
+
+    let mut plain = Builder::default();
+    shaders(&mut plain);
+    plain.words(11, &depth_words(None));
+    let desc = parse(&plain).unwrap().graphics(empty_root()).unwrap();
+    assert!(!desc.depth_stencil.depth_bounds);
+
+    let mut two = Builder::default();
+    shaders(&mut two);
+    let words = [1, 0, 2, 1, 3, 3, 3, 8, 0x0f0f, 1, 1, 1, 5, 0x3c3c, 1];
+    two.words(26, &words);
+    let desc = parse(&two).unwrap().graphics(empty_root()).unwrap();
+    assert!(desc.depth_stencil.depth_bounds);
 }
 
 #[test]

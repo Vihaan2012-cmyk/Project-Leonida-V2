@@ -290,6 +290,8 @@ pub struct Pipeline {
     pub depth_format: vk::Format,
     pub sample_count: u32,
     pub has_geometry: bool,
+    /// The pipeline tests depth bounds, which the command buffer then supplies as dynamic state.
+    pub depth_bounds: bool,
     /// The thread-group size of a compute or mesh shader.
     pub threads: Option<[u32; 3]>,
     pub key: [u8; 32],
@@ -607,6 +609,7 @@ impl PipelineEnv {
             depth_format,
             sample_count: desc.sample_count.max(1),
             has_geometry,
+            depth_bounds: desc.depth_stencil.depth_bounds && self.ctx.features.depth_bounds,
             threads,
             key: desc.key(),
         }))
@@ -771,7 +774,12 @@ impl PipelineEnv {
                     .compare_mask(u32::from(ds.stencil_read_mask))
                     .write_mask(u32::from(ds.stencil_write_mask))
             };
+            let depth_bounds = ds.depth_bounds && features.depth_bounds;
+            if ds.depth_bounds && !features.depth_bounds {
+                self.note("a pipeline asks for a depth bounds test, which this GPU lacks, and is drawn without it");
+            }
             let depth_state = vk::PipelineDepthStencilStateCreateInfo::default()
+                .depth_bounds_test_enable(depth_bounds)
                 .depth_test_enable(ds.depth_enable)
                 .depth_write_enable(ds.depth_write)
                 .depth_compare_op(state::vk_compare(ds.depth_func))
@@ -813,6 +821,9 @@ impl PipelineEnv {
                 vk::DynamicState::BLEND_CONSTANTS,
                 vk::DynamicState::STENCIL_REFERENCE,
             ];
+            if depth_bounds {
+                dynamic.push(vk::DynamicState::DEPTH_BOUNDS);
+            }
             if !mesh {
                 dynamic.push(vk::DynamicState::PRIMITIVE_TOPOLOGY);
                 if !bindings.is_empty() {
@@ -936,6 +947,7 @@ impl PipelineEnv {
             depth_format: vk::Format::UNDEFINED,
             sample_count: 1,
             has_geometry: false,
+            depth_bounds: false,
             key: hash.finalize().into(),
         }))
     }

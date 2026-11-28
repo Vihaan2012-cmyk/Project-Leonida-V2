@@ -106,6 +106,8 @@ pub struct DepthStencilState {
     pub stencil_write_mask: u8,
     pub front: StencilFace,
     pub back: StencilFace,
+    /// The bounds themselves are not part of the state: the command list sets them.
+    pub depth_bounds: bool,
 }
 
 impl Default for DepthStencilState {
@@ -119,6 +121,7 @@ impl Default for DepthStencilState {
             stencil_write_mask: 0xFF,
             front: StencilFace::default(),
             back: StencilFace::default(),
+            depth_bounds: false,
         }
     }
 }

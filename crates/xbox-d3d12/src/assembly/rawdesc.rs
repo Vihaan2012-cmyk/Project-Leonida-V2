@@ -560,6 +560,7 @@ pub unsafe fn read_graphics_pso(p: *const u8, root: Arc<RootSignature>) -> Graph
             stencil_write_mask: (stencil >> 8) as u8,
             front: stencil_face(m, 516),
             back: stencil_face(m, 532),
+            depth_bounds: false,
         };
         let (elements, count) = (m.ptr(552), m.u32(560) as usize);
         if !elements.is_null() {

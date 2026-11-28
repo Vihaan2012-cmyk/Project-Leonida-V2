@@ -840,6 +840,18 @@ fn a_pipeline_set_again_and_drawn_again_is_listed_once_and_one_drawn_later_is_li
 }
 
 #[test]
+fn a_depth_bounds_command_converts_with_its_two_values() {
+    let fake = Fake::default();
+    let list = stream(vec![stream::Command::SetDepthBounds(0.25, 0.75)]);
+    let out = convert(&list, &fake);
+    assert!(matches!(
+        out.commands[..],
+        [Command::SetDepthBounds { min, max }] if min == 0.25 && max == 0.75
+    ));
+    assert!(Command::SetDepthBounds { min: 0.0, max: 1.0 }.is_lazy());
+}
+
+#[test]
 fn converting_into_the_vectors_of_an_earlier_frame_gives_the_same_commands() {
     let fake = Fake::default();
     let list = stream(vec![

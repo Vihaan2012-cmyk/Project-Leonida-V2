@@ -184,7 +184,7 @@ ID3D12GraphicsCommandList 74 Unnamed74 measured (called as (address, 7, value, 0
 ID3D12GraphicsCommandList 86 Unnamed86 measured (called as (a, a, 0x10) at one site; ignored)
 ID3D12GraphicsCommandList 101 Unnamed101 measured (called as (2, 1) and (2, 0) around a group of clears; ignored)
 ID3D12GraphicsCommandList 129 Unnamed129 measured (called as (a, 1, 1) at one site; ignored)
-ID3D12GraphicsCommandList 70 Unnamed70 measured (two floats from the render context, in the graphics flush; depth-bounds shaped; ignored)
+ID3D12GraphicsCommandList 70 OMSetDepthBoundsX measured (two floats from the render context, in the graphics flush; passed as min and max in the second and third argument registers)
 ID3D12GraphicsCommandList 72 Unnamed72 measured (called as (addr, 0, 0, 1) at one site; meaning unknown, ignored)
 ID3D12GraphicsCommandList 75 Unnamed75 measured (a pipeline flag byte, in the graphics flush; meaning unknown, ignored)
 ID3D12GraphicsCommandList 126 Unnamed126 measured (in the graphics flush; meaning unknown, ignored)

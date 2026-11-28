@@ -667,6 +667,12 @@ unsafe extern "win64" fn l_set_stencil_ref(this: *mut c_void, value: u32) {
     push(this, Command::SetStencilRef(value));
 }
 
+/// Slot 70, `OMSetDepthBounds(min, max)`: the caller's two floats arrive in the second and third argument
+/// registers.
+unsafe extern "win64" fn l_set_depth_bounds(this: *mut c_void, min: f32, max: f32) {
+    push(this, Command::SetDepthBounds(min, max));
+}
+
 unsafe extern "win64" fn l_set_pipeline_state(this: *mut c_void, pso: *mut c_void) {
     // SAFETY: the title's pipeline object.
     push(this, Command::SetPipelineState(unsafe { com_ref(pso) }));
@@ -1288,7 +1294,6 @@ macro_rules! ignored_slot {
 
 ignored_slot!(l_ignored_28, 28);
 ignored_slot!(l_ignored_62, 62);
-ignored_slot!(l_ignored_70, 70);
 ignored_slot!(l_ignored_72, 72);
 ignored_slot!(l_ignored_74, 74);
 ignored_slot!(l_ignored_75, 75);
@@ -1359,7 +1364,7 @@ fn list_vtable(core: &DeviceCore) -> *const usize {
         (59, f!(l_gpu_event)),
         (61, f!(l_execute_indirect)),
         (62, f!(l_ignored_62)),
-        (70, f!(l_ignored_70)),
+        (70, f!(l_set_depth_bounds)),
         (71, f!(l_write_value)),
         (72, f!(l_ignored_72)),
         (73, f!(l_wait_value)),
