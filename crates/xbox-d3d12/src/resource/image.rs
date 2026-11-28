@@ -157,6 +157,22 @@ fn supported_usage(
 }
 
 impl GpuImage {
+    /// A second handle on the same image and memory. Only one of the owners may `destroy` it, the last
+    /// (`SharedImages`).
+    pub(super) fn alias(&self) -> GpuImage {
+        GpuImage {
+            image: self.image,
+            memory: self.memory,
+            grant: self.grant,
+            format: self.format,
+            extent: self.extent,
+            mips: self.mips,
+            layers: self.layers,
+            samples: self.samples,
+            aspect: self.aspect,
+        }
+    }
+
     pub fn create(h: &Handles, desc: &ResourceDesc) -> Result<GpuImage, ImageError> {
         desc.validate()?;
         let info = desc.format_info()?;

@@ -17,9 +17,12 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use ash::vk::Handle;
+
 use super::desc::{AllocationInfo, DescError, ResourceDesc};
 use super::image::{GpuImage, ImageError};
 use super::layout;
+use super::shared::SharedImages;
 use super::va::{VaAllocator, commit_host, release_host};
 use crate::descriptor::format::Kind;
 use crate::descriptor::gfx10;
@@ -112,6 +115,7 @@ pub struct Resources {
     next: ResourceId,
     /// Placed textures whose image was made from their memory, by the game address of that memory.
     detiled: Mutex<BTreeSet<(u64, ResourceId)>>,
+    images: SharedImages,
 }
 
 impl Resources {
@@ -138,6 +142,7 @@ impl Resources {
             items: HashMap::new(),
             next: 1,
             detiled: Mutex::new(BTreeSet::new()),
+            images: SharedImages::default(),
         }
     }
 
@@ -294,13 +299,16 @@ impl Resources {
             .alloc(size, PAGE)
             .ok_or(ResourceError::OutOfAddresses(size))?;
         match GpuImage::create(&self.handles(), desc) {
-            Ok(image) => Ok(self.insert(
-                *desc,
-                Origin::Committed(heap),
-                (key, key, size),
-                Some(image),
-                false,
-            )),
+            Ok(image) => {
+                self.images.note_made();
+                Ok(self.insert(
+                    *desc,
+                    Origin::Committed(heap),
+                    (key, key, size),
+                    Some(image),
+                    false,
+                ))
+            }
             Err(e) => {
                 self.keys.free(key, size);
                 Err(e.into())
@@ -338,15 +346,24 @@ impl Resources {
             self.space().mark_hot(va, size);
             return Ok(self.insert(*desc, Origin::Placed, (va, va, size), None, false));
         }
-        let image = GpuImage::create(&self.handles(), desc)?;
+        let image = match self.placed_image_of(va, desc) {
+            Some(image) => image,
+            None => {
+                let image = GpuImage::create(&self.handles(), desc)?;
+                self.images.note_made();
+                image
+            }
+        };
         if !desc.detiles_for_sampling() {
             self.space().mark_hot(va, size);
         }
         let (address, keyed) = if self.by_address.contains_key(&va) {
-            let key = self
-                .keys
-                .alloc(size, PAGE)
-                .ok_or(ResourceError::OutOfAddresses(size))?;
+            let Some(key) = self.keys.alloc(size, PAGE) else {
+                if self.images.release(image.image) {
+                    image.destroy(&self.handles());
+                }
+                return Err(ResourceError::OutOfAddresses(size));
+            };
             (key, true)
         } else {
             (va, false)
@@ -362,6 +379,33 @@ impl Resources {
             r.keyed = keyed;
         }
         Ok(id)
+    }
+
+    /// The image of a live texture placed at `va` with this very description, shared with a resource made now: the
+    /// title places its targets again over the same memory and the console keeps no new memory for it.
+    fn placed_image_of(&mut self, va: u64, desc: &ResourceDesc) -> Option<GpuImage> {
+        let image = self
+            .items
+            .values()
+            .filter(|r| r.origin == Origin::Placed && r.memory == va && r.desc == *desc)
+            .filter_map(|r| r.image.as_ref())
+            .min_by_key(|i| i.image.as_raw())?
+            .alias();
+        self.images.share(image.image);
+        Some(image)
+    }
+
+    /// How many images were made and how many resources took an existing one instead.
+    pub fn image_counts(&self) -> (u64, u64) {
+        (self.images.made, self.images.reused)
+    }
+
+    /// Whether other resources use the image of this one.
+    pub fn image_is_shared(&self, id: ResourceId) -> bool {
+        self.items
+            .get(&id)
+            .and_then(|r| r.image.as_ref())
+            .is_some_and(|i| self.images.is_shared(i.image))
     }
 
     /// `CreateReservedResource`: a buffer is address space with nothing behind it until `map_tiles`; a texture is
@@ -381,13 +425,16 @@ impl Resources {
             .alloc(size, PAGE)
             .ok_or(ResourceError::OutOfAddresses(size))?;
         match GpuImage::create(&self.handles(), desc) {
-            Ok(image) => Ok(self.insert(
-                *desc,
-                Origin::Reserved,
-                (key, key, size),
-                Some(image),
-                false,
-            )),
+            Ok(image) => {
+                self.images.note_made();
+                Ok(self.insert(
+                    *desc,
+                    Origin::Reserved,
+                    (key, key, size),
+                    Some(image),
+                    false,
+                ))
+            }
             Err(e) => {
                 self.keys.free(key, size);
                 Err(e.into())
@@ -441,7 +488,9 @@ impl Resources {
             .remove(&(r.memory, id));
         let key = r.image.is_some() && (r.origin != Origin::Placed || r.keyed);
         if let Some(image) = r.image {
-            image.destroy(&self.handles());
+            if self.images.release(image.image) {
+                image.destroy(&self.handles());
+            }
         } else if r.desc.is_buffer() {
             match r.origin {
                 Origin::Committed(_) => {

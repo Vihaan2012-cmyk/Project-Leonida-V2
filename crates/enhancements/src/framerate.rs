@@ -26,8 +26,8 @@
 //!
 //! The render thread (`sub_02481e90`) waits twice more: event type 2 with the token the main thread stored,
 //! timeout infinite (`0x2482405`), and event type 0 with timeout 0 and flag 2 (`0x2482448`), which polls the
-//! current token. Both go through slot 80. Type 2 means something other than the frame origin and its exact
-//! meaning is not known; a presenter should not feed it to the origin grid.
+//! current token. Both go through slot 80. Type 2 is the present event: the wait comes right before the render thread's
+//! `PresentX` and carries the frame's token in and out, so it holds the present to a point of that frame; a presenter must not feed it to the origin grid.
 //!
 //! # The game's own limit
 //!

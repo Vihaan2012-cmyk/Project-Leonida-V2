@@ -41,13 +41,15 @@ impl Assembly {
         desc: &ResourceDesc,
         state: u32,
     ) -> Result<ResourceId, ResourceError> {
-        let (id, image, filter_desc) = {
+        let (id, image, filter_desc, counts) = {
             let mut resources = self.resources();
+            let before = resources.image_counts();
             let id = match placement {
                 Placement::Committed(heap) => resources.create_committed(desc, heap)?,
                 Placement::Placed(va) => resources.create_placed(va, desc)?,
                 Placement::Reserved => resources.create_reserved(desc)?,
             };
+            let counts = (before, resources.image_counts());
             let r = resources.get(id).expect("just created");
             (
                 id,
@@ -62,8 +64,21 @@ impl Assembly {
                     size: r.size,
                     gpu_address: Some(r.address),
                 },
+                counts,
             )
         };
+        if !desc.is_buffer() {
+            let ((made_before, reused_before), (made, reused)) = counts;
+            if reused != reused_before && reused.is_power_of_two() {
+                crate::com::note(format!(
+                    "placed textures: {reused} took the image of one placed before at the same address with the same description, {made} images made"
+                ));
+            } else if made != made_before && made.is_multiple_of(256) {
+                crate::com::note(format!(
+                    "{made} texture images made so far ({reused} placed textures shared one)"
+                ));
+            }
+        }
         if let Some(filter) = hooks::content_filter() {
             filter.on_create(filter_desc, None);
         }
@@ -104,10 +119,13 @@ impl Assembly {
             .resources()
             .get(id)
             .and_then(|r| r.image.as_ref().map(|i| i.image));
-        if let Some(image) = image {
+        let mut resources = self.resources();
+        if let Some(image) = image
+            && !resources.image_is_shared(id)
+        {
             self.views.forget(image);
         }
-        let _ = self.resources().destroy(id);
+        let _ = resources.destroy(id);
     }
 
     /// A one-texel grey texture standing in for a texture the content filter hides.

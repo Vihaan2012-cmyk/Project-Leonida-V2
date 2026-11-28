@@ -1,11 +1,12 @@
 //! Frame events and presentation: the device's frame calls (slots 78 to 81), the queue's `PresentX`,
 //! `SuspendX` and `ResumeX`, and the policy that turns a frame limit into the interval the grid runs at.
 //!
-//! The title waits on two event types: type 0, the frame origin, which paces it, and type 2, whose meaning is not
-//! known (the render thread waits on it with the token the main thread stored; the executable's own frame-rate
-//! notes say a presenter should not feed it to the origin grid). A type 2 wait returns at once without a token, and
-//! its `ScheduleFrameEventX` is accepted and ignored. The same thread polls the current token with a type 0 wait of
-//! timeout 0 and flag 2; that returns the latest token and `S_FALSE` without taking a new origin.
+//! The title waits on two event types: type 0, the frame origin, which paces its main thread, and type 2, the present
+//! event: the render thread (`sub_02481e90`) waits on it with the token it recorded at the start of the frame, with
+//! an infinite timeout and in/out token (`0x2482405`), right before `PresentX`. Both are scheduled at start-up
+//! (`sub_02478440`) and again after a resume (`sub_02490080`, `0x24900e3`), which treats a failure as
+//! fatal, so scheduling it never fails while the origin is registered. The same thread polls the current token with a
+//! type 0 wait of timeout 0 and flag 2; that returns the latest token and `S_FALSE` without taking a new origin.
 
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -19,15 +20,11 @@ use crate::com::{self, S_FALSE, S_OK};
 use crate::device::FrameEvents;
 use crate::pacing::{FrameLimit, Pacer, SyncHint};
 use crate::present::convert::Rect;
-use crate::present::frames::WAIT_FLAG_TOKEN_ON_TIMEOUT;
+use crate::present::frames::{FRAME_EVENT_PRESENT as EVENT_PRESENT, WAIT_FLAG_TOKEN_ON_TIMEOUT};
 use crate::present::{
     FramePolicy, Pacing, Plane, PlaneParameters, PresentParameters, ResourceResolver, SourceImage,
     SyncMode, ViewRect,
 };
-
-/// The origin frame event, and the one whose meaning is not known.
-pub const EVENT_ORIGIN: u32 = 0;
-pub const EVENT_RENDER: u32 = 2;
 
 /// Turns the frame limit into the grid the presenter runs: the interval the title asked for under the console
 /// limit, one from the cap, none (no wait) when uncapped or left to vertical sync.
@@ -76,10 +73,6 @@ impl FrameEvents for AssemblyFrames {
     }
 
     fn schedule(&self, event_type: u32, offset_us: u32, _ancillary: usize, flags: u32) -> u32 {
-        if event_type == EVENT_RENDER {
-            com::note_once("ScheduleFrameEventX with event type 2 is accepted and not scheduled");
-            return S_OK;
-        }
         self.asm
             .presentation
             .schedule_frame_event_x(event_type, offset_us, flags) as u32
@@ -99,11 +92,17 @@ impl FrameEvents for AssemblyFrames {
                 unsafe { *token = value };
             }
         };
-        if event_type == EVENT_RENDER {
-            com::note_once(
-                "WaitFrameEventX with event type 2 returns at once: its meaning is not known",
-            );
-            return S_OK;
+        if event_type == EVENT_PRESENT {
+            // SAFETY: the title's token, in and out; null means none.
+            let frame = if token.is_null() {
+                0
+            } else {
+                unsafe { *token }
+            };
+            return self
+                .asm
+                .presentation
+                .wait_present_event_x(frame, timeout_ms) as u32;
         }
         if timeout_ms == 0 && flags & WAIT_FLAG_TOKEN_ON_TIMEOUT != 0 {
             write(self.asm.latest_token.load(Ordering::Acquire));

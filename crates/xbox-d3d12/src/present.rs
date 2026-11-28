@@ -30,8 +30,9 @@ pub use convert::{ScaleMode, SdrEotf};
 pub use dlssg::set_library_dir as set_dlss_library_dir;
 pub use frames::{
     ConsolePolicy, DXGI_ERROR_UNSUPPORTED, E_FAIL, E_INVALID_STATE, E_INVALIDARG,
-    FRAME_EVENT_ORIGIN, FRAME_INTERVAL_30_HZ, FRAME_INTERVAL_60_HZ, FRAME_INTERVAL_120_HZ,
-    FlipKind, FramePolicy, Pacing, S_FALSE, S_OK, StatEntry, StatKind, SyncMode, WaitResult,
+    FRAME_EVENT_ORIGIN, FRAME_EVENT_PRESENT, FRAME_INTERVAL_30_HZ, FRAME_INTERVAL_60_HZ,
+    FRAME_INTERVAL_120_HZ, FlipKind, FramePolicy, Pacing, S_FALSE, S_OK, StatEntry, StatKind,
+    SyncMode, WaitResult,
 };
 pub use vulkan::{SourceImage, VulkanContext};
 pub use window::{WindowHost, WindowMode, WindowOptions, WindowState};
@@ -593,7 +594,8 @@ impl Presentation {
         }
     }
 
-    /// Device slot 78. `output` is a handle from `DisplayTopology::enum_outputs`.
+    /// Device slot 78. `output` is a handle from `DisplayTopology::enum_outputs`, or 0 for the primary output (the
+    /// title passes 0, `sub_0247ab10` at `0x247abd8`).
     pub fn set_frame_interval_x(
         &self,
         output: u64,
@@ -601,7 +603,7 @@ impl Presentation {
         latency: u32,
         _flags: u32,
     ) -> i32 {
-        let known = self.topology().is_none_or(|t| t.output(output).is_some());
+        let known = output == 0 || self.topology().is_none_or(|t| t.output(output).is_some());
         if !known {
             self.note_once(
                 "unknown output",
@@ -615,8 +617,14 @@ impl Presentation {
         S_OK
     }
 
-    /// Device slot 79. Only the origin event is served; the later ones the console has are unmeasured.
+    /// Device slot 79. The origin and the present event are served; the others the console has are unmeasured.
     pub fn schedule_frame_event_x(&self, event: u32, offset_us: u32, _flags: u32) -> i32 {
+        if event == FRAME_EVENT_PRESENT {
+            let ok = self
+                .events
+                .with(|s, _| s.schedule_present(u64::from(offset_us)));
+            return if ok { S_OK } else { E_INVALID_STATE };
+        }
         if event != FRAME_EVENT_ORIGIN {
             self.note_once(
                 "later frame event",
@@ -629,11 +637,17 @@ impl Presentation {
         if ok { S_OK } else { E_INVALID_STATE }
     }
 
+    /// Device slot 80 for the present event of `token` (the one the frame's origin wait handed out): blocks until
+    /// that frame is due to be presented. Never fails.
+    pub fn wait_present_event_x(&self, token: u64, timeout_ms: u32) -> i32 {
+        self.events.wait_present(token, timeout_ms)
+    }
+
     /// Device slot 80. Blocks until the next origin event; `timeout_ms` of `u32::MAX` is `INFINITE`.
     pub fn wait_frame_event_x(&self, event: u32, timeout_ms: u32, flags: u32) -> WaitResult {
         if event != FRAME_EVENT_ORIGIN {
             self.note_once(
-                "later frame event",
+                "later frame event wait",
                 "WaitFrameEventX: an event after the origin, served as the origin",
             );
         }
@@ -1494,6 +1508,49 @@ mod tests {
         assert_eq!(notes.load(Ordering::SeqCst), 0);
         p.set_frame_interval_x(7, 1000, 1, 0);
         assert_eq!(notes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn the_null_output_the_title_passes_is_the_primary_output() {
+        let (mut p, _) = make(false);
+        let notes = Arc::new(AtomicUsize::new(0));
+        let n = notes.clone();
+        p.set_notes(Box::new(move |_| {
+            n.fetch_add(1, Ordering::SeqCst);
+        }));
+        p.set_topology(DisplayTopology {
+            adapter: AdapterDesc {
+                name: "gpu".into(),
+                vendor_id: 1,
+                device_id: 2,
+                dedicated_video_memory: 1,
+            },
+            outputs: vec![OutputDesc {
+                name: "tv".into(),
+                width: 1920,
+                height: 1080,
+                refresh_millihz: 60_000,
+                hdr: false,
+            }],
+        });
+        assert_eq!(p.set_frame_interval_x(0, 16_667, 3, 0), S_OK);
+        assert_eq!(notes.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn the_present_event_is_scheduled_and_waited_on_with_the_frame_token() {
+        let (p, _) = make(false);
+        assert_eq!(
+            p.schedule_frame_event_x(FRAME_EVENT_PRESENT, 0, 0),
+            E_INVALID_STATE
+        );
+        p.set_frame_interval_x(0, 1_000, 0, 0);
+        assert_eq!(p.schedule_frame_event_x(FRAME_EVENT_ORIGIN, 0, 0), S_OK);
+        assert_eq!(p.schedule_frame_event_x(FRAME_EVENT_PRESENT, 0, 0), S_OK);
+        let token = p.wait_frame_event_x(FRAME_EVENT_ORIGIN, 1_000, 0).token;
+        assert_eq!(p.wait_present_event_x(token, u32::MAX), S_OK);
+        p.suspend_x(0);
+        assert_eq!(p.wait_present_event_x(token, u32::MAX), S_OK);
     }
 
     #[test]

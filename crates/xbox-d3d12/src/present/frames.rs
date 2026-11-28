@@ -21,6 +21,8 @@ pub const FRAME_INTERVAL_120_HZ: u32 = 8_333;
 
 /// The origin event, the only one the public samples use.
 pub const FRAME_EVENT_ORIGIN: u32 = 0;
+/// The event the title's render thread waits on, with a frame's token, just before it presents that frame.
+pub const FRAME_EVENT_PRESENT: u32 = 2;
 /// `WaitFrameEventX` writes the token on a timeout only with this flag (measured on another runtime).
 pub const WAIT_FLAG_TOKEN_ON_TIMEOUT: u32 = 2;
 
@@ -145,6 +147,7 @@ pub struct FrameState {
     latency: u32,
     base_us: u64,
     offset_us: Option<u64>,
+    present_offset_us: Option<u64>,
     uncapped: bool,
     suspended: bool,
     last_origin: Option<i64>,
@@ -163,6 +166,7 @@ impl Default for FrameState {
             latency: 1,
             base_us: 0,
             offset_us: None,
+            present_offset_us: None,
             uncapped: false,
             suspended: false,
             last_origin: None,
@@ -219,9 +223,42 @@ impl FrameState {
         true
     }
 
+    /// `ScheduleFrameEventX` for the present event: the offset inside the frame, on the same grid as the origin.
+    pub fn schedule_present(&mut self, offset_us: u64) -> bool {
+        if !self.registered() || self.suspended {
+            return false;
+        }
+        self.present_offset_us = Some(offset_us);
+        true
+    }
+
+    /// One look at `WaitFrameEventX` for the present event of `token`: ready once the grid slot the token's origin
+    /// came from has reached the scheduled offset, or at once when there is nothing to wait for (no grid, no token, a
+    /// token no longer kept, the event not scheduled, suspended). A wait never outlasts one interval past the time the
+    /// token was handed out.
+    pub fn poll_present(&self, now: u64, token: u64) -> Poll {
+        let Some(offset) = self.present_offset_us else {
+            return Poll::Ready(token);
+        };
+        if token == 0 || self.uncapped || !self.armed() {
+            return Poll::Ready(token);
+        }
+        let Some(record) = self.records.iter().find(|r| r.token == token) else {
+            return Poll::Ready(token);
+        };
+        let slot = record.origin_us.saturating_sub(self.offset_us.unwrap_or(0));
+        let at = (slot + offset).min(record.issued_us + self.interval_us);
+        if at <= now {
+            Poll::Ready(token)
+        } else {
+            Poll::Pending(at)
+        }
+    }
+
     pub fn suspend(&mut self) {
         self.suspended = true;
         self.offset_us = None;
+        self.present_offset_us = None;
         self.interval_us = 0;
         self.uncapped = false;
         self.in_flight.clear();
@@ -466,6 +503,32 @@ impl FrameEvents {
         let r = f(&mut state, now);
         self.changed.notify_all();
         r
+    }
+
+    /// `WaitFrameEventX` for the present event of `token`: blocks until that frame's present time (see
+    /// `FrameState::poll_present`); `timeout_ms` of `u32::MAX` waits for ever. A timeout gives `S_FALSE`, anything else
+    /// `S_OK`: the title does not tolerate a failure here.
+    pub fn wait_present(&self, token: u64, timeout_ms: u32) -> i32 {
+        let deadline =
+            (timeout_ms != u32::MAX).then(|| self.clock.now_us() + u64::from(timeout_ms) * 1000);
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let now = self.clock.now_us();
+            let wake = match state.poll_present(now, token) {
+                Poll::Pending(at) => at,
+                _ => return S_OK,
+            };
+            if deadline.is_some_and(|d| now >= d) {
+                return S_FALSE;
+            }
+            let until = deadline.map_or(wake, |d| d.min(wake));
+            let sleep = Duration::from_micros(until.saturating_sub(now).max(1));
+            state = self
+                .changed
+                .wait_timeout(state, sleep)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
     }
 
     /// `WaitFrameEventX`: `timeout_ms` of `u32::MAX` waits for ever. A timeout gives `S_FALSE`; an event that was never
@@ -803,6 +866,109 @@ mod tests {
         }
         assert!(s.statistics(u64::MAX, 0, StatKind::Event.bit(), 1000).len() <= KEEP);
         assert!(s.token_valid(200));
+    }
+
+    #[test]
+    fn present_event_waits_for_the_token_slot_plus_offset_and_never_blocks_otherwise() {
+        let mut s = capped(0);
+        assert_eq!(s.poll_present(1_000, 1), Poll::Ready(1));
+        let Poll::Ready(t) = s.poll_wait(1_000) else {
+            panic!()
+        };
+        assert_eq!(s.poll_present(1_000, t), Poll::Ready(t));
+        assert!(s.schedule_present(5_000));
+        assert_eq!(s.poll_present(1_000, t), Poll::Pending(6_000));
+        assert_eq!(s.poll_present(6_000, t), Poll::Ready(t));
+        assert_eq!(s.poll_present(1_000, 0), Poll::Ready(0));
+        assert_eq!(s.poll_present(1_000, 99), Poll::Ready(99));
+    }
+
+    #[test]
+    fn present_event_is_measured_from_the_grid_not_the_origin_offset() {
+        let mut s = FrameState::default();
+        s.set_interval(
+            0,
+            Pacing {
+                interval_us: I,
+                sync: SyncMode::Vsync,
+            },
+            0,
+        );
+        s.schedule_origin(4_000);
+        assert!(s.schedule_present(6_000));
+        let Poll::Ready(t) = s.poll_wait(4_000) else {
+            panic!()
+        };
+        assert_eq!(s.poll_present(4_000, t), Poll::Pending(6_000));
+    }
+
+    #[test]
+    fn present_event_never_outlasts_one_interval() {
+        let mut s = capped(0);
+        let Poll::Ready(t) = s.poll_wait(1_000) else {
+            panic!()
+        };
+        assert!(s.schedule_present(u64::from(u32::MAX)));
+        assert_eq!(
+            s.poll_present(1_000, t),
+            Poll::Pending(1_000 + u64::from(I))
+        );
+    }
+
+    #[test]
+    fn present_event_needs_a_registration_and_dies_with_a_suspend() {
+        let mut s = FrameState::default();
+        assert!(!s.schedule_present(0));
+        let mut s = capped(0);
+        assert!(s.schedule_present(100));
+        s.poll_wait(1_000);
+        s.suspend();
+        assert_eq!(s.poll_present(1_000, 1), Poll::Ready(1));
+        assert!(!s.schedule_present(0));
+        s.resume();
+        assert!(!s.schedule_present(0));
+    }
+
+    #[test]
+    fn present_event_is_free_when_uncapped() {
+        let mut s = FrameState::default();
+        s.set_interval(
+            0,
+            Pacing {
+                interval_us: 0,
+                sync: SyncMode::Immediate,
+            },
+            0,
+        );
+        s.schedule_origin(0);
+        assert!(s.schedule_present(50_000));
+        let Poll::Ready(t) = s.poll_wait(10) else {
+            panic!()
+        };
+        assert_eq!(s.poll_present(10, t), Poll::Ready(t));
+    }
+
+    #[test]
+    fn blocking_present_wait_holds_until_the_offset_and_times_out_with_s_false() {
+        let events = FrameEvents::new(Box::new(SystemClock::default()));
+        events.with(|s, now| {
+            s.set_interval(
+                now,
+                Pacing {
+                    interval_us: 200_000,
+                    sync: SyncMode::Vsync,
+                },
+                0,
+            );
+            s.schedule_origin(0);
+            s.schedule_present(40_000);
+        });
+        let token = events.wait(1_000, 0).token;
+        assert_eq!(events.wait_present(token, 5), S_FALSE);
+        let start = Instant::now();
+        assert_eq!(events.wait_present(token, u32::MAX), S_OK);
+        assert!(start.elapsed() >= Duration::from_millis(20));
+        assert_eq!(events.wait_present(0, u32::MAX), S_OK);
     }
 
     struct Manual(Arc<AtomicU64>);
