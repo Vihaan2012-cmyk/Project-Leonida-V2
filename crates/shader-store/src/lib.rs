@@ -20,6 +20,6 @@ pub use record::{
     Exactness, Options, PipelineOutcome, Record, Role, SCHEMA_VERSION, stage_kind,
     translator_version,
 };
-pub use runtime::{SourceStats, StoreSource};
+pub use runtime::{SourceStats, StoreSource, translated_stage};
 pub use store::{Program, Store};
 pub use translate::Built;

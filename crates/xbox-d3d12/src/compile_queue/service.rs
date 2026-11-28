@@ -16,7 +16,9 @@ use std::time::{Duration, Instant};
 
 use super::seen::{BytecodeStore, Pso, PsoKey, SeenEntry, SeenLog};
 use super::{BuildError, CompileQueue, Config, DrawPolicy, Poll, Priority, Stats};
-use crate::pipeline::{ComputePsoDesc, GraphicsPsoDesc, Pipeline, PipelineEnv, PipelineError};
+use crate::pipeline::{
+    ComputePsoDesc, CreationStats, GraphicsPsoDesc, Pipeline, PipelineEnv, PipelineError,
+};
 
 /// What the service builds pipelines with: the device's pipeline environment, or a stand-in in tests.
 pub trait PipelineBuilder: Send + Sync + 'static {
@@ -28,6 +30,10 @@ pub trait PipelineBuilder: Send + Sync + 'static {
     fn cached_blob(&self, key: &PsoKey) -> Vec<u8>;
     /// Writes the driver's pipeline cache to its file.
     fn save_cache(&self) -> Result<(), PipelineError>;
+    /// How the driver's creation feedback sorted the pipelines built so far into cache hits and misses.
+    fn creation_stats(&self) -> CreationStats {
+        CreationStats::default()
+    }
 }
 
 impl PipelineBuilder for PipelineEnv {
@@ -47,6 +53,10 @@ impl PipelineBuilder for PipelineEnv {
 
     fn save_cache(&self) -> Result<(), PipelineError> {
         self.cache.save()
+    }
+
+    fn creation_stats(&self) -> CreationStats {
+        self.creation.stats()
     }
 }
 
@@ -586,6 +596,19 @@ impl<B: PipelineBuilder> PipelineService<B> {
     }
 }
 
+/// The periodic note: what the game created and the queue built, then, once the environment is loaded, how many
+/// builds the application's pipeline cache answered.
+fn pipelines_note(created: u64, s: &Stats, cache: Option<CreationStats>) -> String {
+    let mut text = format!(
+        "pipelines: {created} created by the game, {} built, {} building, {} queued, {} failed",
+        s.built, s.building, s.queued, s.failed
+    );
+    if let Some(cache) = cache {
+        text += &format!("; {}", cache.describe());
+    }
+    text
+}
+
 /// How often the counts of pipelines created and built are noted.
 const COUNT_EVERY: Duration = Duration::from_secs(30);
 
@@ -684,13 +707,10 @@ fn seen_thread<B: PipelineBuilder>(
         if counted_at.elapsed() >= COUNT_EVERY {
             counted_at = Instant::now();
             let s = queue.stats();
-            crate::com::note(format!(
-                "pipelines: {} created by the game, {} built, {} building, {} queued, {} failed",
+            crate::com::note(pipelines_note(
                 shared.counters.created.load(Ordering::Relaxed),
-                s.built,
-                s.building,
-                s.queued,
-                s.failed
+                &s,
+                shared.env.get().map(|env| env.creation_stats()),
             ));
         }
         match receiver.recv_timeout(
@@ -733,5 +753,36 @@ fn seen_thread<B: PipelineBuilder>(
         && env.save_cache().is_ok()
     {
         shared.counters.cache_saves.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_note_adds_cache_hits_and_misses_once_the_environment_is_loaded() {
+        let stats = Stats {
+            built: 12,
+            building: 3,
+            queued: 4,
+            failed: 1,
+            ..Stats::default()
+        };
+        assert_eq!(
+            pipelines_note(20, &stats, None),
+            "pipelines: 20 created by the game, 12 built, 3 building, 4 queued, 1 failed"
+        );
+        let cache = CreationStats {
+            hits: 9,
+            misses: 3,
+            miss_nanos: 6_000_000_000,
+            unreported: 0,
+        };
+        assert_eq!(
+            pipelines_note(20, &stats, Some(cache)),
+            "pipelines: 20 created by the game, 12 built, 3 building, 4 queued, 1 failed; \
+             9 cache hits, 3 misses (6.0 s, 2000 ms each)"
+        );
     }
 }

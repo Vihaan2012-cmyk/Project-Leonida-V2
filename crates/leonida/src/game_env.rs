@@ -1,18 +1,19 @@
-//! A headless copy of the game's pipeline environment, so a prebuilt compute pipeline is exactly the pipeline
-//! the game's device asks for: the same device, bindless layout, push range and translation, in the cache file
+//! A headless copy of the game's pipeline environment, so a prebuilt pipeline is built the way the game's device
+//! builds it: the same device, bindless layout, push range, dynamic state and creation path, in the cache file
 //! the game's device opens.
 
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::pipeline_work::GraphicsBuild;
 use anyhow::{Context, Result};
 use shader_container::Stage;
 use shader_translate::FloatMode;
 use xbox_d3d12::assembly::bindless::Bindless;
 use xbox_d3d12::assembly::gpu::{Gpu, GpuConfig};
 use xbox_d3d12::pipeline::{
-    Bytecode, CodeStore, ComputePsoDesc, DirectTranslation, Link, PipelineCache, PipelineEnv,
-    PipelineError, ShaderSource, TranslatedStage,
+    Bytecode, CodeStore, ComputePsoDesc, CreationStats, DirectTranslation, Link, PipelineCache,
+    PipelineEnv, PipelineError, ShaderSource, TranslatedStage,
 };
 
 struct NoArena;
@@ -37,16 +38,16 @@ impl ShaderSource for Forgetful {
     }
 }
 
-pub struct ComputeEnv {
+pub struct GameEnv {
     // Declared first so they drop before the device they were made on.
     env: PipelineEnv,
     _bindless: Bindless,
     gpu: Gpu,
 }
 
-impl ComputeEnv {
+impl GameEnv {
     /// Opens the device and starts from the cache file at `cache` when it is this GPU's.
-    pub fn open(cache: &Path) -> Result<ComputeEnv> {
+    pub fn open(cache: &Path) -> Result<GameEnv> {
         let gpu = Gpu::create(&GpuConfig::from_env(false)).context("opening the game's device")?;
         let bindless = Bindless::new(&gpu).context("creating the bindless layout")?;
         let cache = PipelineCache::open(&gpu.ctx, Some(cache))?;
@@ -57,7 +58,7 @@ impl ComputeEnv {
             Arc::new(Forgetful(FloatMode::default())),
             Arc::new(NoArena),
         )?;
-        Ok(ComputeEnv {
+        Ok(GameEnv {
             env,
             _bindless: bindless,
             gpu,
@@ -72,6 +73,18 @@ impl ComputeEnv {
                 cs: Bytecode(container.to_vec()),
             })
             .map(drop)
+    }
+
+    /// Builds a graphics pipeline from translated stages and drops it again, leaving it in the cache.
+    pub fn build_graphics(&self, build: &GraphicsBuild) -> Result<(), PipelineError> {
+        self.env
+            .create_graphics_from(&build.desc, build.stages.clone())
+            .map(drop)
+    }
+
+    /// How the driver's creation feedback sorted the pipelines built so far into cache hits and misses.
+    pub fn creation_stats(&self) -> CreationStats {
+        self.env.creation_stats()
     }
 
     /// Whether the cache file held data for this device.
@@ -129,7 +142,7 @@ mod tests {
         let Some(path) = std::env::var_os(FILE).map(PathBuf::from) else {
             return;
         };
-        let env = ComputeEnv::open(&path).unwrap();
+        let env = GameEnv::open(&path).unwrap();
         env.build(&program(1, 800)).unwrap();
         env.save().unwrap();
     }
@@ -148,7 +161,7 @@ mod tests {
         let status = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "compute_env::tests::child_prebuilds_into_the_cache_file",
+                "game_env::tests::child_prebuilds_into_the_cache_file",
             ])
             .env(FILE, &path)
             .status()
@@ -156,10 +169,11 @@ mod tests {
         assert!(status.success());
         assert!(path.is_file());
 
-        let game = ComputeEnv::open(&path).unwrap();
+        let game = GameEnv::open(&path).unwrap();
         assert!(game.loaded(), "the game's device does not accept the file");
         let before = game.cache_size().unwrap();
         game.build(&program(1, 800)).unwrap();
+        eprintln!("creation feedback: {}", game.creation_stats().describe());
         assert_eq!(game.cache_size().unwrap(), before, "built again, not found");
         game.build(&program(2, 800)).unwrap();
         assert!(

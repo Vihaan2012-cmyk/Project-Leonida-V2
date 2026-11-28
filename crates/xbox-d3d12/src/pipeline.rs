@@ -6,6 +6,7 @@
 //! of slot 67) or a mesh description into a [`Pipeline`] that the replay binds.
 
 pub mod cache;
+pub mod feedback;
 pub mod shaders;
 pub mod state;
 
@@ -21,6 +22,7 @@ use crate::execute::VkContext;
 use crate::root::{RootArguments, RootError, RootSignature, StageLayout, UserData, UserStage};
 
 pub use cache::PipelineCache;
+pub use feedback::{CreationCounters, CreationStats};
 pub use shaders::{DirectTranslation, Link, ShaderSource, TranslatedStage};
 pub use state::{
     BlendState, DepthStencilState, InputElement, RasterizerState, RenderTargetBlend, StencilFace,
@@ -253,6 +255,15 @@ impl ComputePsoDesc {
     }
 }
 
+/// The translated stages of one graphics pipeline.
+#[derive(Debug, Clone)]
+pub struct GraphicsStages {
+    /// The vertex shader (the first half of a merged one when there is a geometry stage), or the mesh shader.
+    pub first: Arc<TranslatedStage>,
+    pub geometry: Option<Arc<TranslatedStage>>,
+    pub pixel: Option<Arc<TranslatedStage>>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PipelineKind {
     Graphics,
@@ -405,6 +416,8 @@ pub struct PipelineEnv {
     pub code: Arc<dyn CodeStore>,
     /// Told about anything approximate or unmeasured a pipeline needed.
     pub note: Arc<dyn Fn(&str) + Send + Sync>,
+    /// What the driver's creation feedback said about every pipeline built here.
+    pub creation: CreationCounters,
 }
 
 impl PipelineEnv {
@@ -442,7 +455,13 @@ impl PipelineEnv {
             source,
             code,
             note: Arc::new(|_| {}),
+            creation: CreationCounters::default(),
         })
+    }
+
+    /// Pipeline cache hits and misses of the pipelines built so far.
+    pub fn creation_stats(&self) -> CreationStats {
+        self.creation.stats()
     }
 
     fn note(&self, text: &str) {
@@ -476,10 +495,8 @@ impl PipelineEnv {
         })
     }
 
-    pub fn create_graphics(&self, desc: &GraphicsPsoDesc) -> Result<Arc<Pipeline>, PipelineError> {
-        desc.check()?;
+    fn check_features(&self, mesh: bool, has_geometry: bool) -> Result<(), PipelineError> {
         let features = &self.ctx.features;
-        let mesh = !desc.ms.is_empty();
         if !features.pixel_shaders {
             return Err(PipelineError::NoFeature(
                 "dynamic rendering and fragment barycentrics",
@@ -488,28 +505,76 @@ impl PipelineEnv {
         if mesh && !features.mesh_shaders {
             return Err(PipelineError::NoFeature("VK_EXT_mesh_shader"));
         }
-        if !desc.gs.is_empty() && !features.geometry_shaders {
+        if has_geometry && !features.geometry_shaders {
             return Err(PipelineError::NoFeature("geometry shaders"));
         }
+        Ok(())
+    }
+
+    pub fn create_graphics(&self, desc: &GraphicsPsoDesc) -> Result<Arc<Pipeline>, PipelineError> {
+        desc.check()?;
+        let mesh = !desc.ms.is_empty();
         let has_geometry = !desc.gs.is_empty();
+        self.check_features(mesh, has_geometry)?;
         let source = &self.source;
-        let mut stages = Vec::new();
         let first = if mesh {
-            let ms = source.translate(&desc.ms.0, Stage::Mesh, &Link::default())?;
-            stages.push(self.stage_info(
-                ms.clone(),
-                UserStage::Mesh,
-                vk::ShaderStageFlags::MESH_EXT,
-            )?);
-            ms
+            source.translate(&desc.ms.0, Stage::Mesh, &Link::default())?
         } else {
             let link = Link {
                 previous: None,
                 first_half: has_geometry,
             };
-            let vs = source.translate(&desc.vs.0, Stage::Vertex, &link)?;
+            source.translate(&desc.vs.0, Stage::Vertex, &link)?
+        };
+        let geometry = if has_geometry {
+            Some(source.translate(&desc.gs.0, Stage::Geometry, &Link::default())?)
+        } else {
+            None
+        };
+        let pixel = if desc.ps.is_empty() {
+            None
+        } else {
+            let link = Link {
+                previous: Some(geometry.clone().unwrap_or_else(|| first.clone())),
+                first_half: false,
+            };
+            Some(source.translate(&desc.ps.0, Stage::Pixel, &link)?)
+        };
+        self.create_graphics_from(
+            desc,
+            GraphicsStages {
+                first,
+                geometry,
+                pixel,
+            },
+        )
+    }
+
+    /// Builds the pipeline of `desc`'s state from stages that are already translated. The shader fields of `desc`
+    /// are not read.
+    pub fn create_graphics_from(
+        &self,
+        desc: &GraphicsPsoDesc,
+        translated: GraphicsStages,
+    ) -> Result<Arc<Pipeline>, PipelineError> {
+        let GraphicsStages {
+            first,
+            geometry,
+            pixel,
+        } = translated;
+        let mesh = first.stage == Stage::Mesh;
+        let has_geometry = geometry.is_some();
+        self.check_features(mesh, has_geometry)?;
+        let mut stages = Vec::new();
+        if mesh {
             stages.push(self.stage_info(
-                vs.clone(),
+                first.clone(),
+                UserStage::Mesh,
+                vk::ShaderStageFlags::MESH_EXT,
+            )?);
+        } else {
+            stages.push(self.stage_info(
+                first.clone(),
                 if has_geometry {
                     UserStage::GeometryVertex
                 } else {
@@ -517,24 +582,15 @@ impl PipelineEnv {
                 },
                 vk::ShaderStageFlags::VERTEX,
             )?);
-            vs
-        };
-        let mut previous = first.clone();
-        if has_geometry {
-            let gs = source.translate(&desc.gs.0, Stage::Geometry, &Link::default())?;
+        }
+        if let Some(gs) = geometry {
             stages.push(self.stage_info(
-                gs.clone(),
+                gs,
                 UserStage::Geometry,
                 vk::ShaderStageFlags::GEOMETRY,
             )?);
-            previous = gs;
         }
-        if !desc.ps.is_empty() {
-            let link = Link {
-                previous: Some(previous),
-                first_half: false,
-            };
-            let ps = source.translate(&desc.ps.0, Stage::Pixel, &link)?;
+        if let Some(ps) = pixel {
             stages.push(self.stage_info(ps, UserStage::Pixel, vk::ShaderStageFlags::FRAGMENT)?);
         }
         let layouts = stages
@@ -582,6 +638,7 @@ impl PipelineEnv {
             desc,
             &stages,
             mesh,
+            has_geometry,
             &formats,
             depth_format,
             &attributes,
@@ -707,6 +764,7 @@ impl PipelineEnv {
         desc: &GraphicsPsoDesc,
         stages: &[StageInfo],
         mesh: bool,
+        has_geometry: bool,
         formats: &[vk::Format],
         depth_format: vk::Format,
         attributes: &[vk::VertexInputAttributeDescription],
@@ -729,7 +787,7 @@ impl PipelineEnv {
             let input = vk::PipelineVertexInputStateCreateInfo::default()
                 .vertex_binding_descriptions(bindings)
                 .vertex_attribute_descriptions(attributes);
-            let topology = state::default_topology(desc.topology, !desc.gs.is_empty());
+            let topology = state::default_topology(desc.topology, has_geometry);
             let assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
                 .topology(topology)
                 .primitive_restart_enable(false);
@@ -843,6 +901,11 @@ impl PipelineEnv {
                 } else {
                     vk::Format::UNDEFINED
                 });
+            let mut whole = vk::PipelineCreationFeedback::default();
+            let mut each = vec![vk::PipelineCreationFeedback::default(); infos.len()];
+            let mut feedback = vk::PipelineCreationFeedbackCreateInfo::default()
+                .pipeline_creation_feedback(&mut whole)
+                .pipeline_stage_creation_feedbacks(&mut each);
             let mut create = vk::GraphicsPipelineCreateInfo::default()
                 .stages(&infos)
                 .viewport_state(&viewport)
@@ -852,20 +915,25 @@ impl PipelineEnv {
                 .color_blend_state(&blend)
                 .dynamic_state(&dynamic)
                 .layout(self.layout)
-                .push_next(&mut rendering);
+                .push_next(&mut rendering)
+                .push_next(&mut feedback);
             if !mesh {
                 create = create
                     .vertex_input_state(&input)
                     .input_assembly_state(&assembly);
             }
             // SAFETY: every borrowed state lives until the call returns.
-            unsafe {
+            let built = unsafe {
                 self.ctx
                     .device
                     .create_graphics_pipelines(self.cache.handle(), &[create], None)
                     .map(|p| p[0])
                     .map_err(|(_, e)| PipelineError::Vulkan(e))
+            };
+            if built.is_ok() {
+                self.creation.record(&whole);
             }
+            built
         })();
         for module in modules {
             // SAFETY: the pipeline holds what it needs of a module after creation.
@@ -916,9 +984,15 @@ impl PipelineEnv {
         } else if self.ctx.properties.limits.max_compute_shared_memory_size > 0 {
             self.note("this GPU cannot be told to run compute shaders 32 wide");
         }
+        let mut whole = vk::PipelineCreationFeedback::default();
+        let mut each = [vk::PipelineCreationFeedback::default()];
+        let mut feedback = vk::PipelineCreationFeedbackCreateInfo::default()
+            .pipeline_creation_feedback(&mut whole)
+            .pipeline_stage_creation_feedbacks(&mut each);
         let create = vk::ComputePipelineCreateInfo::default()
             .stage(info)
-            .layout(self.layout);
+            .layout(self.layout)
+            .push_next(&mut feedback);
         // SAFETY: the create info borrows live data for the call.
         let built = unsafe {
             self.ctx
@@ -927,6 +1001,9 @@ impl PipelineEnv {
                 .map(|p| p[0])
                 .map_err(|(_, e)| PipelineError::Vulkan(e))
         };
+        if built.is_ok() {
+            self.creation.record(&whole);
+        }
         // SAFETY: the pipeline keeps what it needs of the module.
         unsafe { self.ctx.device.destroy_shader_module(module, None) };
         let handle = built?;
