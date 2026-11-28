@@ -635,23 +635,40 @@ impl Resources {
     /// Makes the image of every detiled texture again whose memory the title wrote since it was made (the host's
     /// own writes reported to the address space, and the write watch). Returns how many it made.
     pub fn refresh_written(&self) -> usize {
+        self.refresh_written_in(&[])
+    }
+
+    /// `refresh_written`, and also every placed texture only sampled that `host_written` (memory Leonida's own
+    /// code wrote for the title) overlaps, whether or not its memory is tracked as cold and whether or not an
+    /// earlier read of it succeeded: a movie's frame texture whose first read came before the title mapped its
+    /// memory, or whose range the address space counts as hot, still shows the frames written into it.
+    pub fn refresh_written_in(&self, host_written: &[(u64, u64)]) -> usize {
         let written = self.space().take_cold_writes();
-        if written.is_empty() {
-            return 0;
+        let detiled = self.detiled.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut hit: BTreeSet<ResourceId> = detiled
+            .iter()
+            .filter(|(memory, id)| {
+                let size = self.items.get(id).map_or(0, |r| r.size);
+                written
+                    .iter()
+                    .any(|&(lo, hi)| *memory < hi && lo < memory + size)
+            })
+            .map(|&(_, id)| id)
+            .collect();
+        drop(detiled);
+        if !host_written.is_empty() {
+            hit.extend(touched(
+                self.items
+                    .values()
+                    .filter(|r| {
+                        r.origin == Origin::Placed
+                            && r.image.is_some()
+                            && r.desc.detiles_for_sampling()
+                    })
+                    .map(|r| (r.id, r.memory, r.size)),
+                host_written,
+            ));
         }
-        let hit: Vec<ResourceId> = {
-            let detiled = self.detiled.lock().unwrap_or_else(PoisonError::into_inner);
-            detiled
-                .iter()
-                .filter(|(memory, id)| {
-                    let size = self.items.get(id).map_or(0, |r| r.size);
-                    written
-                        .iter()
-                        .any(|&(lo, hi)| *memory < hi && lo < memory + size)
-                })
-                .map(|&(_, id)| id)
-                .collect()
-        };
         hit.into_iter()
             .filter(|&id| self.upload_texture(id).is_ok())
             .count()
@@ -732,9 +749,48 @@ impl Resources {
     }
 }
 
+/// The ids of the `(id, memory, size)` candidates whose memory overlaps any of the `(low, high)` ranges.
+fn touched(
+    candidates: impl Iterator<Item = (ResourceId, u64, u64)>,
+    ranges: &[(u64, u64)],
+) -> BTreeSet<ResourceId> {
+    candidates
+        .filter(|&(_, memory, size)| {
+            ranges
+                .iter()
+                .any(|&(lo, hi)| memory < hi && lo < memory + size)
+        })
+        .map(|(id, _, _)| id)
+        .collect()
+}
+
 /// `LEONIDA_UPLOAD_WHOLE=1`: upload-heap buffers are copied to the GPU whole before every submission instead of
 /// by the pages write watch finds written, for telling a missed write from other faults.
 fn upload_copied_whole() -> bool {
     static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *WHOLE.get_or_init(|| std::env::var("LEONIDA_UPLOAD_WHOLE").is_ok_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+mod touched_tests {
+    use super::touched;
+
+    #[test]
+    fn a_range_touches_the_textures_it_overlaps_and_no_others() {
+        let candidates = [
+            (1, 0x1000, 0x1000),
+            (2, 0x2000, 0x1000),
+            (3, 0x8000, 0x1000),
+        ];
+        let ids = |ranges: &[(u64, u64)]| {
+            touched(candidates.iter().copied(), ranges)
+                .into_iter()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&[(0x1800, 0x1801)]), [1]);
+        assert_eq!(ids(&[(0x1fff, 0x2001)]), [1, 2]);
+        assert_eq!(ids(&[(0x3000, 0x8000)]), Vec::<u32>::new());
+        assert_eq!(ids(&[(0x0, 0x1000), (0x8fff, 0x9000)]), [3]);
+        assert!(ids(&[]).is_empty());
+    }
 }
