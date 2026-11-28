@@ -16,9 +16,11 @@
 //!   (release), 2 (`GetResourceLayout`, see `abi`), 8 (`CopyIntoSubresource(dst, plane, subresource, src, row
 //!   pitch, slice pitch)`, the title tiling its texture data; subresource is `slice * mips + mip`), 9
 //!   (`CopyFromSubresource(dst, plane, subresource, 0, src, row pitch, slice pitch)`) and 10
-//!   (`GetResourceTiling`, the arguments and structures of `ID3D12Device::GetResourceTiling`). Slots 3 to 7
-//!   are never called by the title; 3 to 5 are the public header's size, alignment and mip layout, 6 and 7
-//!   answer `E_NOTIMPL`.
+//!   (`GetResourceTiling`, the arguments and structures of `ID3D12Device::GetResourceTiling`). Slots 3 to 5
+//!   are the public header's size, alignment and mip layout, which the title does not call. Slot 6 is
+//!   `GetTexelElementOffsetBytes(plane, mip, x, y, z or slice, sample, &bit offset)`, called by the title's CPU
+//!   texture reader at rva 0x5151d98 and 0x5151e7d (x and y in blocks for compressed formats, the offset is
+//!   the 64-bit return value); slot 7 answers `E_NOTIMPL`.
 //!
 //! The description is a `D3D12_RESOURCE_DESC`, measured in the builder at rva 0x4ecc940: dimension (3 for 2D,
 //! 4 for 3D) at +0, width (64-bit) at +0x10, height at +0x18, depth or array size (16-bit) at +0x1c, mips (16-bit)
@@ -552,6 +554,7 @@ mod imp {
     static LAYOUT_NOTE: AtomicBool = AtomicBool::new(false);
     static SUGGEST_NOTE: AtomicBool = AtomicBool::new(false);
     static COPY_NOTE: AtomicBool = AtomicBool::new(false);
+    static TEXEL_NOTE: AtomicBool = AtomicBool::new(false);
     static UNKNOWN_SLOTS: AtomicU32 = AtomicU32::new(0);
 
     fn note_once(flag: &AtomicBool, text: &str) {
@@ -722,6 +725,61 @@ mod imp {
         // SAFETY: the caller's out structure.
         unsafe { out.write_unaligned(abi::mip_out(&texture.layout, mip as usize)) };
         S_OK
+    }
+
+    /// Slot 6, `GetTexelElementOffsetBytes(plane, mip, x, y, z or array slice, sample, bit offset)`: the byte
+    /// offset of one element (a block for compressed formats) from the start of the texture memory. The title's
+    /// CPU texture reader adds it to the texture's address and reads through the sum, so a failed lookup answers
+    /// offset 0, not a status.
+    extern "win64" fn get_texel_element_offset_bytes(
+        this: *mut Computer,
+        plane: u32,
+        mip: u32,
+        x: u64,
+        y: u32,
+        z: u32,
+        _sample: u32,
+        bit_offset: *mut u32,
+    ) -> u64 {
+        if !bit_offset.is_null() {
+            // SAFETY: the caller's out value.
+            unsafe { bit_offset.write_unaligned(0) };
+        }
+        let Some(texture) = texture(this) else {
+            return 0;
+        };
+        let levels = texture.layout.mips.len() as u32;
+        let volume = texture.spec.dimension == Dimension::D3;
+        let (subresource, depth, slice_ok) = if volume {
+            (mip, z, true)
+        } else {
+            (
+                z.saturating_mul(levels).saturating_add(mip),
+                0,
+                z < texture.layout.slices.max(1),
+            )
+        };
+        let found = if plane != 0 || mip >= levels || !slice_ok {
+            None
+        } else {
+            copy::texel_offset(
+                &texture.layout,
+                texture.spec.swizzle,
+                texture.spec.dimension,
+                subresource,
+                u32::try_from(x).unwrap_or(u32::MAX),
+                y,
+                depth,
+            )
+            .ok()
+        };
+        found.unwrap_or_else(|| {
+            note_once(
+                &TEXEL_NOTE,
+                "xg_xs: GetTexelElementOffsetBytes had a subresource it cannot place (plane, mip, slice out of range, or a tiled volume or unmeasured mode); answered offset 0",
+            );
+            0
+        })
     }
 
     fn copy_status(result: Result<(), copy::CopyError>) -> i32 {
@@ -919,8 +977,8 @@ mod imp {
                 ($($n:literal),*) => { $( table[$n] = unknown::<$n> as *const () as usize; )* };
             }
             unknown_slots!(
-                6, 7, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29,
-                30, 31
+                7, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30,
+                31
             );
             table[0] = add_ref as *const () as usize;
             table[1] = release as *const () as usize;
@@ -928,6 +986,7 @@ mod imp {
             table[3] = get_resource_size_bytes as *const () as usize;
             table[4] = get_base_alignment_bytes as *const () as usize;
             table[5] = get_mip_layout as *const () as usize;
+            table[6] = get_texel_element_offset_bytes as *const () as usize;
             table[8] = copy_into_subresource as *const () as usize;
             table[9] = copy_from_subresource as *const () as usize;
             table[10] = get_resource_tiling as *const () as usize;

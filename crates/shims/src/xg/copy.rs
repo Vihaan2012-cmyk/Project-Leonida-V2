@@ -150,6 +150,33 @@ fn offsets(p: &Placement) -> (Vec<u64>, Vec<u64>) {
     }
 }
 
+/// Byte offset from the start of the texture memory of element `(x, y)` of depth slice `z` of a subresource: the
+/// address `walk` visits for it, without walking the subresource. Coordinates are in elements (blocks for
+/// compressed formats).
+pub fn texel_offset(
+    layout: &ResourceLayout,
+    mode: SwizzleMode,
+    dimension: Dimension,
+    subresource: u32,
+    x: u32,
+    y: u32,
+    z: u32,
+) -> Result<u64, CopyError> {
+    let p = place(layout, mode, dimension, subresource)?;
+    let in_plane = match &p.kind {
+        Kind::Linear { pitch } => u64::from(y) * pitch + u64::from(x) * p.element as u64,
+        Kind::Tiled(g) => {
+            let (tw, th) = tile_dims(g.tile, g.log2_element);
+            let tile_bytes = u64::from(g.tile.bytes());
+            let (x, y) = (x + g.origin_x, y + g.origin_y);
+            u64::from(y / th) * u64::from(g.tiles_per_row) * tile_bytes
+                + u64::from(x / tw) * tile_bytes
+                + u64::from(intra_tile_offset(g.tile, g.log2_element, x, y))
+        }
+    };
+    Ok(p.base + u64::from(z) * p.z_stride + in_plane)
+}
+
 /// Calls `visit(texture offset, linear offset)` for every element of the subresource.
 #[allow(clippy::too_many_arguments)]
 fn walk(

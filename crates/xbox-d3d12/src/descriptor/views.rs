@@ -156,12 +156,14 @@ pub struct TargetDesc {
 
 fn mip_range(desc: &ResourceDesc, first: u32, count: u32) -> Result<(u32, u32), ViewError> {
     let have = desc.mips();
+    // The title's views over addresses ask for 15 mips of resources of 1 to 10 mips (measured in a boot); a
+    // count past the end is taken as the levels that exist.
     let count = if count == ALL {
         have.saturating_sub(first)
     } else {
-        count
+        count.min(have.saturating_sub(first))
     };
-    if first >= have || count == 0 || first + count > have {
+    if first >= have || count == 0 {
         return Err(ViewError::Mips { first, count, have });
     }
     Ok((first, count))

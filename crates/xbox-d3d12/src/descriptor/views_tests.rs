@@ -111,6 +111,15 @@ fn mip_and_slice_ranges_are_checked_and_expanded() {
 }
 
 #[test]
+fn a_mip_count_past_the_end_takes_the_levels_that_exist() {
+    let res = texture(dxgi::R8G8B8A8_UNORM, 64, 64, 7);
+    let image = decode_image(&srv(&res, &srv_2d(dxgi::UNKNOWN, 0, 15)).unwrap()).unwrap();
+    assert_eq!((image.first_mip, image.mip_count), (0, 7));
+    let image = decode_image(&srv(&res, &srv_2d(dxgi::UNKNOWN, 2, 15)).unwrap()).unwrap();
+    assert_eq!((image.first_mip, image.mip_count), (2, 5));
+}
+
+#[test]
 fn cube_views_cover_whole_cubes_of_six_layers() {
     let mut array = texture(dxgi::BC7_UNORM, 128, 128, 8);
     array.desc.depth_or_array_size = 12;
