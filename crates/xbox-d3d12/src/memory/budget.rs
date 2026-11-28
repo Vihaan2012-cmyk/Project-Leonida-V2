@@ -239,6 +239,48 @@ pub struct Budget {
     released: AtomicU64,
     noting: Mutex<Noting>,
     note: RwLock<Option<NoteFn>>,
+    lows: Mutex<Lows>,
+}
+
+/// How long the smallest budget the driver reports is remembered. Its budget moves by gigabytes from one second to
+/// the next while other programs use the GPU (4.9 and 7.2 GB in turn on an 8 GB RTX 4060), and memory moved out on
+/// a small reading was moved back on the next large one, every second.
+const LOW_WINDOW_SECONDS: u64 = 10;
+
+/// The smallest budget read in each of the last `LOW_WINDOW_SECONDS` seconds: (second since `origin`, bytes).
+struct Lows {
+    origin: std::time::Instant,
+    seconds: [(u64, u64); LOW_WINDOW_SECONDS as usize],
+}
+
+impl Lows {
+    fn new() -> Lows {
+        Lows {
+            origin: std::time::Instant::now(),
+            seconds: [(u64::MAX, u64::MAX); LOW_WINDOW_SECONDS as usize],
+        }
+    }
+
+    /// Takes a reading and gives the smallest of the window.
+    fn steady(&mut self, reading: u64) -> u64 {
+        let now = self.origin.elapsed().as_secs();
+        self.steady_at(now, reading)
+    }
+
+    fn steady_at(&mut self, now: u64, reading: u64) -> u64 {
+        let slot = &mut self.seconds[(now % LOW_WINDOW_SECONDS) as usize];
+        if slot.0 != now {
+            *slot = (now, reading);
+        } else {
+            slot.1 = slot.1.min(reading);
+        }
+        self.seconds
+            .iter()
+            .filter(|(second, _)| *second != u64::MAX && now - second < LOW_WINDOW_SECONDS)
+            .map(|(_, bytes)| *bytes)
+            .min()
+            .unwrap_or(reading)
+    }
 }
 
 impl Budget {
@@ -276,6 +318,7 @@ impl Budget {
             released: AtomicU64::new(0),
             noting: Mutex::new(Noting::default()),
             note: RwLock::new(None),
+            lows: Mutex::new(Lows::new()),
         })
     }
 
@@ -391,7 +434,12 @@ impl Budget {
                 }
             }
             if total.0 > 0 {
-                return total;
+                let steady = self
+                    .lows
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .steady(total.0);
+                return (steady, total.1);
             }
         }
         (self.local_heap_size / 8 * 7, ours)
@@ -655,5 +703,24 @@ impl Budget {
             self.mirror_cap() / MIB
         ));
         self.note_counters();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_budget_that_flips_each_second_is_taken_at_its_low() {
+        let mut lows = Lows::new();
+        let (low, high) = (4983 * MIB, 7188 * MIB);
+        assert_eq!(lows.steady_at(0, high), high);
+        assert_eq!(lows.steady_at(1, low), low);
+        for second in 2..9 {
+            let reading = if second % 2 == 0 { high } else { low };
+            assert_eq!(lows.steady_at(second, reading), low);
+        }
+        assert_eq!(lows.steady_at(10, high), low);
+        assert_eq!(lows.steady_at(10 + LOW_WINDOW_SECONDS, high), high);
     }
 }
