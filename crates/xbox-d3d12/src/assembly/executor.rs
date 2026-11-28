@@ -712,7 +712,13 @@ impl Assembly {
         let (pool, fence, first_chunk) = (exec.pool, exec.fence, exec.first_chunk);
         let spill: &mut dyn SpillAllocator = &mut exec.spill;
         let mut space = resources.space();
-        for &(start, len) in &writes {
+        let hot = std::mem::take(
+            &mut *self
+                .pending_hot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for &(start, len) in writes.iter().chain(&hot) {
             space.mark_hot(start, len);
         }
         let backing = space.backing();

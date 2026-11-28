@@ -230,6 +230,10 @@ pub struct Assembly {
     pub(super) neutral: Mutex<Option<ResourceId>>,
     pub(super) uploaded: Mutex<std::collections::HashSet<ResourceId>>,
     pub(super) latest_token: std::sync::atomic::AtomicU64,
+    /// Ranges constant buffer views were made over since the last submission, marked hot by the next one: the
+    /// resource lock they would otherwise take is held through each submission's GPU wait, and the title makes
+    /// views on its UI and render threads every frame.
+    pub(super) pending_hot: Mutex<Vec<(u64, u64)>>,
 }
 
 /// Places each descriptor heap as `inner` says and keeps the resource step's own addresses out of it.
@@ -402,6 +406,7 @@ impl Assembly {
             scans: Mutex::new(HashMap::new()),
             neutral: Mutex::new(None),
             uploaded: Mutex::new(std::collections::HashSet::new()),
+            pending_hot: Mutex::new(Vec::new()),
             latest_token: std::sync::atomic::AtomicU64::new(0),
         }))
     }

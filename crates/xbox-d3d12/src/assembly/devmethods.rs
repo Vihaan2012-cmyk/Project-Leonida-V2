@@ -379,7 +379,10 @@ unsafe extern "win64" fn d_create_cbv(this: *mut c_void, desc: *const u8, dest: 
     // SAFETY: the title's constant buffer view description and a heap slot.
     unsafe {
         let m = Mem(desc);
-        asm.resources().mark_hot(m.u64(0), u64::from(m.u32(8)));
+        asm.pending_hot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((m.u64(0), u64::from(m.u32(8))));
         let slot = asm.descriptors().create_cbv(m.u64(0), m.u32(8));
         descriptor::write_slot(dest, &slot);
     }
