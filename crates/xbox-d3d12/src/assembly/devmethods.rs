@@ -597,9 +597,12 @@ fn view_from_address(
         return;
     };
     let view = ViewResource { address, desc };
-    if desc.is_buffer() {
+    let placed = if desc.is_buffer() {
         asm.resources().mark_hot(address, desc.width);
-    }
+        false
+    } else {
+        asm.place_address_texture(address, &desc, true)
+    };
     let made = if unordered {
         // SAFETY: as above.
         let Some(uav) = (unsafe { read_uav(view_desc, &view) }) else {
@@ -624,7 +627,7 @@ fn view_from_address(
             // SAFETY: a heap slot.
             unsafe { descriptor::write_slot(dest, &slot) };
             if let Some(r) = registration
-                && r.new
+                && (r.new || placed)
             {
                 asm.bindless.note_texture(r.index);
             }

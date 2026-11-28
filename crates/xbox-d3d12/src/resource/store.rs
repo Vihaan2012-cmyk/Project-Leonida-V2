@@ -123,6 +123,9 @@ pub struct Resources {
     general: VaAllocator,
     keys: VaAllocator,
     by_address: BTreeMap<u64, ResourceId>,
+    /// Textures placed inside the memory of a resource that is not a texture (`create_inside`), by address: kept
+    /// apart from `by_address`, where they would hide the rest of the resource around them from `find`.
+    inside: BTreeMap<u64, ResourceId>,
     items: HashMap<ResourceId, Resource>,
     next: ResourceId,
     /// Placed textures whose image was made from their memory, by the game address of that memory.
@@ -151,6 +154,7 @@ impl Resources {
             general: VaAllocator::new(low_end, end),
             keys: VaAllocator::new(KEY_BASE, KEY_END),
             by_address: BTreeMap::new(),
+            inside: BTreeMap::new(),
             items: HashMap::new(),
             next: 1,
             detiled: Mutex::new(BTreeSet::new()),
@@ -394,6 +398,47 @@ impl Resources {
         Ok(id)
     }
 
+    /// A texture the title samples from memory inside a resource that is not one (a buffer it sub-allocates
+    /// textures from): placed like `create_placed`, but found only by `view_for`, so the resource around it keeps
+    /// answering `find` for every address it holds.
+    pub fn create_inside(
+        &mut self,
+        va: u64,
+        desc: &ResourceDesc,
+    ) -> Result<ResourceId, ResourceError> {
+        if desc.is_buffer() {
+            return Err(ResourceError::NotATexture(0));
+        }
+        let AllocationInfo { size, .. } = desc.allocation_info()?;
+        let image = GpuImage::create(&self.handles(), desc)?;
+        self.images.note_made();
+        let id = self.next;
+        self.next += 1;
+        self.items.insert(
+            id,
+            Resource {
+                id,
+                desc: *desc,
+                origin: Origin::Placed,
+                address: va,
+                size,
+                memory: va,
+                image: Some(image),
+                owns_host: false,
+                keyed: false,
+            },
+        );
+        self.inside.insert(va, id);
+        Ok(id)
+    }
+
+    /// The texture `create_inside` placed holding `address`.
+    fn inside_at(&self, address: u64) -> Option<ResourceId> {
+        let (&start, &id) = self.inside.range(..=address).next_back()?;
+        let r = self.items.get(&id)?;
+        (address < start + r.size).then_some(id)
+    }
+
     /// The image of a live texture placed at `va` with this very description, shared with a resource made now: the
     /// title places its targets again over the same memory and the console keeps no new memory for it.
     fn placed_image_of(&mut self, va: u64, desc: &ResourceDesc) -> Option<GpuImage> {
@@ -484,12 +529,17 @@ impl Resources {
 
     pub fn destroy(&mut self, id: ResourceId) -> Result<(), ResourceError> {
         let r = self.items.remove(&id).ok_or(ResourceError::Unknown(id))?;
+        if self.inside.get(&r.address) == Some(&id) {
+            self.inside.remove(&r.address);
+        }
         if self.by_address.get(&r.address) == Some(&id) {
             self.by_address.remove(&r.address);
             if let Some(alias) = self
                 .items
                 .values()
-                .find(|other| other.address == r.address)
+                .find(|other| {
+                    other.address == r.address && self.inside.get(&other.address) != Some(&other.id)
+                })
                 .map(|other| other.id)
             {
                 self.by_address.insert(r.address, alias);
@@ -539,7 +589,11 @@ impl Resources {
 
     /// The texture a registered image descriptor names, and the Vulkan view to make of it.
     pub fn view_for(&self, image: &gfx10::Image) -> Option<(&Resource, ViewInfo)> {
-        let (id, _) = self.find(image.address)?;
+        let found = self.find(image.address).map(|(id, _)| id);
+        let id = match found.and_then(|id| self.items.get(&id)) {
+            Some(r) if r.image.is_some() => r.id,
+            _ => self.inside_at(image.address).or(found)?,
+        };
         let r = self.items.get(&id)?;
         let gpu = r.image.as_ref()?;
         let format = r.desc.format_info().ok()?;
@@ -581,15 +635,20 @@ impl Resources {
         if let Storage::Unsupported(mode) = desc.storage() {
             return Err(ResourceError::Swizzle(mode));
         }
-        if !super::host::backed(r.memory, r.size, false) {
-            return Err(ResourceError::Unmapped(id));
-        }
+        let gathered;
+        let memory: &[u8] = if super::host::backed(r.memory, r.size, false) {
+            // SAFETY: checked to be committed, readable host memory, `size` bytes long.
+            unsafe { std::slice::from_raw_parts(r.memory as *const u8, r.size as usize) }
+        } else {
+            gathered = self
+                .gather(r.memory, r.size)
+                .ok_or(ResourceError::Unmapped(id))?;
+            &gathered
+        };
         let sampled = desc.detiles_for_sampling();
         if sampled {
             self.space().rebase_writes(r.memory, r.size);
         }
-        // SAFETY: checked above to be committed, readable host memory, `size` bytes long.
-        let memory = unsafe { std::slice::from_raw_parts(r.memory as *const u8, r.size as usize) };
         let handles = self.handles();
         if desc.is_tiled() {
             let array = desc.array_layout()?;
@@ -632,6 +691,26 @@ impl Resources {
         Ok(())
     }
 
+    /// The bytes the GPU sees at `va..va + len` when the host has none at that address: memory the title's page
+    /// pool shows there through tile mappings (`MapTilesX`), read piece by piece. `None` unless every byte is
+    /// bound to committed host memory.
+    fn gather(&self, va: u64, len: u64) -> Option<Vec<u8>> {
+        let pieces = self.space().host_pieces(va, len);
+        let mut bytes = Vec::with_capacity(len as usize);
+        let mut at = va;
+        for (from, host, part) in pieces {
+            if from != at || !super::host::backed(host, part, false) {
+                return None;
+            }
+            // SAFETY: checked to be committed, readable host memory, `part` bytes long.
+            bytes.extend_from_slice(unsafe {
+                std::slice::from_raw_parts(host as *const u8, part as usize)
+            });
+            at += part;
+        }
+        (at == va + len).then_some(bytes)
+    }
+
     /// Makes the image of every detiled texture again whose memory the title wrote since it was made (the host's
     /// own writes reported to the address space, and the write watch). Returns how many it made.
     pub fn refresh_written(&self) -> usize {
@@ -639,7 +718,7 @@ impl Resources {
     }
 
     /// `refresh_written`, and also every placed texture only sampled that `host_written` (memory Leonida's own
-    /// code wrote for the title) overlaps, whether or not its memory is tracked as cold and whether or not an
+    /// code wrote for the title) overlaps, at its address or through the tiles mapped there, whether or not its memory is tracked as cold and whether or not an
     /// earlier read of it succeeded: a movie's frame texture whose first read came before the title mapped its
     /// memory, or whose range the address space counts as hot, still shows the frames written into it.
     pub fn refresh_written_in(&self, host_written: &[(u64, u64)]) -> usize {
@@ -657,21 +736,88 @@ impl Resources {
             .collect();
         drop(detiled);
         if !host_written.is_empty() {
-            hit.extend(touched(
-                self.items
-                    .values()
-                    .filter(|r| {
-                        r.origin == Origin::Placed
-                            && r.image.is_some()
-                            && r.desc.detiles_for_sampling()
-                    })
-                    .map(|r| (r.id, r.memory, r.size)),
-                host_written,
-            ));
+            let sampled = || {
+                self.items.values().filter(|r| {
+                    r.origin == Origin::Placed && r.image.is_some() && r.desc.detiles_for_sampling()
+                })
+            };
+            let mut from_host = touched(sampled().map(|r| (r.id, r.memory, r.size)), host_written);
+            let space = self.space();
+            for r in sampled() {
+                if !from_host.contains(&r.id)
+                    && space
+                        .host_pieces(r.memory, r.size)
+                        .iter()
+                        .any(|&(_, host, len)| {
+                            host_written
+                                .iter()
+                                .any(|&(lo, hi)| host < hi && lo < host + len)
+                        })
+                {
+                    from_host.insert(r.id);
+                }
+            }
+            drop(space);
+            self.note_host_refresh(host_written, &from_host);
+            hit.extend(from_host);
         }
         hit.into_iter()
-            .filter(|&id| self.upload_texture(id).is_ok())
+            .filter(|&id| match self.upload_texture(id) {
+                Ok(()) => true,
+                Err(e) => {
+                    crate::com::note_once(format!(
+                        "a texture whose memory was written could not be made again: {e}"
+                    ));
+                    false
+                }
+            })
             .count()
+    }
+
+    /// The first few times host writes arrive, notes every texture over them and whether it is made again, so a
+    /// movie that stays black shows which frame textures its draw samples were missed.
+    fn note_host_refresh(&self, host_written: &[(u64, u64)], remade: &BTreeSet<ResourceId>) {
+        static NOTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if NOTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 3 {
+            return;
+        }
+        let over: Vec<String> = self
+            .items
+            .values()
+            .filter(|r| {
+                remade.contains(&r.id)
+                    || host_written
+                        .iter()
+                        .any(|&(lo, hi)| r.memory < hi && lo < r.memory + r.size)
+            })
+            .map(|r| {
+                format!(
+                    "{:?} {:?} {}x{} format {} memory {:#x}+{:#x} image {} flags {:#x}{}",
+                    r.id,
+                    r.origin,
+                    r.desc.width,
+                    r.desc.height,
+                    r.desc.format,
+                    r.memory,
+                    r.size,
+                    r.image.is_some(),
+                    r.desc.flags,
+                    if remade.contains(&r.id) {
+                        " (made again)"
+                    } else {
+                        ""
+                    }
+                )
+            })
+            .collect();
+        let starts: Vec<String> = host_written.iter().map(|r| format!("{:#x}", r.0)).collect();
+        crate::com::note(format!(
+            "host writes over {} range(s) at {}: {} texture(s) there: {}",
+            host_written.len(),
+            starts.join(" "),
+            over.len(),
+            over.join("; ")
+        ));
     }
 
     /// Gives the device-local copy of detiled textures' memory back (`AddressSpace::release_cold`), and moves the

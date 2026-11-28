@@ -172,6 +172,11 @@ pub fn encode_image(image: &Image) -> ImageWords {
 }
 
 /// Whether these eight dwords are a T#: `TYPE` names an image.
+/// `SW_MODE`, word 3 bits 24:20: the memory layout of the image (0 linear, 5 the 4 KiB `S` tile, ...).
+pub fn tile_mode(words: &ImageWords) -> u8 {
+    get(words[3], 20, 5) as u8
+}
+
 pub fn is_image(words: &ImageWords) -> bool {
     get(words[3], 28, 4) >= 8
 }

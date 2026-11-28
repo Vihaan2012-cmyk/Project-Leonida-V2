@@ -16,6 +16,7 @@ use super::views::ViewCache;
 use crate::com;
 use crate::descriptor::Descriptors;
 use crate::descriptor::gfx10::ImageType;
+use crate::descriptor::registry::TextureEntry;
 use crate::descriptor::vulkan::{SamplerParams, ViewInfo, sampler_params};
 use crate::pipeline::bindless_bindings;
 use crate::resource::image::GpuImage;
@@ -28,9 +29,71 @@ struct TableBuffer {
     capacity: u64,
 }
 
+/// `LEONIDA_WATCH_ADDRESS=<hex>[,<hex>...]`: notes what descriptors of these texture addresses are bound to.
+fn watched(address: u64) -> bool {
+    static WATCHED: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    WATCHED
+        .get_or_init(|| {
+            std::env::var("LEONIDA_WATCH_ADDRESS")
+                .map(|v| {
+                    v.split(',')
+                        .filter_map(|a| {
+                            u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok()
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
+        .contains(&address)
+}
+
+/// Notes the first few image descriptors that name nothing this layer can bind, and why.
+fn note_unresolved(resources: &Resources, entry: &TextureEntry) {
+    static NOTED: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+    let image = &entry.image;
+    {
+        let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+        if noted.len() >= 24 || noted.contains(&image.address) {
+            return;
+        }
+        noted.push(image.address);
+    }
+    let found = match resources.find(image.address) {
+        Some((id, offset)) => match resources.get(id) {
+            Some(r) => format!(
+                "inside {:?} {:?} {}x{} format {} at offset {offset:#x}, image {}",
+                id,
+                r.origin,
+                r.desc.width,
+                r.desc.height,
+                r.desc.format,
+                r.image.is_some()
+            ),
+            None => "inside a resource that is gone".to_string(),
+        },
+        None => format!(
+            "inside no resource, memory {}",
+            if crate::resource::host::backed(image.address, 1, false) {
+                "mapped"
+            } else {
+                "not mapped"
+            }
+        ),
+    };
+    com::note(format!(
+        "an image descriptor of {:#x} ({}x{} format {}) is not bound: {found}",
+        image.address, image.width, image.height, image.format
+    ));
+}
+
+/// Unplaced descriptors kept between updates at most (`Bindless::take_unplaced`).
+const UNPLACED_LIMIT: usize = 4096;
+
 #[derive(Default)]
 struct State {
     pending_textures: Vec<u32>,
+    /// Registered image descriptors naming memory no resource covers, for `take_unplaced`.
+    unplaced: Vec<TextureEntry>,
     pending_samplers: Vec<u32>,
     tables_version: Option<u64>,
     textures: Option<TableBuffer>,
@@ -130,6 +193,18 @@ impl Bindless {
     }
 
     /// A descriptor was registered under `index`; its view is made on the next `update`.
+    /// The image descriptors the last updates found naming memory no texture covers (none at all, or a buffer):
+    /// the title wrote them itself, for textures it laid out in its own memory.
+    pub fn take_unplaced(&self) -> Vec<TextureEntry> {
+        std::mem::take(
+            &mut self
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .unplaced,
+        )
+    }
+
     pub fn note_texture(&self, index: u32) {
         self.state
             .lock()
@@ -312,9 +387,43 @@ impl Bindless {
                 continue;
             };
             let Some((mut resource, mut info)) = resources.view_for(&entry.image) else {
+                note_unresolved(resources, &entry);
+                if state.unplaced.len() < UNPLACED_LIMIT
+                    && resources
+                        .find(entry.image.address)
+                        .and_then(|(id, _)| resources.get(id))
+                        .is_none_or(|r| r.image.is_none())
+                    && crate::resource::host::backed(entry.image.address, 1, false)
+                {
+                    state.unplaced.push(entry);
+                }
                 retry.push(index);
                 continue;
             };
+            if watched(entry.image.address) {
+                let pieces = resources
+                    .space()
+                    .host_pieces(resource.memory, resource.size);
+                com::note(format!(
+                    "LEONIDA_WATCH_ADDRESS: a descriptor of {:#x} is bound to {:?} {:?} {}x{} format {} at address {:#x}, memory {:#x}+{:#x}, host backed {}, bound in {} piece(s) from {:?}",
+                    entry.image.address,
+                    resource.id,
+                    resource.origin,
+                    resource.desc.width,
+                    resource.desc.height,
+                    resource.desc.format,
+                    resource.address,
+                    resource.memory,
+                    resource.size,
+                    crate::resource::host::backed(resource.memory, resource.size, false),
+                    pieces.len(),
+                    pieces.first().map(|p| (
+                        format!("{:#x}", p.0),
+                        format!("{:#x}", p.1),
+                        format!("{:#x}", p.2)
+                    ))
+                ));
+            }
             if matches!(entry.image.ty, ImageType::D2 | ImageType::D2Array)
                 && entry.number == Number::Float
                 && let Some(neutral) = stand_in(resource).and_then(|id| resources.get(id))
@@ -341,6 +450,10 @@ impl Bindless {
             let color = gpu_image.aspect == vk::ImageAspectFlags::COLOR;
             let aspect = if color {
                 vk::ImageAspectFlags::COLOR
+            } else if entry.number == Number::Uint
+                && gpu_image.aspect.contains(vk::ImageAspectFlags::STENCIL)
+            {
+                vk::ImageAspectFlags::STENCIL
             } else {
                 vk::ImageAspectFlags::DEPTH
             };

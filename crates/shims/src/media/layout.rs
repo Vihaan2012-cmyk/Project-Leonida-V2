@@ -39,6 +39,28 @@ fn plane_at(set: u32, plane: usize) -> usize {
     SETS + set as usize * SET_BYTES + plane * PLANE_BYTES
 }
 
+/// Tells the device of a plane written, at its address and at the other views of the same memory the GPU reads
+/// it from (the buffer the title registers is its CPU view of the frame texture). The lookup is cached, as the
+/// same few buffers are written every frame.
+fn wrote(buffer: usize, len: usize) {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    static SEEN: Mutex<Option<HashMap<(usize, usize), Vec<usize>>>> = Mutex::new(None);
+    let aliases = {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let seen = seen.get_or_insert_with(HashMap::new);
+        if seen.len() > 256 {
+            seen.clear();
+        }
+        seen.entry((buffer, len))
+            .or_insert_with(|| crate::xmem::aliases(buffer, len))
+            .clone()
+    };
+    for at in std::iter::once(buffer).chain(aliases) {
+        xbox_d3d12::assembly::state::host_wrote(at as u64, len as u64);
+    }
+}
+
 /// The size of the chroma planes of a `width` x `height` movie.
 pub fn chroma_size(width: u32, height: u32) -> (u32, u32) {
     (width.div_ceil(2), height.div_ceil(2))
@@ -150,7 +172,7 @@ pub unsafe fn fill(desc: *mut u8, frame: &DecodedFrame, set: u32) -> usize {
                         )
                     };
                 }
-                xbox_d3d12::assembly::state::host_wrote(t.buffer as u64, (t.pitch * rows) as u64);
+                wrote(t.buffer as usize, t.pitch * rows);
             }
             None if plane == ALPHA => {
                 for row in 0..t.height {
@@ -163,10 +185,7 @@ pub unsafe fn fill(desc: *mut u8, frame: &DecodedFrame, set: u32) -> usize {
                         )
                     };
                 }
-                xbox_d3d12::assembly::state::host_wrote(
-                    t.buffer as u64,
-                    (t.pitch * t.height) as u64,
-                );
+                wrote(t.buffer as usize, t.pitch * t.height);
             }
             None => {}
         }
@@ -200,7 +219,7 @@ pub unsafe fn fill_black(desc: *mut u8) {
                     std::ptr::write_bytes(t.buffer.add(row * t.pitch), value, t.width.min(t.pitch))
                 };
             }
-            xbox_d3d12::assembly::state::host_wrote(t.buffer as u64, (t.pitch * t.height) as u64);
+            wrote(t.buffer as usize, t.pitch * t.height);
         }
     }
     // SAFETY: inside the description.

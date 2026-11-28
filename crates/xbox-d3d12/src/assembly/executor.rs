@@ -655,6 +655,7 @@ impl Assembly {
     pub fn execute(&self, lists: &[Arc<CommandStream>]) -> Result<(), vk::Result> {
         let begun = Instant::now();
         self.wait_for_pipelines(lists);
+        self.place_described_textures();
         let stand_in = if hooks::content_filter().is_some() && self.neutral_texture().is_some() {
             *self.neutral.lock().unwrap_or_else(PoisonError::into_inner)
         } else {
@@ -681,6 +682,25 @@ impl Assembly {
             .iter()
             .map(|&(va, len)| (va, va + len))
             .collect();
+        let uploads = std::mem::take(
+            &mut *self
+                .pending_uploads
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        for id in uploads {
+            if let Err(e) = resources.upload_texture(id)
+                && !matches!(
+                    e,
+                    crate::resource::ResourceError::Unmapped(_)
+                        | crate::resource::ResourceError::Unknown(_)
+                )
+            {
+                com::note_once(format!(
+                    "texels of a texture viewed from an address were not read: {e}"
+                ));
+            }
+        }
         resources.refresh_written_in(&ranges);
         if let Some(filter) = &filter {
             self.filter_uploads(filter, &resources, lists);

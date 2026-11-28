@@ -50,6 +50,25 @@ pub(crate) fn user_data(key: &[u8; 32], sgprs: &[u32; 32]) {
         if address < 0x1000 || !crate::resource::host::backed(address, 16, false) {
             continue;
         }
+        if crate::resource::host::backed(address, 256, false) {
+            let table = read_words(address, 64);
+            for (slot, words) in table.chunks_exact(8).enumerate() {
+                let words: [u32; 8] = words.try_into().expect("eight words");
+                if let Some(image) = crate::descriptor::gfx10::decode_image(&words) {
+                    text.push_str(&format!(
+                        "; s{index}+{:#x} -> image {:#x} {}x{} format {} tile mode {} mips {} layers {}",
+                        slot * 32,
+                        image.address,
+                        image.width,
+                        image.height,
+                        image.format,
+                        crate::descriptor::gfx10::tile_mode(&words),
+                        image.resource_mips,
+                        image.layer_count
+                    ));
+                }
+            }
+        }
         let descriptor = read_words(address, 4);
         let base = u64::from(descriptor[0]) | (u64::from(descriptor[1] & 0xFFFF) << 32);
         if base < 0x1000 || !crate::resource::host::backed(base, 64, false) {

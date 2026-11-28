@@ -92,15 +92,25 @@ fn mip_and_slice_ranges_are_checked_and_expanded() {
         most_detailed_mip: 0,
         mip_levels: 1,
         first_slice: 4,
-        array_size: 4,
+        array_size: 4095,
+        plane_slice: 0,
+        min_lod_clamp: 0.0,
+    };
+    let image = decode_image(&srv(&array, &bad).unwrap()).unwrap();
+    assert_eq!((image.first_layer, image.layer_count), (4, 2));
+    bad.kind = SrvKind::Texture2DArray {
+        most_detailed_mip: 0,
+        mip_levels: 1,
+        first_slice: 6,
+        array_size: 1,
         plane_slice: 0,
         min_lod_clamp: 0.0,
     };
     assert_eq!(
         srv(&array, &bad),
         Err(ViewError::Slices {
-            first: 4,
-            count: 4,
+            first: 6,
+            count: 0,
             have: 6
         })
     );

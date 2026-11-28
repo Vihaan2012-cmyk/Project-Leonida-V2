@@ -337,6 +337,15 @@ impl Player {
                     item.frame.index
                 ));
             }
+            if matches!(item.frame.index, 0 | 30 | 90 | 180 | 300) {
+                note(format!(
+                    "Bink: frame {} of the {}x{} movie written to set {set}, mean Y {}",
+                    item.frame.index,
+                    self.info.width,
+                    self.info.height,
+                    mean_luma(&item.frame)
+                ));
+            }
             self.slot = (set + 1) % layout::TOTAL_FRAMES;
         }
         if !self.started {
@@ -447,6 +456,24 @@ impl Drop for Player {
     fn drop(&mut self) {
         self.close();
     }
+}
+
+/// The mean of a sample of the frame's Y plane, 0 to 255: a movie that stays black on screen shows here whether
+/// its frames are black.
+fn mean_luma(frame: &super::decoder::DecodedFrame) -> u64 {
+    let Some(y) = frame.planes.first() else {
+        return 0;
+    };
+    let (mut sum, mut count) = (0u64, 0u64);
+    for row in (0..y.height).step_by(16) {
+        for column in (0..y.width).step_by(16) {
+            if let Some(&v) = y.data.get(row * y.stride + column) {
+                sum += u64::from(v);
+                count += 1;
+            }
+        }
+    }
+    sum.checked_div(count).unwrap_or(0)
 }
 
 #[cfg(test)]

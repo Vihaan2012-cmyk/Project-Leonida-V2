@@ -197,3 +197,18 @@ fn reductions_integer_borders_and_table_borders() {
     assert_eq!(table.custom_border, Some(7));
     assert_eq!(table.lod_bias, 4.0);
 }
+
+#[test]
+fn a_depth_stencil_texture_is_sampled_through_its_planes() {
+    use super::format::{Kind, from_gfx10};
+    let stencil = view_format(fmt(dxgi::R32G8X24_TYPELESS), 5).unwrap();
+    assert_eq!(stencil.kind, Kind::StencilPlane);
+    assert_eq!(stencil.vulkan, vk::Format::D32_SFLOAT_S8_UINT);
+    let depth = view_format(fmt(dxgi::R32G8X24_TYPELESS), 22).unwrap();
+    assert_eq!(depth.kind, Kind::DepthPlane);
+    let small = view_format(fmt(dxgi::D16_UNORM_S8_UINT), 5).unwrap();
+    assert_eq!(small.kind, Kind::StencilPlane);
+    assert_eq!(view_format(fmt(dxgi::D32_FLOAT), 22).unwrap().dxgi, dxgi::D32_FLOAT);
+    assert!(view_format(fmt(dxgi::R32G8X24_TYPELESS), 56).is_none());
+    assert_eq!(from_gfx10(5).unwrap().kind, Kind::Color);
+}

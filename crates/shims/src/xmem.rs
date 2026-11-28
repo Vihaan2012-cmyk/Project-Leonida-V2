@@ -46,7 +46,7 @@ mod title_hooks;
 mod virtual_free;
 
 #[cfg(windows)]
-pub use imp::write_physical_page;
+pub use imp::{aliases, write_physical_page};
 #[cfg(windows)]
 pub use title_hooks::{EXPORT_NAME, TitleHeapAllocator, title_heap_allocator};
 
@@ -909,6 +909,43 @@ mod imp {
             }
         }
         TRUE
+    }
+
+    /// Where else `va..va + len` is seen when the title mapped its physical pages more than once (it maps the
+    /// pages of a texture it fills from the CPU in a CPU reservation and in the reservations its descriptors name,
+    /// some made before the memory hooks were installed): the addresses of the other views that hold every page of
+    /// the range in the same order.
+    pub fn aliases(va: usize, len: usize) -> Vec<usize> {
+        if len == 0 {
+            return Vec::new();
+        }
+        let Ok(state) = STATE.lock() else {
+            return Vec::new();
+        };
+        let base = va - va % PAGE;
+        let Some(&page) = state.views.get(&base) else {
+            return Vec::new();
+        };
+        let last = (va + len - 1) - (va + len - 1) % PAGE;
+        let whole = |alias: usize| {
+            let mut at = base;
+            while at <= last {
+                match state.views.get(&at) {
+                    Some(here) if state.views.get(&(alias + (at - base))) == Some(here) => {}
+                    _ => return false,
+                }
+                at += PAGE;
+            }
+            true
+        };
+        state
+            .views
+            .iter()
+            .filter(|&(&at, &mapped)| mapped == page && at != base)
+            .map(|(&at, _)| at)
+            .filter(|&alias| whole(alias))
+            .map(|alias| alias + (va - base))
+            .collect()
     }
 
     /// The page a DirectStorage page-table entry names: the address of a mapped view of a page, else an entry

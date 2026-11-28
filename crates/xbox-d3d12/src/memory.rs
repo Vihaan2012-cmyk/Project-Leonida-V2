@@ -636,6 +636,24 @@ impl AddressSpace {
         self.generation
     }
 
+    /// The host memory the GPU sees at `va..va + len`, run by run: `(va, host, len)` for each part bound there, in
+    /// address order, gaps left out. Tiles the title mapped from its page pool (`MapTilesX`) show memory at other
+    /// host addresses than their GPU ones.
+    pub fn host_pieces(&self, va: u64, len: u64) -> Vec<(u64, u64, u64)> {
+        self.extents
+            .overlapping(va, va + len)
+            .into_iter()
+            .filter_map(|(start, extent, from, to)| {
+                let memory = self.memories.get(&extent.memory)?;
+                Some((
+                    from,
+                    memory.host + extent.memory_offset + (from - start),
+                    to - from,
+                ))
+            })
+            .collect()
+    }
+
     /// Whether anything is bound at `va`.
     pub fn is_bound(&self, va: u64) -> bool {
         !self.extents.overlapping(va, va + 1).is_empty()

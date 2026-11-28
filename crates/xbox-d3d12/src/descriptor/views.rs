@@ -171,12 +171,13 @@ fn mip_range(desc: &ResourceDesc, first: u32, count: u32) -> Result<(u32, u32), 
 
 fn slice_range(desc: &ResourceDesc, first: u32, count: u32) -> Result<(u32, u32), ViewError> {
     let have = desc.array_size();
+    // As with mips: the title's views over addresses ask for 4095 slices of arrays of 8 to 64 (measured in a boot).
     let count = if count == ALL {
         have.saturating_sub(first)
     } else {
-        count
+        count.min(have.saturating_sub(first))
     };
-    if first >= have || count == 0 || first + count > have {
+    if first >= have || count == 0 {
         return Err(ViewError::Slices { first, count, have });
     }
     Ok((first, count))

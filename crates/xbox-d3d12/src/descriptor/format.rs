@@ -467,6 +467,14 @@ pub fn format(dxgi: u32) -> Option<&'static Format> {
     FORMATS.iter().find(|f| f.dxgi == dxgi)
 }
 
+/// The colour format a T#'s `FORMAT` field names, preferring a typed one where typeless formats share the code.
+pub fn from_gfx10(code: u32) -> Option<&'static Format> {
+    FORMATS
+        .iter()
+        .filter(|f| f.gfx10 == code && f.kind == Kind::Color)
+        .min_by_key(|f| f.typeless)
+}
+
 impl Format {
     pub fn compressed(&self) -> bool {
         self.block != [1, 1]

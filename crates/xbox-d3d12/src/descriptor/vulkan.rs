@@ -32,7 +32,8 @@ pub fn view_format(resource: &Format, code: u32) -> Option<&'static Format> {
     if resource.kind != Kind::Color {
         return FORMATS
             .iter()
-            .find(|f| f.kind == resource.kind && f.gfx10 == code && f.vulkan == resource.vulkan);
+            .find(|f| f.kind == resource.kind && f.gfx10 == code && f.vulkan == resource.vulkan)
+            .or_else(|| plane_view(resource, code));
     }
     let candidates = || {
         FORMATS
@@ -42,6 +43,26 @@ pub fn view_format(resource: &Format, code: u32) -> Option<&'static Format> {
     candidates()
         .find(|f| f.channels == resource.channels)
         .or_else(|| candidates().next())
+}
+
+/// The plane of a depth texture a T# of a colour format reads, as the title samples them: `8_UINT` the stencil,
+/// `32_FLOAT` or `16_UNORM` the depth (measured: its deferred passes read a 32-bit depth with stencil through
+/// both).
+fn plane_view(resource: &Format, code: u32) -> Option<&'static Format> {
+    const STENCIL_8_UINT: u32 = 5;
+    const DEPTH_16_UNORM: u32 = 7;
+    const DEPTH_32_FLOAT: u32 = 22;
+    let plane = |kind: Kind| {
+        FORMATS
+            .iter()
+            .find(|f| f.kind == kind && f.vulkan == resource.vulkan)
+    };
+    match (code, resource.kind) {
+        (STENCIL_8_UINT, Kind::DepthStencil | Kind::StencilPlane) => plane(Kind::StencilPlane),
+        (DEPTH_16_UNORM | DEPTH_32_FLOAT, Kind::DepthStencil) => plane(Kind::DepthPlane),
+        (DEPTH_16_UNORM | DEPTH_32_FLOAT, Kind::Depth | Kind::DepthPlane) => format(resource.dxgi),
+        _ => None,
+    }
 }
 
 /// `DST_SEL` as a component mapping: the hardware's channels X to W are the view format's red to alpha as its

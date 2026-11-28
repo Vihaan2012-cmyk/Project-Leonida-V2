@@ -31,6 +31,7 @@ use crate::present::vulkan::OffscreenTarget;
 use crate::present::{
     PresentConfig, PresentError, Presentation, VulkanBackend, WindowMode, WindowOptions,
 };
+use crate::resource::desc::ResourceDesc;
 use crate::resource::{ResourceId, Resources};
 
 #[derive(Debug, thiserror::Error)]
@@ -211,6 +212,16 @@ pub struct ExecState {
     pub(super) spare: Vec<super::bridge::Converted>,
 }
 
+/// Textures sampled from memory no resource object covers (`Assembly::place_address_texture`).
+#[derive(Default)]
+pub(super) struct AddressTextures {
+    /// By address: the description last seen there and the texture placed for it, or none when a resource of the
+    /// title's covers the address or the texture could not be made.
+    pub by_address: HashMap<u64, (ResourceDesc, Option<ResourceId>)>,
+    /// The textures placed.
+    pub placed: std::collections::HashSet<ResourceId>,
+}
+
 pub struct Assembly {
     pub gpu: Arc<Gpu>,
     pub resources: Arc<Mutex<Resources>>,
@@ -237,6 +248,11 @@ pub struct Assembly {
     /// Game memory Leonida's own code wrote for the title since the last submission (`host_wrote`), marked dirty
     /// by the next one before the images of detiled textures there are made again.
     pub(super) pending_writes: Mutex<Vec<(u64, u64)>>,
+    /// The textures views from addresses named (`place_address_texture`), by address: the description seen there
+    /// and the texture this layer placed for it, or none when a resource of the title's covers the address.
+    pub(super) address_textures: Mutex<AddressTextures>,
+    /// Textures placed for views from addresses whose texels the next submission reads.
+    pub(super) pending_uploads: Mutex<Vec<ResourceId>>,
 }
 
 /// Places each descriptor heap as `inner` says and keeps the resource step's own addresses out of it.
@@ -411,6 +427,8 @@ impl Assembly {
             uploaded: Mutex::new(std::collections::HashSet::new()),
             pending_hot: Mutex::new(Vec::new()),
             pending_writes: Mutex::new(Vec::new()),
+            address_textures: Mutex::new(AddressTextures::default()),
+            pending_uploads: Mutex::new(Vec::new()),
             latest_token: std::sync::atomic::AtomicU64::new(0),
         }))
     }
