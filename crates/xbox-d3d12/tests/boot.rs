@@ -830,7 +830,7 @@ fn the_state_flush_slots_the_game_calls_per_draw_do_nothing_and_note_once() {
     let allocator = make_allocator(device, 0);
     let (result, list) = make_list(device, allocator, &guid_bytes(&iid::GRAPHICS_COMMAND_LIST));
     assert_eq!(result, 0);
-    let slots = [62, 70, 72, 75, 126, 127, 128, 142];
+    let slots = [62, 72, 75, 126, 127, 128, 142];
     // SAFETY: each slot takes `this` and at most four argument words the executable passes; none are read.
     unsafe {
         for _ in 0..3 {

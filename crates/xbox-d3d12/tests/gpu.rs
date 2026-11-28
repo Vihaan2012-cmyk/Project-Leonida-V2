@@ -1089,3 +1089,108 @@ fn a_root_argument_that_spills_reaches_the_shader_through_the_pointer_in_s0() {
     let error = execute::run(&setup.ctx, env, &commands).unwrap_err();
     assert!(matches!(error, execute::ReplayError::NoSpillSpace));
 }
+
+/// A triangle as `corner_stages` makes it whose vertices export one colour as parameter 0, and a pixel shader
+/// that interpolates it with `v_interp_p1/p2` and writes it as a compressed export.
+fn interpolating_stages(wave64: bool, span: &str) -> Vec<(u8, Arc<TranslatedStage>)> {
+    let lifted = |source: &str| {
+        let code = rdna::assemble(source, !wave64).unwrap_or_else(|e| {
+            panic!(
+                "{e:?}
+{source}"
+            )
+        });
+        shader_ir::lift(&code, wave64).unwrap()
+    };
+    let vertex = lifted(&format!(
+        "v_and_b32_e32 v1, 1, v0
+         v_lshrrev_b32_e32 v2, 1, v0
+         v_and_b32_e32 v2, 1, v2
+         v_cvt_f32_u32_e32 v1, v1
+         v_cvt_f32_u32_e32 v2, v2
+         v_mul_f32_e32 v1, {span}, v1
+         v_mul_f32_e32 v2, {span}, v2
+         v_add_f32_e32 v1, -1.0, v1
+         v_add_f32_e32 v2, -1.0, v2
+         v_mov_b32_e32 v3, 0
+         v_mov_b32_e32 v4, 1.0
+         exp pos0 v1, v2, v3, v4 done
+         v_mov_b32_e32 v5, 0x3e008081
+         v_mov_b32_e32 v6, 0x3e008081
+         v_mov_b32_e32 v7, 0x3e30b0b1
+         v_mov_b32_e32 v8, 1.0
+         exp param0 v5, v6, v7, v8
+         s_endpgm"
+    ));
+    let pixel = lifted(
+        "s_mov_b32 m0, s12
+         v_interp_p1_f32 v2, v0, attr0.x
+         v_interp_p1_f32 v3, v0, attr0.y
+         v_interp_p1_f32 v4, v0, attr0.z
+         v_interp_p1_f32 v5, v0, attr0.w
+         v_interp_p2_f32 v2, v1, attr0.x
+         v_interp_p2_f32 v3, v1, attr0.y
+         v_interp_p2_f32 v4, v1, attr0.z
+         v_interp_p2_f32 v5, v1, attr0.w
+         v_cvt_pkrtz_f16_f32_e32 v6, v2, v3
+         v_cvt_pkrtz_f16_f32_e32 v7, v4, v5
+         exp mrt0 v6, v6, v7, v7 done compr vm
+         s_endpgm",
+    );
+    let vertex_options = shader_translate::VertexOptions {
+        user_sgprs: 0,
+        inputs: Vec::new(),
+        float: FloatMode::default(),
+    };
+    let pixel_options = shader_translate::PixelOptions {
+        user_sgprs: 0,
+        inputs: 0x2,
+        outputs: vec![shader_translate::PixelOutput {
+            target: 0,
+            number: shader_translate::images::Number::Float,
+        }],
+        depth: None,
+        attribute_locations: Vec::new(),
+        float: FloatMode::default(),
+    };
+    vec![
+        (
+            1,
+            stage(
+                1,
+                shader_container::Stage::Vertex,
+                shader_translate::vertex(&vertex, &vertex_options).unwrap(),
+            ),
+        ),
+        (
+            2,
+            stage(
+                2,
+                shader_container::Stage::Pixel,
+                shader_translate::pixel(&pixel, &pixel_options).unwrap(),
+            ),
+        ),
+    ]
+}
+
+#[test]
+fn interpolated_attributes_fill_what_the_triangle_covers_in_both_wave_sizes() {
+    for wave64 in [false, true] {
+        for (span, filled) in [("4.0", 64), ("2.0", 28)] {
+            let Some(setup) = setup(Arc::new(Fixed(interpolating_stages(wave64, span))), None)
+            else {
+                return;
+            };
+            let Some((_, pixels)) = draw_three(&setup, 1, 2, 4) else {
+                return;
+            };
+            let coloured = pixels.iter().filter(|w| **w == 0xFF2C_2020).count();
+            let empty = pixels.iter().filter(|w| **w == 0).count();
+            assert_eq!(
+                (coloured, empty),
+                (filled, pixels.len() - filled),
+                "wave64 {wave64}, span {span}"
+            );
+        }
+    }
+}
