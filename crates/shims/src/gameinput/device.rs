@@ -100,6 +100,7 @@ fn empty_info() -> DeviceInfo {
         device_id: [0; 32],
         device_root_id: [0; 32],
         device_family: 0,
+        capabilities: 0,
         supported_input: 0,
         supported_rumble_motors: 0,
         input_report_count: 0,

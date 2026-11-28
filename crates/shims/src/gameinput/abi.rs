@@ -282,6 +282,8 @@ pub struct DeviceInfo {
     pub device_id: [u8; 32],
     pub device_root_id: [u8; 32],
     pub device_family: u32,
+    /// `GameInputDeviceCapabilities`. The title reads `supported_input` at offset 104, so this word sits first.
+    pub capabilities: u32,
     pub supported_input: u32,
     pub supported_rumble_motors: u32,
     pub input_report_count: u32,
@@ -327,6 +329,7 @@ const _: () = {
     assert!(size_of::<ButtonInfo>() == 32);
     assert!(size_of::<DeviceInfo>() == 320);
     assert!(std::mem::offset_of!(DeviceInfo, device_family) == 96);
+    assert!(std::mem::offset_of!(DeviceInfo, supported_input) == 104);
     assert!(std::mem::offset_of!(DeviceInfo, input_report_info) == 160);
     assert!(std::mem::offset_of!(AxisInfo, label) == 4);
 };

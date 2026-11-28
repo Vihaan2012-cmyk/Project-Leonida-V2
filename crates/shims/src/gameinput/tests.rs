@@ -374,6 +374,28 @@ fn gamepad_reading_carries_buttons_sticks_and_ui_state() {
 }
 
 #[test]
+fn the_title_finds_a_gamepad_by_the_byte_it_reads_at_offset_0x6a_of_the_device_info() {
+    let (hub, _) = hub_with(InputConfig::default());
+    let gi = Gi::new(&hub);
+    let bytes_of = |d: usize| {
+        let info = hub.device_info(d).unwrap().cast::<u8>();
+        // SAFETY: the info block is 320 bytes and lives for the process.
+        unsafe { *info.add(0x6a) }
+    };
+    assert_eq!(bytes_of(super::hub::VIRTUAL_PAD) & 4, 4);
+    assert_eq!(bytes_of(super::hub::KEYBOARD) & 4, 0);
+    assert_eq!(bytes_of(super::hub::MOUSE) & 4, 0);
+    let (_, r) = gi.current(kind::GAMEPAD, std::ptr::null_mut());
+    let info = r.device().info();
+    let raw = info as *const DeviceInfo as *const u8;
+    // SAFETY: the info block is 320 bytes.
+    let supported = unsafe { raw.add(0x68).cast::<u32>().read_unaligned() };
+    assert_eq!(supported & kind::GAMEPAD, kind::GAMEPAD);
+    assert_eq!(info.device_id[..16], info.device_root_id[..16]);
+    assert_ne!(info.device_id, [0; 32]);
+}
+
+#[test]
 fn reading_names_its_device_and_the_device_describes_itself() {
     let (hub, _) = hub_with(no_virtual());
     let gi = Gi::new(&hub);

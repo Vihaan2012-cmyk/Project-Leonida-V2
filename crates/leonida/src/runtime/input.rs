@@ -289,4 +289,25 @@ up = \"jump\"
         }
         assert_eq!(held(&hub), 0);
     }
+
+    #[test]
+    fn a_released_hold_is_a_buttons_change_the_title_uses_to_assign_the_pad() {
+        use shims::gameinput::abi::kind;
+        use shims::gameinput::{Hub, InputConfig};
+        let hub = Hub::new(InputConfig::default());
+        let device = Some(shims::gameinput::hub::VIRTUAL_PAD);
+        for event in accept_events(true) {
+            hub.input(event);
+        }
+        for event in accept_events(false) {
+            hub.input(event);
+        }
+        let current = hub.current_reading(kind::GAMEPAD, device).unwrap();
+        let previous = hub
+            .previous_reading(&current, kind::GAMEPAD, device)
+            .unwrap();
+        assert_eq!(current.pad.buttons, 0);
+        assert_eq!(previous.pad.buttons, buttons::A);
+        assert!(current.timestamp > previous.timestamp);
+    }
 }
