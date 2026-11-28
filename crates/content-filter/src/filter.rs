@@ -16,6 +16,7 @@
 //! 4. Catalogue rewriting (`crate::vfs_link`): the game never asks for the blocked drawable at all. Independent of 1 and 2.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use sha2::{Digest, Sha256};
@@ -112,10 +113,45 @@ impl State {
     }
 }
 
+/// What the filter has hidden so far, for the boot notes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FilterStats {
+    /// Resources the loader named that were on the blocklist.
+    pub by_tag: u64,
+    /// Payloads matched by their content when the game uploaded or copied them.
+    pub by_upload: u64,
+    /// Placed resources matched by the memory they held at first use.
+    pub by_memory: u64,
+    /// Draws skipped because they read a hidden buffer.
+    pub draws_skipped: u64,
+    /// Texture binds answered with the neutral texture.
+    pub textures_neutralised: u64,
+}
+
+impl FilterStats {
+    pub fn matched(&self) -> u64 {
+        self.by_tag + self.by_upload + self.by_memory
+    }
+}
+
+#[derive(Default)]
+struct Counters {
+    by_tag: AtomicU64,
+    by_upload: AtomicU64,
+    by_memory: AtomicU64,
+    draws_skipped: AtomicU64,
+    textures_neutralised: AtomicU64,
+}
+
+/// Resources are allocated in multiples of this, so a blocked payload that fills all but less than this of a
+/// resource is the whole resource.
+const ALLOCATION_SLACK: u64 = 64 * 1024;
+
 pub struct ContentFilter {
     active: bool,
     index: BlockIndex,
     state: Mutex<State>,
+    counters: Counters,
 }
 
 fn verdict_of(entry: &BlockEntry) -> Verdict {
@@ -137,6 +173,7 @@ impl ContentFilter {
             active: false,
             index: BlockIndex::default(),
             state: Mutex::default(),
+            counters: Counters::default(),
         }
     }
 
@@ -148,7 +185,30 @@ impl ContentFilter {
             active: true,
             index: blocklist.index(),
             state: Mutex::default(),
+            counters: Counters::default(),
         }
+    }
+
+    pub fn stats(&self) -> FilterStats {
+        let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        FilterStats {
+            by_tag: load(&self.counters.by_tag),
+            by_upload: load(&self.counters.by_upload),
+            by_memory: load(&self.counters.by_memory),
+            draws_skipped: load(&self.counters.draws_skipped),
+            textures_neutralised: load(&self.counters.textures_neutralised),
+        }
+    }
+
+    /// How many blocklist entries the filter works from.
+    pub fn entries(&self) -> usize {
+        self.index.len()
+    }
+
+    /// Whether the running game can ever match anything: the filter sees no names, only the bytes it is handed,
+    /// so a blocklist without content hashes hides nothing.
+    pub fn can_match(&self) -> bool {
+        self.active && self.index.has_content()
     }
 
     pub fn is_active(&self) -> bool {
@@ -170,6 +230,9 @@ impl ContentFilter {
                 ResourceTag::NameHash32(hash) => self.index.by_name_hash(hash),
             })
             .map_or(Verdict::Allow, verdict_of);
+        if verdict != Verdict::Allow {
+            self.counters.by_tag.fetch_add(1, Ordering::Relaxed);
+        }
         let mut state = self.lock();
         let mut tracked = Tracked {
             desc,
@@ -233,6 +296,7 @@ impl ContentFilter {
         let Some((from, length, verdict)) = found else {
             return Verdict::Allow;
         };
+        self.counters.by_upload.fetch_add(1, Ordering::Relaxed);
         if from == 0 && length == tracked.desc.size {
             tracked.verdict = verdict;
         }
@@ -288,9 +352,14 @@ impl ContentFilter {
         let Some((length, verdict)) = found else {
             return Verdict::Allow;
         };
-        tracked.verdict = verdict;
+        self.counters.by_memory.fetch_add(1, Ordering::Relaxed);
+        let whole = size.saturating_sub(length) < ALLOCATION_SLACK;
+        if whole {
+            tracked.verdict = verdict;
+        }
         if let Some(base) = base {
-            state.insert_range(id, base, length.max(size), verdict);
+            let covered = if whole { size.max(length) } else { length };
+            state.insert_range(id, base, covered, verdict);
         }
         verdict
     }
@@ -343,7 +412,13 @@ impl ContentFilter {
 
     /// A texture is bound for a draw, through a descriptor holding `address`.
     pub fn on_bind_texture(&self, address: u64) -> Verdict {
-        self.address_verdict(address)
+        let verdict = self.address_verdict(address);
+        if verdict == Verdict::NeutralTexture {
+            self.counters
+                .textures_neutralised
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        verdict
     }
 
     /// A draw is about to be recorded with these vertex, index and mesh buffer addresses. A draw reading any hidden
@@ -353,6 +428,7 @@ impl ContentFilter {
             .iter()
             .any(|address| self.address_verdict(*address) == Verdict::Hide)
         {
+            self.counters.draws_skipped.fetch_add(1, Ordering::Relaxed);
             DrawDecision::Skip
         } else {
             DrawDecision::Draw
@@ -623,6 +699,118 @@ mod tests {
         );
         filter.on_create(buffer(23, 16, 0x60_0100), Some(ResourceTag::Key64(key)));
         assert_eq!(filter.on_draw(&[0x60_8000]), DrawDecision::Skip);
+    }
+
+    #[test]
+    fn a_blocked_payload_at_the_start_of_a_pooled_buffer_hides_only_its_own_range() {
+        let filter = filter();
+        let size = 8 << 20;
+        filter.on_create(buffer(40, size, 0x100_0000), None);
+        let mut memory = vec![0u8; size as usize];
+        memory[..PAGE.len()].copy_from_slice(PAGE);
+        assert_eq!(
+            filter.on_first_use(ResourceId(40), || Some(memory.as_slice())),
+            Verdict::Hide
+        );
+        assert_eq!(filter.resource_verdict(ResourceId(40)), Verdict::Allow);
+        assert_eq!(filter.on_draw(&[0x100_0000 + 10]), DrawDecision::Skip);
+        assert_eq!(
+            filter.on_draw(&[0x100_0000 + (1 << 20)]),
+            DrawDecision::Draw
+        );
+        assert_eq!(filter.on_draw(&[0x100_0000 + size - 1]), DrawDecision::Draw);
+    }
+
+    #[test]
+    fn a_blocked_payload_filling_its_allocation_hides_the_whole_resource() {
+        let filter = filter();
+        let size = PAGE.len() as u64 + 4096;
+        filter.on_create(buffer(41, size, 0x200_0000), None);
+        let mut memory = vec![0u8; size as usize];
+        memory[..PAGE.len()].copy_from_slice(PAGE);
+        filter.on_first_use(ResourceId(41), || Some(memory.as_slice()));
+        assert_eq!(filter.resource_verdict(ResourceId(41)), Verdict::Hide);
+        assert_eq!(filter.on_draw(&[0x200_0000 + size - 1]), DrawDecision::Skip);
+    }
+
+    #[test]
+    fn same_length_but_different_bytes_is_never_matched() {
+        let filter = filter();
+        let mut other = PAGE.to_vec();
+        other[7] ^= 1;
+        filter.on_create(buffer(42, PAGE.len() as u64, 0x300_0000), None);
+        assert_eq!(filter.on_upload(ResourceId(42), 0, &other), Verdict::Allow);
+        assert_eq!(
+            filter.on_first_use(ResourceId(42), || Some(other.as_slice())),
+            Verdict::Allow
+        );
+        assert_eq!(filter.on_draw(&[0x300_0000]), DrawDecision::Draw);
+    }
+
+    #[test]
+    fn a_copy_of_a_blocked_payload_into_another_resource_is_hidden_too() {
+        let filter = filter();
+        filter.on_create(buffer(43, 1 << 16, 0x400_0000), None);
+        filter.on_create(buffer(44, 1 << 16, 0x410_0000), None);
+        assert_eq!(filter.on_upload(ResourceId(43), 0, PAGE), Verdict::Hide);
+        assert_eq!(filter.on_upload(ResourceId(44), 512, PAGE), Verdict::Hide);
+        assert_eq!(filter.on_draw(&[0x410_0000 + 512]), DrawDecision::Skip);
+        assert_eq!(filter.on_draw(&[0x410_0000 + 511]), DrawDecision::Draw);
+    }
+
+    #[test]
+    fn resources_that_only_the_gpu_writes_are_never_matched() {
+        let filter = filter();
+        filter.on_create(buffer(45, 1 << 16, 0x500_0000), None);
+        assert_eq!(filter.on_first_use(ResourceId(45), || None), Verdict::Allow);
+        assert_eq!(filter.on_draw(&[0x500_0000]), DrawDecision::Draw);
+    }
+
+    #[test]
+    fn the_stats_count_what_was_hidden() {
+        let filter = filter();
+        let key = name_keys("bodygenitalsgen_fr1_008_regular_ws00_full").1[0];
+        filter.on_create(buffer(50, 4096, 0x1000), Some(ResourceTag::Key64(key)));
+        filter.on_create(buffer(51, PAGE.len() as u64, 0x8000), None);
+        filter.on_upload(ResourceId(51), 0, PAGE);
+        filter.on_create(buffer(52, 8192, 0x20_0000), None);
+        let mut memory = vec![0u8; 8192];
+        memory[..PAGE.len()].copy_from_slice(PAGE);
+        filter.on_first_use(ResourceId(52), || Some(memory.as_slice()));
+        filter.on_draw(&[0x1000]);
+        filter.on_draw(&[0x9_0000]);
+        let desc = ResourceDesc {
+            id: ResourceId(53),
+            kind: GpuKind::Texture,
+            size: 1 << 16,
+            gpu_address: Some(0x40_0000),
+        };
+        filter.on_create(desc, Some(ResourceTag::Key64(0x5B68_29CF_EC0F_41A1)));
+        filter.on_bind_texture(0x40_0000);
+        assert_eq!(
+            filter.stats(),
+            FilterStats {
+                by_tag: 2,
+                by_upload: 1,
+                by_memory: 1,
+                draws_skipped: 1,
+                textures_neutralised: 1
+            }
+        );
+        assert_eq!(filter.stats().matched(), 4);
+    }
+
+    #[test]
+    fn a_blocklist_with_only_names_cannot_match_anything_at_run_time() {
+        let mut list = Blocklist::new("1.0.2.1");
+        list.entries.push(drawable_entry(
+            "bodygenitalsgen_fr1_008_regular_ws00_full",
+            Category::Genitals,
+            Replacement::Hide,
+        ));
+        let filter = ContentFilter::new(ContentSettings::default(), &list);
+        assert!(filter.is_active() && !filter.can_match());
+        assert!(ContentFilter::new(ContentSettings::default(), &blocklist()).can_match());
     }
 
     #[test]

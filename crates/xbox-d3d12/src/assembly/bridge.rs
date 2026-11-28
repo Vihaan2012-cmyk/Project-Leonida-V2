@@ -102,6 +102,10 @@ struct State {
     compute_root: Option<Arc<RootSignature>>,
     vertex: Vec<Option<VertexBufferView>>,
     index: Option<IndexBufferView>,
+    /// Buffers bound as root shader resource views, by root parameter, for the graphics and compute bind points:
+    /// shaders that fetch their own vertices read them.
+    graphics_views: Vec<(u32, u64)>,
+    compute_views: Vec<(u32, u64)>,
     /// The topology and first viewport last set, for `draw_trace`.
     topology: Option<u32>,
     viewport: Option<Viewport>,
@@ -288,7 +292,7 @@ fn convert_into(
                 }
             }
             C::Dispatch { x, y, z, .. } => {
-                if pipeline_ready(state, out, true, r) {
+                if !skipped_dispatch(state, r) && pipeline_ready(state, out, true, r) {
                     out.commands.push(Command::Dispatch([*x, *y, *z]));
                 }
             }
@@ -380,8 +384,10 @@ fn convert_into(
                 };
                 if *compute {
                     state.compute_root = Some(root.clone());
+                    state.compute_views.clear();
                 } else {
                     state.graphics_root = Some(root.clone());
+                    state.graphics_views.clear();
                 }
                 out.commands.push(Command::SetRootSignature {
                     bind: bind(*compute),
@@ -428,6 +434,15 @@ fn convert_into(
                     && let Some(b) = r.buffer_containing(*address)
                 {
                     out.writes.push((b.address, b.size));
+                }
+                if *view == RootView::ShaderResource {
+                    let views = if *compute {
+                        &mut state.compute_views
+                    } else {
+                        &mut state.graphics_views
+                    };
+                    views.retain(|(param, _)| param != index);
+                    views.push((*index, *address));
                 }
                 out.commands.push(Command::SetRootView {
                     bind: bind(*compute),
@@ -547,7 +562,11 @@ fn convert_into(
                     .and_then(|c| r.buffer(c))
                     .map(|c| c.address + count_offset);
                 let compute = kind == IndirectKind::Dispatch;
-                if !compute && skipped(state, r) {
+                if if compute {
+                    skipped_dispatch(state, r)
+                } else {
+                    skipped(state, r)
+                } {
                     continue;
                 }
                 if !pipeline_ready(state, out, compute, r) {
@@ -745,6 +764,16 @@ fn skipped(state: &State, r: &dyn Resolver) -> bool {
     if let Some(index) = state.index {
         addresses.push(index.va);
     }
+    addresses.extend(state.graphics_views.iter().map(|(_, va)| *va));
+    r.skip_draw(&addresses)
+}
+
+/// Whether the dispatch about to be recorded reads a buffer the content filter hides through a root view.
+fn skipped_dispatch(state: &State, r: &dyn Resolver) -> bool {
+    if !r.filters_draws() || state.compute_views.is_empty() {
+        return false;
+    }
+    let addresses: SmallVec<[u64; 8]> = state.compute_views.iter().map(|(_, va)| *va).collect();
     r.skip_draw(&addresses)
 }
 

@@ -107,7 +107,7 @@ pub fn classify(name: &str) -> NameInfo {
     let has = |prefix: &str| tokens.iter().any(|token| token.starts_with(prefix));
     let class = if has("bodygenitals") {
         NameClass::Blocked(Category::Genitals)
-    } else if has("bodynipples") {
+    } else if has("bodynipples") && gender != Some(Gender::Male) {
         NameClass::Blocked(Category::Nipples)
     } else if has("bodylowergen")
         || has("bodyuppergen")
@@ -236,6 +236,46 @@ mod tests {
             NameClass::Blocked(Category::Mannequin)
         );
         assert_eq!(class("gmt_mannequin_m_01a.#dr"), NameClass::Other);
+    }
+
+    #[test]
+    fn a_male_chest_patch_is_not_nudity_but_a_female_or_unrigged_one_is() {
+        assert_eq!(
+            class("bodynipplesgen_mr1_000_regular_ws00_full.#dr"),
+            NameClass::Other
+        );
+        assert_eq!(
+            class("bodynipplesgen_fr1_000_regular_ws00_full.#dr"),
+            NameClass::Blocked(Category::Nipples)
+        );
+        assert_eq!(
+            class("bodynipplesgen_fsk1_000_regular_ws00_full.#dr"),
+            NameClass::Blocked(Category::Nipples)
+        );
+        assert_eq!(
+            class("bodynipplesgen_000_regular.#dr"),
+            NameClass::Blocked(Category::Nipples)
+        );
+    }
+
+    #[test]
+    fn every_bare_upper_body_rule_by_gender_and_prefix() {
+        for (name, blocked) in [
+            ("bodyuppergen_fr1_000_m_full", true),
+            ("sc_x_bodyuppergen_fr1_000_m_full", true),
+            ("sc_x_bodyuppergen_000_m_full", true),
+            ("bodyuppergen_000_m_full", false),
+            ("bodyuppergen_mr1_000_m_full", false),
+            ("cs_x_bodyuppergen_000_m_full", false),
+            ("sc_x_bodyuppergen_mr1_000_m_full", false),
+            ("sc_x_bodyuppergen_mb1_000_m_full", false),
+        ] {
+            assert_eq!(
+                matches!(class(name), NameClass::Blocked(Category::BareBody)),
+                blocked,
+                "{name}"
+            );
+        }
     }
 
     #[test]

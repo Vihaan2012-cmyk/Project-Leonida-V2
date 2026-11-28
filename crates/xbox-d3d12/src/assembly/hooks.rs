@@ -3,9 +3,9 @@
 //! depends on neither the shims nor the runtime.
 
 use std::ops::Deref;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
-use content_filter::ContentFilter;
+use content_filter::{ContentFilter, FilterStats};
 use winit::event::{ElementState, MouseButton as WinitButton, MouseScrollDelta, WindowEvent};
 use winit::keyboard::PhysicalKey;
 
@@ -180,6 +180,48 @@ pub fn content_filter() -> Option<FilterHandle> {
         Some(f) if f.is_active() => Some(FilterHandle::Set(f)),
         Some(_) => None,
         None => content_filter::global::active().map(FilterHandle::Global),
+    }
+}
+
+/// Notes the filter's totals: the first call says the filter is on, and the totals are noted again each time a
+/// resource is matched and each time the skipped draws or replaced textures reach a power of two.
+pub fn note_content_filter(filter: &ContentFilter) {
+    type Key = (u64, Option<u32>, Option<u32>);
+    static LAST: Mutex<Option<Key>> = Mutex::new(None);
+    let now = filter.stats();
+    let key = (
+        now.matched(),
+        now.draws_skipped.checked_ilog2(),
+        now.textures_neutralised.checked_ilog2(),
+    );
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let first = last.is_none();
+    if *last == Some(key) {
+        return;
+    }
+    *last = Some(key);
+    drop(last);
+    if first {
+        crate::com::note(format!(
+            "content filter: on, {} blocklist entries, {}",
+            filter.entries(),
+            if filter.can_match() {
+                "content hashes loaded"
+            } else {
+                "NO content hashes, so nothing can be recognised"
+            }
+        ));
+    }
+    if now != FilterStats::default() {
+        crate::com::note(format!(
+            "content filter hid: {} resources matched ({} by tag, {} by upload, {} by memory at first use), {} draws skipped, {} texture binds replaced by the neutral texture",
+            now.matched(),
+            now.by_tag,
+            now.by_upload,
+            now.by_memory,
+            now.draws_skipped,
+            now.textures_neutralised
+        ));
     }
 }
 
