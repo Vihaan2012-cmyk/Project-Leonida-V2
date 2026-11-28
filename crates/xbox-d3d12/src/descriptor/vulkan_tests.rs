@@ -208,7 +208,10 @@ fn a_depth_stencil_texture_is_sampled_through_its_planes() {
     assert_eq!(depth.kind, Kind::DepthPlane);
     let small = view_format(fmt(dxgi::D16_UNORM_S8_UINT), 5).unwrap();
     assert_eq!(small.kind, Kind::StencilPlane);
-    assert_eq!(view_format(fmt(dxgi::D32_FLOAT), 22).unwrap().dxgi, dxgi::D32_FLOAT);
+    assert_eq!(
+        view_format(fmt(dxgi::D32_FLOAT), 22).unwrap().dxgi,
+        dxgi::D32_FLOAT
+    );
     assert!(view_format(fmt(dxgi::R32G8X24_TYPELESS), 56).is_none());
     assert_eq!(from_gfx10(5).unwrap().kind, Kind::Color);
 }

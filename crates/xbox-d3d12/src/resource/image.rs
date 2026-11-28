@@ -182,9 +182,19 @@ impl GpuImage {
     }
 
     pub fn create(h: &Handles, desc: &ResourceDesc) -> Result<GpuImage, ImageError> {
+        Self::create_with(h, desc, vk::ImageUsageFlags::empty())
+    }
+
+    /// `create`, with uses beyond those the description asks for (each dropped where the format lacks it), which
+    /// change nothing else about the image: its memory is budgeted as the description's.
+    pub fn create_with(
+        h: &Handles,
+        desc: &ResourceDesc,
+        extra: vk::ImageUsageFlags,
+    ) -> Result<GpuImage, ImageError> {
         desc.validate()?;
         let info = desc.format_info()?;
-        let usage = usage_for(desc, info);
+        let usage = usage_for(desc, info) | extra;
         let format = storage_format(h, info, usage);
         let layers = desc.array_size();
         let (ty, extent) = match desc.dimension {

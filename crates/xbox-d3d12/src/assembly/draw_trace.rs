@@ -66,6 +66,26 @@ pub(crate) fn user_data(key: &[u8; 32], sgprs: &[u32; 32]) {
                         image.resource_mips,
                         image.layer_count
                     ));
+                } else if slot > 0 {
+                    let base = u64::from(words[0]) | (u64::from(words[1] & 0xFFFF) << 32);
+                    let records = words[2];
+                    if base >= 0x1000 && records > 0 {
+                        let count = (records as usize / 4).clamp(1, 40);
+                        let floats = if crate::resource::host::backed(base, count as u64 * 4, false)
+                        {
+                            read_words(base, count)
+                                .iter()
+                                .map(|w| format!("{}", f32::from_bits(*w)))
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        } else {
+                            "(not host memory)".to_string()
+                        };
+                        text.push_str(&format!(
+                            "; s{index}+{:#x} -> buffer {base:#x} records {records}: {floats}",
+                            slot * 32
+                        ));
+                    }
                 }
             }
         }
@@ -89,6 +109,43 @@ pub(crate) fn user_data(key: &[u8; 32], sgprs: &[u32; 32]) {
         ));
     }
     crate::com::note_once(text);
+}
+
+/// Notes, once for each address, what a render target or depth view of `image` draws into.
+pub(crate) fn target(
+    image: &crate::descriptor::gfx10::Image,
+    resource: Option<&crate::resource::Resource>,
+) {
+    static NOTED: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
+    if !NOTED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashSet::new)
+        .insert(image.address)
+    {
+        return;
+    }
+    let what = match resource {
+        Some(r) => format!(
+            "{:?} {:?} {}x{} format {} flags {:#x} at address {:#x}, memory {:#x}, image {}",
+            r.id,
+            r.origin,
+            r.desc.width,
+            r.desc.height,
+            r.desc.format,
+            r.desc.flags,
+            r.address,
+            r.memory,
+            r.image
+                .as_ref()
+                .map_or(0, |i| ash::vk::Handle::as_raw(i.image))
+        ),
+        None => "nothing".to_string(),
+    };
+    crate::com::note(format!(
+        "target view of {:#x} ({}x{} format {}) draws into {what}",
+        image.address, image.width, image.height, image.format
+    ));
 }
 
 fn read_words(address: u64, count: usize) -> Vec<u32> {

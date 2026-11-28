@@ -1,11 +1,13 @@
 //! Resources: committed, placed at a game address, reserved; their GPU addresses and console layouts.
 
 pub mod desc;
+pub mod dump;
 pub mod host;
 pub mod image;
 pub mod layout;
 pub mod shared;
 pub mod store;
+pub mod texel_watch;
 pub mod tiling;
 pub mod va;
 

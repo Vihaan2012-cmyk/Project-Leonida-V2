@@ -174,6 +174,16 @@ impl Resources {
         self.space().handles().clone()
     }
 
+    /// The handles images are read back through (`dump`).
+    pub(super) fn handles_for_dump(&self) -> Handles {
+        self.handles()
+    }
+
+    /// Every resource with an image.
+    pub(super) fn textures(&self) -> impl Iterator<Item = &Resource> {
+        self.items.values().filter(|r| r.image.is_some())
+    }
+
     pub fn shared_space(&self) -> &Arc<Mutex<AddressSpace>> {
         &self.space
     }
@@ -366,7 +376,14 @@ impl Resources {
         let image = match self.placed_image_of(va, desc) {
             Some(image) => image,
             None => {
-                let image = GpuImage::create(&self.handles(), desc)?;
+                if let Some(other) = self
+                    .items
+                    .values()
+                    .find(|r| r.origin == Origin::Placed && r.memory == va && r.image.is_some())
+                {
+                    note_separate_alias(va, &other.desc, desc);
+                }
+                let image = GpuImage::create_with(&self.handles(), desc, target_use(desc))?;
                 self.images.note_made();
                 image
             }
@@ -445,7 +462,10 @@ impl Resources {
         let image = self
             .items
             .values()
-            .filter(|r| r.origin == Origin::Placed && r.memory == va && r.desc == *desc)
+            .filter(|r| r.origin == Origin::Placed && r.memory == va)
+            .filter(|r| {
+                r.desc == *desc || r.image.as_ref().is_some_and(|i| aliases(&r.desc, i, desc))
+            })
             .filter_map(|r| r.image.as_ref())
             .min_by_key(|i| i.image.as_raw())?
             .alias();
@@ -681,6 +701,7 @@ impl Resources {
                 image.upload(&handles, mip, slice, &rows)?;
             }
         }
+        super::texel_watch::read(r.memory, r.size);
         if sampled {
             self.space().mark_cold(r.memory, r.size);
             self.detiled
@@ -892,6 +913,72 @@ impl Resources {
             }
         }
         Ok(())
+    }
+}
+
+/// A placed colour texture takes render target use when its format allows it, so a render target the title
+/// places later over the same memory with another format of the class can share its image (`aliases`): the title
+/// renders a movie into a UNORM target and samples the same memory as an sRGB texture placed first.
+fn target_use(desc: &ResourceDesc) -> ash::vk::ImageUsageFlags {
+    if desc
+        .format_info()
+        .is_ok_and(|f| f.kind == Kind::Color && !f.compressed())
+    {
+        ash::vk::ImageUsageFlags::COLOR_ATTACHMENT
+    } else {
+        ash::vk::ImageUsageFlags::empty()
+    }
+}
+
+/// Whether a texture described by `new` can be the image `image` of a texture described by `old` placed at the
+/// same memory: the same texels in the same layout, read through another format of the same size, and the
+/// image made with the uses `new` needs.
+fn aliases(old: &ResourceDesc, image: &GpuImage, new: &ResourceDesc) -> bool {
+    let (Ok(a), Ok(b)) = (old.format_info(), new.format_info()) else {
+        return false;
+    };
+    let needs = |flag: u32, usage: ash::vk::ImageUsageFlags| {
+        !new.has_flag(flag) || image.usage.contains(usage)
+    };
+    old.dimension == new.dimension
+        && old.width == new.width
+        && old.height == new.height
+        && old.depth_or_array_size == new.depth_or_array_size
+        && old.mip_levels == new.mip_levels
+        && old.sample_count == new.sample_count
+        && old.storage() == new.storage()
+        && a.kind == Kind::Color
+        && b.kind == Kind::Color
+        && (a.block, a.bytes) == (b.block, b.bytes)
+        && (a.vulkan == b.vulkan || image.mutable_format)
+        && needs(
+            super::desc::ALLOW_RENDER_TARGET,
+            ash::vk::ImageUsageFlags::COLOR_ATTACHMENT,
+        )
+        && needs(
+            super::desc::ALLOW_UNORDERED_ACCESS,
+            ash::vk::ImageUsageFlags::STORAGE,
+        )
+}
+
+/// Notes (a few times) a texture placed over memory another texture is placed at whose image it cannot share:
+/// what one renders, the other does not show.
+fn note_separate_alias(va: u64, old: &ResourceDesc, new: &ResourceDesc) {
+    static NOTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if NOTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+        crate::com::note(format!(
+            "a texture placed at {va:#x} ({}x{} format {} flags {:#x} layout {:?}) gets its own image beside the one placed there before ({}x{} format {} flags {:#x} layout {:?})",
+            new.width,
+            new.height,
+            new.format,
+            new.flags,
+            new.layout,
+            old.width,
+            old.height,
+            old.format,
+            old.flags,
+            old.layout
+        ));
     }
 }
 

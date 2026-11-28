@@ -122,7 +122,11 @@ impl Context<'_> {
         // SAFETY: a CPU descriptor handle of a heap this layer made is 32 readable bytes.
         let words = unsafe { descriptor::read_slot(handle) };
         let image = gfx10::decode_image(&words)?;
-        let (resource, info) = self.resources.view_for(&image)?;
+        let found = self.resources.view_for(&image);
+        if super::draw_trace::enabled() {
+            super::draw_trace::target(&image, found.as_ref().map(|(r, _)| *r));
+        }
+        let (resource, info) = found?;
         let gpu = resource.image.as_ref()?;
         let info = ViewInfo { mips: 1, ..info };
         let aspect = if depth {
@@ -823,6 +827,7 @@ impl Assembly {
         submission.wait(fence)?;
         let gpu = lap(&mut mark);
         drop(space);
+        crate::resource::dump::maybe(&resources);
         drop(resources);
         for note in report {
             com::note_once(note);
@@ -854,6 +859,7 @@ impl Assembly {
         if due {
             exec.timings_noted = Some(Instant::now());
             com::note_once(format!("submissions: {}", exec.timings.take().summary()));
+            crate::resource::texel_watch::report();
         }
         Ok(())
     }

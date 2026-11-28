@@ -29,22 +29,27 @@ struct TableBuffer {
     capacity: u64,
 }
 
-/// `LEONIDA_WATCH_ADDRESS=<hex>[,<hex>...]`: notes what descriptors of these texture addresses are bound to.
-fn watched(address: u64) -> bool {
-    static WATCHED: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
-    WATCHED
-        .get_or_init(|| {
-            std::env::var("LEONIDA_WATCH_ADDRESS")
-                .map(|v| {
-                    v.split(',')
-                        .filter_map(|a| {
-                            u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok()
-                        })
-                        .collect()
-                })
-                .unwrap_or_default()
-        })
-        .contains(&address)
+/// `LEONIDA_WATCH_ADDRESS=<hex>[,<hex>...]` and `LEONIDA_WATCH_SIZE=<w>x<h>[,...]`: notes what descriptors of
+/// these texture addresses, or of images this size, are bound to (addresses move from boot to boot; sizes do
+/// not).
+fn watched(image: &crate::descriptor::gfx10::Image) -> bool {
+    static WATCHED: std::sync::OnceLock<(Vec<u64>, Vec<(u32, u32)>)> = std::sync::OnceLock::new();
+    let (addresses, sizes) = WATCHED.get_or_init(|| {
+        let list = |name: &str| std::env::var(name).unwrap_or_default();
+        let addresses = list("LEONIDA_WATCH_ADDRESS")
+            .split(',')
+            .filter_map(|a| u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok())
+            .collect();
+        let sizes = list("LEONIDA_WATCH_SIZE")
+            .split(',')
+            .filter_map(|s| {
+                let (w, h) = s.trim().split_once('x')?;
+                Some((w.parse().ok()?, h.parse().ok()?))
+            })
+            .collect();
+        (addresses, sizes)
+    });
+    addresses.contains(&image.address) || sizes.contains(&(image.width, image.height))
 }
 
 /// Notes the first few image descriptors that name nothing this layer can bind, and why.
@@ -53,7 +58,7 @@ fn note_unresolved(resources: &Resources, entry: &TextureEntry) {
     let image = &entry.image;
     {
         let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
-        if noted.len() >= 24 || noted.contains(&image.address) {
+        if (noted.len() >= 24 && !watched(image)) || noted.contains(&image.address) {
             return;
         }
         noted.push(image.address);
@@ -400,12 +405,12 @@ impl Bindless {
                 retry.push(index);
                 continue;
             };
-            if watched(entry.image.address) {
+            if watched(&entry.image) {
                 let pieces = resources
                     .space()
                     .host_pieces(resource.memory, resource.size);
                 com::note(format!(
-                    "LEONIDA_WATCH_ADDRESS: a descriptor of {:#x} is bound to {:?} {:?} {}x{} format {} at address {:#x}, memory {:#x}+{:#x}, host backed {}, bound in {} piece(s) from {:?}",
+                    "LEONIDA_WATCH_ADDRESS: a descriptor of {:#x} is bound to {:?} {:?} {}x{} format {} at address {:#x}, memory {:#x}+{:#x}, image {}, host backed {}, bound in {} piece(s) from {:?}",
                     entry.image.address,
                     resource.id,
                     resource.origin,
@@ -415,6 +420,10 @@ impl Bindless {
                     resource.address,
                     resource.memory,
                     resource.size,
+                    resource
+                        .image
+                        .as_ref()
+                        .map_or(0, |i| vk::Handle::as_raw(i.image)),
                     crate::resource::host::backed(resource.memory, resource.size, false),
                     pieces.len(),
                     pieces.first().map(|p| (
