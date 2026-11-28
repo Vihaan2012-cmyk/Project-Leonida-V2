@@ -54,7 +54,7 @@ ID3D12Device 62 CreateComputePipelineStateX measured
 ID3D12Device 67 CreateComputePipelineStateFromNativeCodeX measured
 ID3D12Device 70 CreateShaderResourceViewX measured (called as (resource desc, view desc, handle) with the GPU address in the view description's word at 0x28; six sites)
 ID3D12Device 71 CreateUnorderedAccessViewX measured (as slot 70; two sites)
-ID3D12Device 74 RegisterVirtualRangeX measured (called as (address, pages, &out) before the queue's MapTilesX; the out word is never read)
+ID3D12Device 74 RegisterVirtualRangeX measured (called as (address, pages, &out) before the queue's MapTilesX; the address is the pool base MapTilesX is later given; the out word is never read)
 ID3D12Device 73 CreateCommandListX measured
 ID3D12Device 76 CreateCommittedResourceX measured
 ID3D12Device 86 CreatePipelineStateStreamX measured
@@ -96,7 +96,7 @@ ID3D12CommandQueue 19 GetClockCalibration inferred (follows GetTimestampFrequenc
 ID3D12CommandQueue 20 GetDesc inferred (follows GetClockCalibration)
 ID3D12CommandQueue 23 SuspendX measured (called as (0), one function calls it and ResumeX)
 ID3D12CommandQueue 24 ResumeX measured (called as ())
-ID3D12CommandQueue 31 MapTilesX measured (called as (count, ranges, handle, dword, 0) after XMemMapPhysicalPagesScatter; meaning unknown)
+ID3D12CommandQueue 31 MapTilesX measured (called as (count, regions, pool, pool_tiles, 0) after XMemMapPhysicalPagesScatter; regions are 0x18-byte records of GPU address, entry count and entry pointer, entries are (kind 1 map or 2 null, pool tile, count); see tilex.rs)
 ID3D12CommandQueue 32 PresentX measured (planeCount, planes, params; two sites)
 ID3D12CommandQueue 35 ExecuteCommandListsX measured (count, lists, token from WaitFrameEventX, flags 3 or 0; the only way the executable submits)
 ID3D12CommandAllocator 0 QueryInterface pc

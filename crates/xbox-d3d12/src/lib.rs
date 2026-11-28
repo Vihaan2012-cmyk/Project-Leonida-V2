@@ -20,6 +20,7 @@ pub mod resource;
 pub mod root;
 pub mod stream;
 mod thunks;
+pub mod tilex;
 
 pub use device::{Integration, create_device};
 

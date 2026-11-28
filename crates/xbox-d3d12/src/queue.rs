@@ -136,7 +136,7 @@ pub struct QueueInfo {
     pub node_mask: u32,
 }
 
-/// A `UpdateTileMappings` or `CopyTileMappings` call, copied.
+/// A `UpdateTileMappings`, `CopyTileMappings` or console `MapTilesX` call, copied.
 #[derive(Debug)]
 pub enum TileCall {
     Update {
@@ -157,6 +157,8 @@ pub enum TileCall {
         size: [u32; 4],
         flags: u32,
     },
+    /// Console queue slot 31: pool tiles shown at GPU addresses.
+    MapX(crate::tilex::TileMapX),
 }
 
 /// What replays a queue's lists: the execute step's `Executor` over the renderer.
@@ -478,19 +480,27 @@ unsafe extern "win64" fn q_execute_command_lists_x(
     S_OK
 }
 
-/// Console slot 31: `(count, ranges, handle, dword, 0)`, called right after `XMemMapPhysicalPagesScatter`. What it
-/// does is not measured, so it succeeds and says so once.
+/// Console slot 31, `(count, regions, pool, pool_tiles, 0)`, called right after `XMemMapPhysicalPagesScatter`: it
+/// shows tiles of the title's pool at GPU addresses (`tilex` has the layout). The arrays are the caller's, so they
+/// are copied here and applied in queue order.
+///
+/// # Safety
+/// The arrays are as `TileMapX::read` requires.
 unsafe extern "win64" fn q_map_tiles_x(
-    _this: *mut c_void,
+    this: *mut c_void,
     count: u32,
-    _ranges: *const c_void,
-    _handle: *const c_void,
-    _value: u32,
+    regions: *const c_void,
+    pool: u64,
+    pool_tiles: u32,
     _zero: u32,
 ) -> u32 {
-    com::note_once(format!(
-        "ID3D12CommandQueue slot 31 (tile mapping, {count} ranges): meaning not measured, ignored"
-    ));
+    // SAFETY: a queue of this layer; the arrays are laid out as the title's call does.
+    unsafe {
+        let map = crate::tilex::TileMapX::read(count, regions, pool, pool_tiles);
+        if !map.regions.is_empty() {
+            state::<Queue>(this).send(Op::Tiles(Box::new(TileCall::MapX(map))));
+        }
+    }
     S_OK
 }
 

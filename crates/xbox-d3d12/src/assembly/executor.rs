@@ -58,6 +58,17 @@ impl Executor for AssemblyExecutor {
 
     fn tile_mappings(&self, _queue: &QueueInfo, call: TileCall) {
         let what = match call {
+            TileCall::MapX(map) => {
+                let problems = {
+                    let resources = self.asm.resources();
+                    let mut space = resources.space();
+                    crate::tilex::apply_to_space(&map, &mut space)
+                };
+                for problem in problems.iter().take(4) {
+                    com::note_once(problem.clone());
+                }
+                return;
+            }
             TileCall::Update { .. } => "UpdateTileMappings",
             TileCall::Copy { .. } => "CopyTileMappings",
         };
