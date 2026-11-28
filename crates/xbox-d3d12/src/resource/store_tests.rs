@@ -78,6 +78,8 @@ fn a_buffer_placed_in_game_memory_is_that_memory() {
         let desc = ResourceDesc::buffer(3 * PAGE);
         let id = resources.create_placed(region.address, &desc).unwrap();
         assert_eq!(resources.get(id).unwrap().address, region.address);
+        let bytes = resources.get(id).unwrap().placed_bytes().unwrap();
+        assert_eq!((bytes.len() as u64, bytes[0]), (3 * PAGE, 7));
         assert!(resources.space().is_bound(region.address + 2 * PAGE));
         assert!(!resources.space().is_bound(region.address + 3 * PAGE));
         kernel.run(

@@ -93,6 +93,16 @@ pub struct Resource {
 }
 
 impl Resource {
+    /// The bytes the game wrote straight into the memory of a placed resource, when that memory is readable.
+    pub fn placed_bytes(&self) -> Option<&[u8]> {
+        if self.origin != Origin::Placed || !super::host::backed(self.memory, self.size, false) {
+            return None;
+        }
+        // SAFETY: checked to be committed, readable host memory, `size` bytes long; it stays mapped while the
+        // resource exists.
+        Some(unsafe { std::slice::from_raw_parts(self.memory as *const u8, self.size as usize) })
+    }
+
     /// The CPU pointer of a buffer whose memory is on the host at its GPU address.
     pub fn cpu_address(&self) -> Option<u64> {
         (self.desc.is_buffer() && self.origin != Origin::Reserved).then_some(self.address)

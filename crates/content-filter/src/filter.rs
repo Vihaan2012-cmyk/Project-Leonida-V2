@@ -11,10 +11,12 @@
 //! 2. Content hash at upload: the payload of one upload, or of sequential uploads that together fill a resource
 //!    whose size equals a blocked payload's length. Reliable only if the bytes the game uploads equal the inflated
 //!    stream bytes the scan hashed; that was not measured (the game is never run).
-//! 3. Catalogue rewriting (`crate::vfs_link`): the game never asks for the blocked drawable at all. Independent of 1 and 2.
+//! 3. Memory at first use (`on_first_use`): placed resources are filled by the game straight in memory, without any
+//!    copy the layer sees, so the first draw or view that uses one hashes the memory it holds. Same assumption as 2.
+//! 4. Catalogue rewriting (`crate::vfs_link`): the game never asks for the blocked drawable at all. Independent of 1 and 2.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use sha2::{Digest, Sha256};
 
@@ -22,7 +24,7 @@ use crate::blocklist::{BlockEntry, BlockIndex, Blocklist, ResourceKind};
 use crate::hash::ContentHash;
 use crate::settings::ContentSettings;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ResourceId(pub u64);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,7 +75,8 @@ struct Tracked {
     desc: ResourceDesc,
     pending: Pending,
     verdict: Verdict,
-    ranges: Vec<u64>,
+    ranges: Vec<(u64, ResourceId)>,
+    memory_checked: bool,
 }
 
 #[derive(Debug)]
@@ -85,7 +88,28 @@ struct Range {
 #[derive(Debug, Default)]
 struct State {
     resources: HashMap<ResourceId, Tracked>,
-    ranges: BTreeMap<u64, Range>,
+    /// Hidden ranges by start and owner: placed resources alias, so two may start at one address.
+    ranges: BTreeMap<(u64, ResourceId), Range>,
+    longest: u64,
+}
+
+impl State {
+    fn insert_range(&mut self, owner: ResourceId, start: u64, length: u64, verdict: Verdict) {
+        let length = length.max(1);
+        self.longest = self.longest.max(length);
+        self.ranges.insert(
+            (start, owner),
+            Range {
+                end: start.saturating_add(length),
+                verdict,
+            },
+        );
+        if let Some(tracked) = self.resources.get_mut(&owner)
+            && !tracked.ranges.contains(&(start, owner))
+        {
+            tracked.ranges.push((start, owner));
+        }
+    }
 }
 
 pub struct ContentFilter {
@@ -102,6 +126,11 @@ fn verdict_of(entry: &BlockEntry) -> Verdict {
 }
 
 impl ContentFilter {
+    /// The lock survives a panic elsewhere: a poisoned filter must keep hiding, not panic in the game's threads.
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// A filter that does nothing: nudity set to `allow`, or no blocklist.
     pub fn disabled() -> Self {
         Self {
@@ -141,28 +170,26 @@ impl ContentFilter {
                 ResourceTag::NameHash32(hash) => self.index.by_name_hash(hash),
             })
             .map_or(Verdict::Allow, verdict_of);
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.lock();
         let mut tracked = Tracked {
             desc,
             pending: Pending::default(),
             verdict,
             ranges: Vec::new(),
+            memory_checked: false,
         };
-        if verdict != Verdict::Allow {
-            if let Some(start) = desc.gpu_address {
-                state.ranges.insert(
-                    start,
-                    Range {
-                        end: start + desc.size.max(1),
-                        verdict,
-                    },
-                );
-                tracked.ranges.push(start);
-            }
-        } else if self.index.has_content() && self.index.may_match_length(desc.size) {
+        if verdict == Verdict::Allow
+            && self.index.has_content()
+            && self.index.may_match_length(desc.size)
+        {
             tracked.pending.hasher = Some(Sha256::new());
         }
         state.resources.insert(desc.id, tracked);
+        if verdict != Verdict::Allow
+            && let Some(start) = desc.gpu_address
+        {
+            state.insert_range(desc.id, start, desc.size, verdict);
+        }
         verdict
     }
 
@@ -171,9 +198,8 @@ impl ContentFilter {
         if !self.active {
             return Verdict::Allow;
         }
-        let mut state = self.state.lock().unwrap();
-        let State { resources, ranges } = &mut *state;
-        let Some(tracked) = resources.get_mut(&id) else {
+        let mut state = self.lock();
+        let Some(tracked) = state.resources.get_mut(&id) else {
             return Verdict::Allow;
         };
         if tracked.verdict != Verdict::Allow {
@@ -211,14 +237,60 @@ impl ContentFilter {
             tracked.verdict = verdict;
         }
         if let Some(base) = tracked.desc.gpu_address {
-            ranges.insert(
-                base + from,
-                Range {
-                    end: base + from + length.max(1),
-                    verdict,
-                },
-            );
-            tracked.ranges.push(base + from);
+            state.insert_range(id, base + from, length, verdict);
+        }
+        verdict
+    }
+
+    /// The first draw or view that uses a resource the game fills in place. Placed resources get their bytes
+    /// written straight into memory, with no copy for `on_upload` to see, so the filter looks at the memory itself,
+    /// once: `memory` is called to read it and returns `None` while it is not readable (the check then waits for
+    /// a later use). The memory is compared with every blocked payload that fits in it, from its start.
+    pub fn on_first_use<'a>(
+        &self,
+        id: ResourceId,
+        memory: impl FnOnce() -> Option<&'a [u8]>,
+    ) -> Verdict {
+        if !self.active || !self.index.has_content() {
+            return Verdict::Allow;
+        }
+        let mut state = self.lock();
+        let Some(tracked) = state.resources.get_mut(&id) else {
+            return Verdict::Allow;
+        };
+        if tracked.verdict != Verdict::Allow || tracked.memory_checked {
+            return tracked.verdict;
+        }
+        let size = tracked.desc.size;
+        let base = tracked.desc.gpu_address;
+        if !self.index.lengths().any(|len| len <= size) {
+            tracked.memory_checked = true;
+            return Verdict::Allow;
+        }
+        let Some(bytes) = memory() else {
+            return Verdict::Allow;
+        };
+        tracked.memory_checked = true;
+        let mut found = None;
+        for len in self
+            .index
+            .lengths()
+            .filter(|len| *len <= bytes.len() as u64)
+        {
+            if let Some(entry) = self
+                .index
+                .by_content(&ContentHash::of(&bytes[..len as usize]))
+            {
+                found = Some((len, verdict_of(entry)));
+                break;
+            }
+        }
+        let Some((length, verdict)) = found else {
+            return Verdict::Allow;
+        };
+        tracked.verdict = verdict;
+        if let Some(base) = base {
+            state.insert_range(id, base, length.max(size), verdict);
         }
         verdict
     }
@@ -228,10 +300,10 @@ impl ContentFilter {
         if !self.active {
             return;
         }
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.lock();
         if let Some(tracked) = state.resources.remove(&id) {
-            for start in tracked.ranges {
-                state.ranges.remove(&start);
+            for key in tracked.ranges {
+                state.ranges.remove(&key);
             }
         }
     }
@@ -241,7 +313,7 @@ impl ContentFilter {
         if !self.active {
             return Verdict::Allow;
         }
-        let state = self.state.lock().unwrap();
+        let state = self.lock();
         state
             .resources
             .get(&id)
@@ -253,13 +325,20 @@ impl ContentFilter {
         if !self.active {
             return Verdict::Allow;
         }
-        let state = self.state.lock().unwrap();
-        state
-            .ranges
-            .range(..=address)
-            .next_back()
-            .filter(|(_, range)| address < range.end)
-            .map_or(Verdict::Allow, |(_, range)| range.verdict)
+        let state = self.lock();
+        let mut found = Verdict::Allow;
+        for ((start, _), range) in state.ranges.range(..=(address, ResourceId(u64::MAX))).rev() {
+            if start.saturating_add(state.longest) <= address {
+                break;
+            }
+            if address < range.end {
+                if range.verdict == Verdict::Hide {
+                    return Verdict::Hide;
+                }
+                found = range.verdict;
+            }
+        }
+        found
     }
 
     /// A texture is bound for a draw, through a descriptor holding `address`.
@@ -444,5 +523,123 @@ mod tests {
             filter.on_create(buffer(10, 16, 0x5000), Some(ResourceTag::NameHash32(hash))),
             Verdict::Hide
         );
+    }
+
+    #[test]
+    fn a_placed_resource_is_matched_by_its_memory_at_first_use() {
+        let filter = filter();
+        filter.on_create(buffer(11, 8192, 0x20_0000), None);
+        let mut memory = vec![0u8; 8192];
+        memory[..PAGE.len()].copy_from_slice(PAGE);
+        let mut reads = 0;
+        assert_eq!(
+            filter.on_first_use(ResourceId(11), || {
+                reads += 1;
+                Some(memory.as_slice())
+            }),
+            Verdict::Hide
+        );
+        assert_eq!(reads, 1);
+        assert_eq!(filter.on_draw(&[0x20_0000 + 8000]), DrawDecision::Skip);
+        assert_eq!(filter.resource_verdict(ResourceId(11)), Verdict::Hide);
+        filter.on_release(ResourceId(11));
+        assert_eq!(filter.on_draw(&[0x20_0000]), DrawDecision::Draw);
+    }
+
+    #[test]
+    fn first_use_reads_memory_once_and_waits_while_it_is_unreadable() {
+        let filter = filter();
+        filter.on_create(buffer(12, 4096, 0x30_0000), None);
+        assert_eq!(filter.on_first_use(ResourceId(12), || None), Verdict::Allow);
+        let memory = vec![9u8; 4096];
+        let mut reads = 0;
+        for _ in 0..3 {
+            filter.on_first_use(ResourceId(12), || {
+                reads += 1;
+                Some(memory.as_slice())
+            });
+        }
+        assert_eq!(reads, 1);
+        filter.on_create(buffer(13, 16, 0x40_0000), None);
+        assert_eq!(
+            filter.on_first_use(ResourceId(13), || panic!(
+                "too small to hold a blocked payload"
+            )),
+            Verdict::Allow
+        );
+        assert_eq!(filter.on_first_use(ResourceId(99), || None), Verdict::Allow);
+    }
+
+    #[test]
+    fn a_placed_texture_found_at_first_use_gets_the_neutral_texture() {
+        let mut list = blocklist();
+        list.entries.push(BlockEntry {
+            kind: ResourceKind::Texture,
+            category: Category::Genitals,
+            name: None,
+            name_hash32: None,
+            keys64: Vec::new(),
+            content: vec![ContentRecord {
+                hash: ContentHash::of(b"console tiled texels"),
+                len: 20,
+            }],
+            replacement: Replacement::Neutral,
+        });
+        let filter = ContentFilter::new(ContentSettings::default(), &list);
+        let desc = ResourceDesc {
+            id: ResourceId(14),
+            kind: GpuKind::Texture,
+            size: 20,
+            gpu_address: Some(1 << 44),
+        };
+        filter.on_create(desc, None);
+        assert_eq!(filter.on_bind_texture(1 << 44), Verdict::Allow);
+        assert_eq!(
+            filter.on_first_use(ResourceId(14), || Some(&b"console tiled texels"[..])),
+            Verdict::NeutralTexture
+        );
+        assert_eq!(filter.on_bind_texture(1 << 44), Verdict::NeutralTexture);
+    }
+
+    #[test]
+    fn aliased_resources_keep_their_own_ranges() {
+        let filter = filter();
+        let key = name_keys("bodygenitalsgen_fr1_008_regular_ws00_full").1[0];
+        filter.on_create(buffer(20, 4096, 0x50_0000), Some(ResourceTag::Key64(key)));
+        filter.on_create(buffer(21, 256, 0x50_0000), Some(ResourceTag::Key64(key)));
+        filter.on_release(ResourceId(21));
+        assert_eq!(filter.on_draw(&[0x50_0800]), DrawDecision::Skip);
+        filter.on_release(ResourceId(20));
+        assert_eq!(filter.on_draw(&[0x50_0800]), DrawDecision::Draw);
+    }
+
+    #[test]
+    fn a_hidden_range_is_found_behind_a_shorter_one_that_starts_later() {
+        let filter = filter();
+        let key = name_keys("bodygenitalsgen_fr1_008_regular_ws00_full").1[0];
+        filter.on_create(
+            buffer(22, 1 << 16, 0x60_0000),
+            Some(ResourceTag::Key64(key)),
+        );
+        filter.on_create(buffer(23, 16, 0x60_0100), Some(ResourceTag::Key64(key)));
+        assert_eq!(filter.on_draw(&[0x60_8000]), DrawDecision::Skip);
+    }
+
+    #[test]
+    fn a_poisoned_lock_does_not_stop_the_filter() {
+        let filter = std::sync::Arc::new(filter());
+        filter.on_create(
+            buffer(30, 4096, 0x70_0000),
+            Some(ResourceTag::Key64(
+                name_keys("bodygenitalsgen_fr1_008_regular_ws00_full").1[0],
+            )),
+        );
+        let held = filter.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = held.state.lock().unwrap();
+            panic!("a thread dies holding the lock");
+        })
+        .join();
+        assert_eq!(filter.on_draw(&[0x70_0010]), DrawDecision::Skip);
     }
 }

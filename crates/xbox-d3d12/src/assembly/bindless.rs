@@ -9,7 +9,7 @@
 use std::sync::Mutex;
 
 use ash::vk;
-use shader_translate::images::{self, View};
+use shader_translate::images::{self, Number, View};
 
 use super::gpu::Gpu;
 use super::views::ViewCache;
@@ -18,7 +18,7 @@ use crate::descriptor::Descriptors;
 use crate::descriptor::gfx10::ImageType;
 use crate::descriptor::vulkan::{SamplerParams, sampler_params};
 use crate::pipeline::bindless_bindings;
-use crate::resource::{Resources, desc};
+use crate::resource::{Resource, ResourceId, Resources, desc};
 
 struct TableBuffer {
     buffer: vk::Buffer,
@@ -243,11 +243,13 @@ impl Bindless {
     }
 
     /// Brings the set up to date with what has been registered since the last call.
+    /// `stand_in` names a texture to show in place of one the content filter hides.
     pub fn update(
         &self,
         descriptors: &mut Descriptors,
         resources: &Resources,
         views: &ViewCache,
+        stand_in: &dyn Fn(&Resource) -> Option<ResourceId>,
     ) -> Result<(), vk::Result> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut infos: Vec<(u32, u32, vk::DescriptorType, vk::DescriptorImageInfo)> = Vec::new();
@@ -268,10 +270,29 @@ impl Bindless {
                 com::note_once("a 1D texture descriptor was registered; 1D views are not bound");
                 continue;
             };
-            let Some((resource, info)) = resources.view_for(&entry.image) else {
+            let Some((mut resource, mut info)) = resources.view_for(&entry.image) else {
                 retry.push(index);
                 continue;
             };
+            if matches!(entry.image.ty, ImageType::D2 | ImageType::D2Array)
+                && entry.number == Number::Float
+                && let Some(neutral) = stand_in(resource).and_then(|id| resources.get(id))
+                && let Some(image) = neutral.image.as_ref()
+            {
+                resource = neutral;
+                info.view_type = if entry.image.ty == ImageType::D2 {
+                    vk::ImageViewType::TYPE_2D
+                } else {
+                    vk::ImageViewType::TYPE_2D_ARRAY
+                };
+                info.format = image.format;
+                info.base_mip = 0;
+                info.mips = 1;
+                info.base_layer = 0;
+                info.layers = 1;
+                info.min_lod = 0.0;
+                info.samples = 1;
+            }
             let Some(gpu_image) = resource.image.as_ref() else {
                 retry.push(index);
                 continue;
