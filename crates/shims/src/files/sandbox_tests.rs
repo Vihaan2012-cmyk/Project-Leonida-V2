@@ -992,3 +992,41 @@ fn leonidas_own_path_reads_the_games_executable() {
         other => panic!("{other:?}"),
     }
 }
+
+#[test]
+fn the_developer_drive_is_a_folder_under_output() {
+    let b = boxed();
+    let root = b.output.join("runtime").join("d");
+    assert!(list_folder(r"D:\decorations\compressed_textures\*").is_empty());
+    assert!(!root.exists());
+    let preset = open(
+        r"D:\decorations\presets\a.meta",
+        GENERIC_WRITE,
+        CREATE_ALWAYS,
+    );
+    assert_ne!(preset, INVALID_HANDLE_VALUE);
+    super::tests::write_all(preset, b"meta");
+    close(preset);
+    let written = root.join("decorations").join("presets").join("a.meta");
+    assert_eq!(std::fs::read(&written).expect("written"), b"meta");
+    assert_eq!(list_folder("d:/decorations/presets/*.meta"), ["a.meta"]);
+    let again = open(
+        r"D:\decorations\presets\a.meta",
+        GENERIC_READ,
+        OPEN_EXISTING,
+    );
+    assert_eq!(read_all(again), b"meta");
+    close(again);
+    let group = w(r"D:\decorations\presetgroups\g1");
+    // SAFETY: a terminated name; the shim is the one under test.
+    assert_ne!(
+        unsafe { create_directory_w(group.as_ptr(), std::ptr::null()) },
+        0
+    );
+    assert!(
+        root.join("decorations")
+            .join("presetgroups")
+            .join("g1")
+            .is_dir()
+    );
+}

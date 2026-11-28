@@ -1,7 +1,7 @@
 //! Where a path the game names really lives.
 //!
-//! The console's drives: `GAME:` and `G:` are the package folder, `T:` is scratch space. A path with no drive is
-//! package-relative. The package is read-only: anything the game writes under it goes to an overlay folder in
+//! The console's drives: `GAME:` and `G:` are the package folder, `T:` is scratch space and `D:` is the developer
+//! drive, kept in `Output/runtime/d` and never the host's own `D:`. A path with no drive is package-relative. The package is read-only: anything the game writes under it goes to an overlay folder in
 //! `Output/`, and reads see the overlay first. Other host paths keep their place for reads and have their writes
 //! redirected the same way.
 
@@ -260,12 +260,20 @@ impl Roots {
             if let Some(skip) = Self::under(&self.package_key, drive, &parts) {
                 return Ok(self.layered(&parts[skip..]));
             }
-            if let Some(reads) = &self.sandbox
-                && !reads
+            let in_reads = self.sandbox.as_ref().is_some_and(|reads| {
+                reads
                     .iter()
                     .any(|root| Self::under(root, drive, &parts).is_some())
-                && matches!(anchor, Anchor::Drive(_))
-            {
+            });
+            if drive == 'd' && !in_reads && matches!(anchor, Anchor::Drive(_)) {
+                let mut path = self.output.join("runtime").join("d");
+                path.extend(&parts);
+                return Ok(Target::Direct {
+                    path,
+                    make_parents: true,
+                });
+            }
+            if self.sandbox.is_some() && !in_reads && matches!(anchor, Anchor::Drive(_)) {
                 return Err(Refusal::Outside);
             }
         }
@@ -356,6 +364,15 @@ mod tests {
                     "E:\\Games\\Leo\\Output\\overlay\\host\\c\\Windows\\Fonts\\a.ttf",
                 ),
             ),
+            (
+                "D:\\decorations\\presets\\a.meta",
+                Target::Direct {
+                    path: PathBuf::from(
+                        "E:\\Games\\Leo\\Output\\runtime\\d\\decorations\\presets\\a.meta",
+                    ),
+                    make_parents: true,
+                },
+            ),
             ("\\\\.\\pipe\\crash", Target::Passthrough),
         ];
         for (input, expected) in table {
@@ -434,7 +451,7 @@ mod tests {
             "E:\\Games\\Leo\\other.txt",
             "E:\\Games\\Leo\\Outputs\\a",
             "Z:\\x",
-            "D:rel\\x",
+            "F:rel\\x",
             "E:\\Games\\Pkg\\..\\Leo\\other",
         ] {
             assert_eq!(roots.map(path), Err(Refusal::Outside), "{path}");
