@@ -2,7 +2,7 @@
 //!
 //! Each image descriptor (T#) and sampler descriptor (S#) the game can hand a shader is registered under its own
 //! words and gets a slot (`descriptor::registry`). This set holds the Vulkan side: for slot `i`, a sampled image
-//! view in the array of its view and number type, the same view as a storage image when the texture can be written,
+//! view in the array of its view and number type, a view of it as a storage image when the texture can be written,
 //! the sampler (and a comparison twin) at index `i`, and the two lookup tables as storage buffers. Replay runs one
 //! list at a time and waits for the GPU, so the set is rewritten between submissions and needs no update-after-bind.
 
@@ -16,8 +16,9 @@ use super::views::ViewCache;
 use crate::com;
 use crate::descriptor::Descriptors;
 use crate::descriptor::gfx10::ImageType;
-use crate::descriptor::vulkan::{SamplerParams, sampler_params};
+use crate::descriptor::vulkan::{SamplerParams, ViewInfo, sampler_params};
 use crate::pipeline::bindless_bindings;
+use crate::resource::image::GpuImage;
 use crate::resource::{Resource, ResourceId, Resources, desc};
 
 struct TableBuffer {
@@ -242,6 +243,46 @@ impl Bindless {
         unsafe { self.device.create_sampler(&info, None) }
     }
 
+    /// The view a storage descriptor of `image` takes: with no channel swizzle, which a storage image cannot have,
+    /// and none at all when the image was made without storage use or the view's format cannot be stored to.
+    fn storage_view(
+        &self,
+        views: &ViewCache,
+        image: &GpuImage,
+        info: &ViewInfo,
+        aspect: vk::ImageAspectFlags,
+    ) -> Option<vk::ImageView> {
+        if !image.usage.contains(vk::ImageUsageFlags::STORAGE) {
+            com::note_once(format!(
+                "a {:?} texture is written by shaders but its image has no storage use on this GPU",
+                image.format
+            ));
+            return None;
+        }
+        // SAFETY: a pure query on the physical device.
+        let features = unsafe {
+            self.instance
+                .get_physical_device_format_properties(self.physical, info.format)
+                .optimal_tiling_features
+        };
+        if !features.contains(vk::FormatFeatureFlags::STORAGE_IMAGE) {
+            com::note_once(format!(
+                "a {:?} view cannot be stored to; its storage descriptor is left unwritten",
+                info.format
+            ));
+            return None;
+        }
+        views
+            .get(
+                image.image,
+                info,
+                aspect,
+                super::views::identity(),
+                vk::ImageUsageFlags::STORAGE,
+            )
+            .ok()
+    }
+
     /// Brings the set up to date with what has been registered since the last call.
     /// `stand_in` names a texture to show in place of one the content filter hides.
     pub fn update(
@@ -303,28 +344,38 @@ impl Bindless {
             } else {
                 vk::ImageAspectFlags::DEPTH
             };
-            let view = match views.get(gpu_image.image, &info, aspect, info.components) {
+            let view = match views.get(
+                gpu_image.image,
+                &info,
+                aspect,
+                info.components,
+                gpu_image.usage & vk::ImageUsageFlags::SAMPLED,
+            ) {
                 Ok(v) => v,
                 Err(e) => {
                     com::note_once(format!("an image view could not be made: {e}"));
                     continue;
                 }
             };
-            let image_info = vk::DescriptorImageInfo::default()
-                .image_view(view)
-                .image_layout(vk::ImageLayout::GENERAL);
             infos.push((
                 images::binding(view_kind, entry.number),
                 index,
                 vk::DescriptorType::SAMPLED_IMAGE,
-                image_info,
+                vk::DescriptorImageInfo::default()
+                    .image_view(view)
+                    .image_layout(vk::ImageLayout::GENERAL),
             ));
-            if color && resource.desc.has_flag(desc::ALLOW_UNORDERED_ACCESS) {
+            if color
+                && resource.desc.has_flag(desc::ALLOW_UNORDERED_ACCESS)
+                && let Some(storage) = self.storage_view(views, gpu_image, &info, aspect)
+            {
                 infos.push((
                     images::storage_binding(view_kind, entry.number),
                     index,
                     vk::DescriptorType::STORAGE_IMAGE,
-                    image_info,
+                    vk::DescriptorImageInfo::default()
+                        .image_view(storage)
+                        .image_layout(vk::ImageLayout::GENERAL),
                 ));
             }
         }

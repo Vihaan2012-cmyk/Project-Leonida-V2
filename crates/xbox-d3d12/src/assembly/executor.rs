@@ -130,10 +130,15 @@ impl Context<'_> {
         } else {
             vk::ImageAspectFlags::COLOR
         };
+        let attachment = if depth {
+            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+        } else {
+            vk::ImageUsageFlags::COLOR_ATTACHMENT
+        };
         let view = self
             .asm
             .views
-            .get(gpu.image, &info, aspect, identity())
+            .get(gpu.image, &info, aspect, identity(), gpu.usage & attachment)
             .ok()?;
         Some(TargetView {
             view,

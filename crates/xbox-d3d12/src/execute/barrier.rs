@@ -34,11 +34,8 @@ pub struct StateMap {
 
 fn shader_stages(state: u32) -> vk::PipelineStageFlags2 {
     use vk::PipelineStageFlags2 as S;
-    let non_pixel = S::VERTEX_SHADER
-        | S::GEOMETRY_SHADER
-        | S::COMPUTE_SHADER
-        | S::TASK_SHADER_EXT
-        | S::MESH_SHADER_EXT;
+    // Names task and mesh shaders without the device features that naming them directly needs.
+    let non_pixel = S::PRE_RASTERIZATION_SHADERS | S::COMPUTE_SHADER;
     let mut stages = S::empty();
     if state
         & (NON_PIXEL_SHADER_RESOURCE | UNORDERED_ACCESS | VERTEX_AND_CONSTANT_BUFFER | STREAM_OUT)
@@ -427,6 +424,26 @@ mod tests {
             write
                 .stage
                 .contains(vk::PipelineStageFlags2::COMPUTE_SHADER)
+        );
+    }
+
+    #[test]
+    fn stages_name_no_feature_gated_stage() {
+        use vk::PipelineStageFlags2 as S;
+        for state in [
+            NON_PIXEL_SHADER_RESOURCE,
+            PIXEL_SHADER_RESOURCE,
+            UNORDERED_ACCESS,
+            VERTEX_AND_CONSTANT_BUFFER,
+            STREAM_OUT,
+        ] {
+            let stage = map_state(state, false).stage;
+            assert!(!stage.intersects(S::TASK_SHADER_EXT | S::MESH_SHADER_EXT));
+        }
+        assert!(
+            map_state(NON_PIXEL_SHADER_RESOURCE, false)
+                .stage
+                .contains(S::PRE_RASTERIZATION_SHADERS | S::COMPUTE_SHADER)
         );
     }
 

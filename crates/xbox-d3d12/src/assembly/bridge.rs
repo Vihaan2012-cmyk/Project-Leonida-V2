@@ -19,8 +19,8 @@ use super::pipelines::PendingPipeline;
 use crate::com::ComPtr;
 use crate::compile_queue::Resolved;
 use crate::execute::barrier::{
-    DEPTH_READ, DEPTH_WRITE, NON_PIXEL_SHADER_RESOURCE, PIXEL_SHADER_RESOURCE, RENDER_TARGET,
-    UNORDERED_ACCESS,
+    DEPTH_READ, DEPTH_WRITE, INDEX_BUFFER, INDIRECT_ARGUMENT, NON_PIXEL_SHADER_RESOURCE,
+    PIXEL_SHADER_RESOURCE, RENDER_TARGET, UNORDERED_ACCESS, VERTEX_AND_CONSTANT_BUFFER,
 };
 use crate::execute::{
     Barrier, BindPoint, BufferFootprint, Command, ImageCopy, ImageRef, ImageResolve,
@@ -120,11 +120,14 @@ fn bind(compute: bool) -> BindPoint {
 }
 
 /// `D3D12_RESOURCE_STATES` that put an image in the layout the bindless image set reads it in: a state that
-/// samples or reads a texture also names unordered access, which maps to `GENERAL`.
+/// samples or reads a texture also names unordered access, which maps to `GENERAL`; so does a state that names
+/// only buffer uses, which an image can only be in by the title sampling it anyway.
 pub fn adjust_state(state: u32) -> u32 {
     let sampled = state & (PIXEL_SHADER_RESOURCE | NON_PIXEL_SHADER_RESOURCE) != 0;
     let attachment = state & (RENDER_TARGET | DEPTH_WRITE | DEPTH_READ) != 0;
-    if sampled && !attachment {
+    let buffer_only =
+        state != 0 && state & !(VERTEX_AND_CONSTANT_BUFFER | INDEX_BUFFER | INDIRECT_ARGUMENT) == 0;
+    if (sampled && !attachment) || buffer_only {
         state | UNORDERED_ACCESS
     } else {
         state

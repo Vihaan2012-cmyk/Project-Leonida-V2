@@ -948,3 +948,30 @@ fn converting_into_the_vectors_of_an_earlier_frame_gives_the_same_commands() {
     assert!(again.commands.capacity() >= 50, "the capacity is kept");
     assert!(again.writes.is_empty());
 }
+
+#[test]
+fn image_states_the_title_reads_in_map_to_the_general_layout() {
+    use crate::execute::barrier::{
+        COPY_SOURCE, INDEX_BUFFER, INDIRECT_ARGUMENT, NON_PIXEL_SHADER_RESOURCE,
+        VERTEX_AND_CONSTANT_BUFFER, map_state,
+    };
+    for state in [
+        PIXEL_SHADER_RESOURCE,
+        NON_PIXEL_SHADER_RESOURCE,
+        PIXEL_SHADER_RESOURCE | NON_PIXEL_SHADER_RESOURCE | COPY_SOURCE,
+        VERTEX_AND_CONSTANT_BUFFER,
+        INDEX_BUFFER | INDIRECT_ARGUMENT,
+        0xAC3,
+    ] {
+        assert_eq!(
+            map_state(adjust_state(state), false).layout,
+            vk::ImageLayout::GENERAL,
+            "state {state:#x}"
+        );
+    }
+    assert_eq!(
+        map_state(adjust_state(COPY_SOURCE), false).layout,
+        vk::ImageLayout::TRANSFER_SRC_OPTIMAL
+    );
+    assert_eq!(adjust_state(0), 0);
+}

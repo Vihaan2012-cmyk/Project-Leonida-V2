@@ -677,6 +677,7 @@ fn probe_binding_imported_host_memory_into_the_sparse_window() {
                     len,
                     true,
                     vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_CACHED,
+                    u32::MAX,
                 )
                 .unwrap();
             let bound = bind(gpu, window.buffer, 8 * PAGE, len, memory);

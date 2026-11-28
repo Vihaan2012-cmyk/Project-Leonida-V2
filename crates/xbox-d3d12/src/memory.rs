@@ -880,7 +880,7 @@ impl AddressSpace {
             .unwrap_or(0)
     }
 
-    /// Imports `va..va + len` as device memory.
+    /// Imports `va..va + len` as device memory, of a type in `allowed` when the host pointer's types share one.
     ///
     /// # Safety
     /// The host memory stays mapped at `va` until the memory is freed.
@@ -890,14 +890,20 @@ impl AddressSpace {
         len: u64,
         device_address: bool,
         preferred: vk::MemoryPropertyFlags,
+        allowed: u32,
     ) -> Result<(vk::DeviceMemory, u32), MemoryError> {
         let bits = self.host_type_bits(va)?;
+        let usable = if bits & allowed != 0 {
+            bits & allowed
+        } else {
+            bits
+        };
         let mut import = vk::ImportMemoryHostPointerInfoEXT::default()
             .handle_type(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT)
             .host_pointer(va as usize as *mut c_void);
         let mut flags =
             vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
-        let kind = self.pick_type(bits, preferred, vk::MemoryPropertyFlags::empty());
+        let kind = self.pick_type(usable, preferred, vk::MemoryPropertyFlags::empty());
         let mut info = vk::MemoryAllocateInfo::default()
             .allocation_size(len)
             .memory_type_index(kind)
@@ -921,7 +927,13 @@ impl AddressSpace {
             Backing::Direct => {
                 // SAFETY: the caller of `map_host` keeps the memory mapped until `unmap`.
                 let (memory, bits) = unsafe {
-                    self.import_memory(host, len, true, vk::MemoryPropertyFlags::HOST_VISIBLE)?
+                    self.import_memory(
+                        host,
+                        len,
+                        true,
+                        vk::MemoryPropertyFlags::HOST_VISIBLE,
+                        self.window.type_bits,
+                    )?
                 };
                 if bits & self.window.type_bits == 0 {
                     // SAFETY: just made, never bound.
@@ -1005,14 +1017,19 @@ impl AddressSpace {
                 None,
             )?;
             let needs = device.get_buffer_memory_requirements(buffer);
-            let (import, bits) =
-                match self.import_memory(va, len, false, vk::MemoryPropertyFlags::HOST_VISIBLE) {
-                    Ok(made) => made,
-                    Err(e) => {
-                        device.destroy_buffer(buffer, None);
-                        return Err(e);
-                    }
-                };
+            let (import, bits) = match self.import_memory(
+                va,
+                len,
+                false,
+                vk::MemoryPropertyFlags::HOST_VISIBLE,
+                needs.memory_type_bits,
+            ) {
+                Ok(made) => made,
+                Err(e) => {
+                    device.destroy_buffer(buffer, None);
+                    return Err(e);
+                }
+            };
             if needs.memory_type_bits & bits == 0 {
                 device.destroy_buffer(buffer, None);
                 device.free_memory(import, None);
