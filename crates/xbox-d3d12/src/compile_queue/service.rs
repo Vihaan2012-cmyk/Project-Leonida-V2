@@ -273,7 +273,7 @@ struct Inner<B: PipelineBuilder> {
     queue: Arc<CompileQueue<PsoKey, B::Built>>,
     skip: AtomicBool,
     prefetch: bool,
-    seen: Mutex<Option<mpsc::Sender<Arc<Pso>>>>,
+    seen: Mutex<Option<mpsc::Sender<Created>>>,
     threads: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -443,7 +443,7 @@ impl<B: PipelineBuilder> PipelineService<B> {
                 .expect("spawning the environment thread"),
         );
 
-        let (sender, receiver) = mpsc::channel::<Arc<Pso>>();
+        let (sender, receiver) = mpsc::channel::<Created>();
         let seen = config.seen.is_some().then_some(sender);
         if let Some((path, bytecode)) = config.seen {
             let shared = shared.clone();
@@ -519,7 +519,7 @@ impl<B: PipelineBuilder> PipelineService<B> {
             }
         }
         if let Some(sender) = &*inner.seen.lock().expect("seen channel") {
-            let _ = sender.send(pso);
+            let _ = sender.send((key, pso));
         }
         PipelineHandle {
             key,
@@ -609,6 +609,12 @@ fn pipelines_note(created: u64, s: &Stats, cache: Option<CreationStats>) -> Stri
     text
 }
 
+/// A pipeline the game created, with its key, on its way to the log.
+type Created = (PsoKey, Arc<Pso>);
+
+/// How many queued pipelines the log thread takes in one go before it writes them.
+const RECORD_BATCH: usize = 4096;
+
 /// How often the counts of pipelines created and built are noted.
 const COUNT_EVERY: Duration = Duration::from_secs(30);
 
@@ -662,7 +668,7 @@ fn seen_thread<B: PipelineBuilder>(
     path: &std::path::Path,
     bytecode: Arc<dyn BytecodeStore>,
     settings: LogSettings,
-    receiver: &mpsc::Receiver<Arc<Pso>>,
+    receiver: &mpsc::Receiver<Created>,
 ) {
     let LogSettings {
         keep,
@@ -718,18 +724,36 @@ fn seen_thread<B: PipelineBuilder>(
                 .min(Duration::from_secs(5))
                 .max(Duration::from_millis(10)),
         ) {
-            Ok(pso) => match log.record(&pso) {
-                Ok(true) => {
-                    shared.counters.recorded.fetch_add(1, Ordering::Relaxed);
+            Ok(first) => {
+                let mut next = Some(first);
+                let mut taken = 0;
+                while let Some((key, pso)) = next {
+                    match log.record_keyed(key, &pso) {
+                        Ok(true) => {
+                            shared.counters.recorded.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Ok(false) => {}
+                        Err(_) => {
+                            shared
+                                .counters
+                                .record_errors
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    taken += 1;
+                    next = if taken < RECORD_BATCH {
+                        receiver.try_recv().ok()
+                    } else {
+                        None
+                    };
                 }
-                Ok(false) => {}
-                Err(_) => {
+                if log.write_pending().is_err() {
                     shared
                         .counters
                         .record_errors
                         .fetch_add(1, Ordering::Relaxed);
                 }
-            },
+            }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }

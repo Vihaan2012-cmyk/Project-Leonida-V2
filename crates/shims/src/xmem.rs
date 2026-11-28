@@ -50,6 +50,9 @@ pub use imp::write_physical_page;
 #[cfg(windows)]
 pub use title_hooks::{EXPORT_NAME, TitleHeapAllocator, title_heap_allocator};
 
+#[cfg(windows)]
+pub(crate) use title_hooks::forget_table as forget_hook_table;
+
 pub const PAGE: usize = 64 * 1024;
 
 #[cfg(windows)]

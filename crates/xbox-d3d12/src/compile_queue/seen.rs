@@ -58,6 +58,8 @@ pub trait BytecodeStore: Send + Sync {
     /// Keeps `bytes` under `hash` (their SHA-256). Keeping the same bytes again is harmless.
     fn put(&self, hash: &PsoKey, bytes: &[u8]);
     fn get(&self, hash: &PsoKey) -> Option<Vec<u8>>;
+    /// Writes what the store has gathered; a store that keeps nothing back has nothing to do.
+    fn flush(&self) {}
 }
 
 /// A [`BytecodeStore`] in memory, for tests and for runs without a shader database.
@@ -517,10 +519,32 @@ impl SeenEntry {
     }
 }
 
+/// Records are gathered here and written in one call when this much has built up, when the caller asks, or when
+/// the log is dropped, so a burst of thousands of pipelines is a few writes, not one per pipeline.
+const WRITE_BATCH: usize = 256 << 10;
+
 struct Appender {
     file: std::fs::File,
+    pending: Vec<u8>,
     recorded: HashSet<PsoKey>,
     stored: HashSet<PsoKey>,
+}
+
+impl Appender {
+    fn write_pending(&mut self) -> std::io::Result<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let result = self.file.write_all(&self.pending);
+        self.pending.clear();
+        result
+    }
+}
+
+impl Drop for Appender {
+    fn drop(&mut self) {
+        let _ = self.write_pending();
+    }
 }
 
 pub struct SeenLog {
@@ -629,6 +653,7 @@ impl SeenLog {
             bytecode,
             appender: Mutex::new(Appender {
                 file,
+                pending: Vec::new(),
                 recorded: HashSet::new(),
                 stored: HashSet::new(),
             }),
@@ -655,7 +680,11 @@ impl SeenLog {
 
     /// Notes that this session created `pso`, once per session. True when it was written.
     pub fn record(&self, pso: &Pso) -> Result<bool, SeenError> {
-        let key = pso.key();
+        self.record_keyed(pso.key(), pso)
+    }
+
+    /// [`record`](Self::record) for a caller that has `pso`'s key already.
+    pub fn record_keyed(&self, key: PsoKey, pso: &Pso) -> Result<bool, SeenError> {
         let mut appender = self.appender.lock().expect("seen log");
         if !appender.recorded.insert(key) {
             return Ok(false);
@@ -668,27 +697,34 @@ impl SeenLog {
         }
         let mut payload = key.to_vec();
         payload.extend(encode(pso));
-        appender
-            .file
-            .write_all(&frame(PIPELINE, &payload))
-            .map_err(|source| SeenError::Io {
-                path: self.path.clone(),
-                source,
-            })?;
+        appender.pending.extend(frame(PIPELINE, &payload));
+        if appender.pending.len() >= WRITE_BATCH {
+            self.bytecode.flush();
+            appender.write_pending().map_err(|e| self.io_error(e))?;
+        }
         Ok(true)
     }
 
-    /// Writes what the operating system is holding back.
+    fn io_error(&self, source: std::io::Error) -> SeenError {
+        SeenError::Io {
+            path: self.path.clone(),
+            source,
+        }
+    }
+
+    /// Hands the records gathered so far, and the shaders they name, to the operating system.
+    pub fn write_pending(&self) -> Result<(), SeenError> {
+        let mut appender = self.appender.lock().expect("seen log");
+        self.bytecode.flush();
+        appender.write_pending().map_err(|e| self.io_error(e))
+    }
+
+    /// Writes the records gathered so far, then what the operating system is holding back.
     pub fn flush(&self) -> Result<(), SeenError> {
-        self.appender
-            .lock()
-            .expect("seen log")
-            .file
-            .sync_data()
-            .map_err(|source| SeenError::Io {
-                path: self.path.clone(),
-                source,
-            })
+        let mut appender = self.appender.lock().expect("seen log");
+        self.bytecode.flush();
+        appender.write_pending().map_err(|e| self.io_error(e))?;
+        appender.file.sync_data().map_err(|e| self.io_error(e))
     }
 }
 
