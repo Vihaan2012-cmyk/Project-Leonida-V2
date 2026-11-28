@@ -58,6 +58,8 @@ pub trait BytecodeStore: Send + Sync {
     /// Keeps `bytes` under `hash` (their SHA-256). Keeping the same bytes again is harmless.
     fn put(&self, hash: &PsoKey, bytes: &[u8]);
     fn get(&self, hash: &PsoKey) -> Option<Vec<u8>>;
+    /// Writes what the store has gathered; a store that keeps nothing back has nothing to do.
+    fn flush(&self) {}
 }
 
 /// A [`BytecodeStore`] in memory, for tests and for runs without a shader database.
@@ -697,6 +699,7 @@ impl SeenLog {
         payload.extend(encode(pso));
         appender.pending.extend(frame(PIPELINE, &payload));
         if appender.pending.len() >= WRITE_BATCH {
+            self.bytecode.flush();
             appender.write_pending().map_err(|e| self.io_error(e))?;
         }
         Ok(true)
@@ -709,15 +712,17 @@ impl SeenLog {
         }
     }
 
-    /// Hands the records gathered so far to the operating system.
+    /// Hands the records gathered so far, and the shaders they name, to the operating system.
     pub fn write_pending(&self) -> Result<(), SeenError> {
         let mut appender = self.appender.lock().expect("seen log");
+        self.bytecode.flush();
         appender.write_pending().map_err(|e| self.io_error(e))
     }
 
     /// Writes the records gathered so far, then what the operating system is holding back.
     pub fn flush(&self) -> Result<(), SeenError> {
         let mut appender = self.appender.lock().expect("seen log");
+        self.bytecode.flush();
         appender.write_pending().map_err(|e| self.io_error(e))?;
         appender.file.sync_data().map_err(|e| self.io_error(e))
     }
