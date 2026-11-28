@@ -324,6 +324,10 @@ fn convert_into(
                 .commands
                 .push(Command::SetBlendFactor(factor.unwrap_or([1.0; 4]))),
             C::SetStencilRef(value) => out.commands.push(Command::SetStencilRef(*value)),
+            C::SetDepthBounds(min, max) => out.commands.push(Command::SetDepthBounds {
+                min: *min,
+                max: *max,
+            }),
             C::ResourceBarrier(list) => resource_barriers(r, out, list),
             C::EnhancedBarrier(groups) => enhanced_barriers(r, out, groups),
             C::SetDescriptorHeaps(heaps) => out

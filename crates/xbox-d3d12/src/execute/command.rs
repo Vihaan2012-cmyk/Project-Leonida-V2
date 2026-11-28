@@ -208,6 +208,10 @@ pub enum Command {
     SetScissors(Rects),
     SetBlendFactor([f32; 4]),
     SetStencilRef(u32),
+    SetDepthBounds {
+        min: f32,
+        max: f32,
+    },
     /// `IASetPrimitiveTopology`, a `D3D_PRIMITIVE_TOPOLOGY` value.
     SetTopology(u32),
     SetVertexBuffers {
@@ -333,6 +337,7 @@ impl Command {
                 | Command::SetScissors(_)
                 | Command::SetBlendFactor(_)
                 | Command::SetStencilRef(_)
+                | Command::SetDepthBounds { .. }
                 | Command::SetTopology(_)
                 | Command::SetVertexBuffers { .. }
                 | Command::SetIndexBuffer(_)

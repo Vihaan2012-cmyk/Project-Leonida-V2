@@ -10,10 +10,12 @@ use std::collections::HashSet;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::com::{ClassImpl, c_str, method};
 use super::tasks::{self, AsyncBlock};
 use super::{E_FAIL, E_INVALIDARG, E_NOTIMPL, E_POINTER, HR_INSUFFICIENT_BUFFER, S_OK, saves_dir};
+use crate::trace::note;
 
 type This = *mut c_void;
 
@@ -31,6 +33,17 @@ const MAX_NAME: usize = 256;
 const BLOB_ENTRY: usize = 24;
 
 static LIVE: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
+static NOTES: AtomicUsize = AtomicUsize::new(0);
+
+const MAX_NOTES: usize = 64;
+
+/// What a boot should show of the save traffic: the first calls and every failure, capped so a save made every
+/// few minutes cannot fill the trace.
+fn noted(text: String) {
+    if NOTES.fetch_add(1, Ordering::Relaxed) < MAX_NOTES {
+        note(text);
+    }
+}
 
 fn track(handle: usize) {
     LIVE.lock()
@@ -247,6 +260,7 @@ fn user_root() -> PathBuf {
 fn open_provider() -> usize {
     let root = user_root();
     let _ = std::fs::create_dir_all(&root);
+    noted(format!("XGameSave provider opened on {}", root.display()));
     let handle = Box::into_raw(Box::new(Provider { root })) as usize;
     track(handle);
     handle
@@ -526,6 +540,9 @@ unsafe extern "win64" fn create_container(
     // SAFETY: a string or null.
     let name = unsafe { c_str(name) }.unwrap_or_default();
     if !valid_container_name(&name) {
+        noted(format!(
+            "XGameSaveCreateContainer: the name {name:?} is not a valid container name"
+        ));
         return E_GS_INVALID_CONTAINER_NAME;
     }
     let container = Box::into_raw(Box::new(Container {
@@ -602,8 +619,14 @@ fn pack(container: &Container, names: Option<Vec<String>>) -> Result<Vec<u8>, i3
             .into_iter()
             .map(|name| {
                 std::fs::read(container.dir.join(encode(&name)))
+                    .map_err(|_| {
+                        noted(format!(
+                            "XGameSave read: blob {name:?} is not in container {:?}",
+                            container.name
+                        ));
+                        E_GS_BLOB_NOT_FOUND
+                    })
                     .map(|bytes| (name, bytes))
-                    .map_err(|_| E_GS_BLOB_NOT_FOUND)
             })
             .collect::<Result<_, _>>()?,
         None => blobs(&container.dir)
@@ -864,6 +887,28 @@ unsafe extern "win64" fn submit_blob_delete(_: This, update: usize, name: *const
     S_OK
 }
 
+/// [`commit`], and a note of what it did.
+fn commit_noted(dir: &Path, display_name: &str, ops: &[Op]) -> i32 {
+    let result = commit(dir, display_name, ops);
+    let (mut writes, mut bytes, mut deletes) = (0, 0, 0);
+    for op in ops {
+        match op {
+            Op::Write(_, data) => {
+                writes += 1;
+                bytes += data.len();
+            }
+            Op::Delete(_) => deletes += 1,
+        }
+    }
+    let at = dir
+        .file_name()
+        .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    noted(format!(
+        "XGameSave update of {at}: {writes} blobs written ({bytes} bytes), {deletes} deleted: result {result:#x}"
+    ));
+    result
+}
+
 fn commit(dir: &Path, display_name: &str, ops: &[Op]) -> i32 {
     let new_bytes: u64 = ops
         .iter()
@@ -914,7 +959,7 @@ unsafe extern "win64" fn submit_update(_: This, update: usize) -> i32 {
     let Some(update) = update_of(update) else {
         return E_GS_HANDLE_EXPIRED;
     };
-    let result = commit(&update.dir, &update.display_name, &update.ops);
+    let result = commit_noted(&update.dir, &update.display_name, &update.ops);
     if result >= 0 {
         update.ops.clear();
     }
@@ -937,7 +982,7 @@ unsafe extern "win64" fn submit_update_async(
     // SAFETY: the program's block.
     unsafe {
         tasks::begin_one_shot(block, "XGameSaveSubmitUpdateAsync", move || {
-            (commit(&dir, &display_name, &ops), Vec::new())
+            (commit_noted(&dir, &display_name, &ops), Vec::new())
         })
     }
 }

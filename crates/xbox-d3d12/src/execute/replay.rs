@@ -60,6 +60,7 @@ pub struct ReplayStats {
     pub scissor_sets: u32,
     pub blend_sets: u32,
     pub stencil_sets: u32,
+    pub depth_bounds_sets: u32,
     pub topology_sets: u32,
     pub vertex_binds: u32,
     pub index_binds: u32,
@@ -145,6 +146,7 @@ struct DynamicDirty {
     scissor: bool,
     blend: bool,
     stencil: bool,
+    depth_bounds: bool,
 }
 
 impl DynamicDirty {
@@ -154,11 +156,12 @@ impl DynamicDirty {
             scissor: true,
             blend: true,
             stencil: true,
+            depth_bounds: true,
         }
     }
 
     fn any(&self) -> bool {
-        self.viewport || self.scissor || self.blend || self.stencil
+        self.viewport || self.scissor || self.blend || self.stencil || self.depth_bounds
     }
 }
 
@@ -187,6 +190,7 @@ pub struct Replayer<'a> {
     scissors: Rects,
     blend_factor: [f32; 4],
     stencil_ref: u32,
+    depth_bounds: [f32; 2],
     topology: Option<u32>,
     dirty: DynamicDirty,
     /// The topology the command buffer holds; `None` when the bound pipeline does not take it dynamically.
@@ -217,6 +221,7 @@ impl<'a> Replayer<'a> {
             scissors: Rects::new(),
             blend_factor: [1.0; 4],
             stencil_ref: 0,
+            depth_bounds: [0.0, 1.0],
             topology: None,
             dirty: DynamicDirty::all(),
             topology_applied: None,
@@ -429,6 +434,13 @@ impl<'a> Replayer<'a> {
                 if self.stencil_ref != *value {
                     self.stencil_ref = *value;
                     self.dirty.stencil = true;
+                }
+            }
+            Command::SetDepthBounds { min, max } => {
+                let bounds = [min.clamp(0.0, 1.0), max.clamp(0.0, 1.0)];
+                if self.depth_bounds != bounds {
+                    self.depth_bounds = bounds;
+                    self.dirty.depth_bounds = true;
                 }
             }
             Command::SetTopology(value) => self.topology = Some(*value),

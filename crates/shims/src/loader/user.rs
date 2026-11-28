@@ -9,11 +9,14 @@
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::com::{ClassImpl, method, write_c_str};
 use super::tasks::{self, AsyncBlock};
-use super::{E_FAIL, E_INVALIDARG, E_NOTIMPL, E_POINTER, HR_INSUFFICIENT_BUFFER, S_OK};
+use super::{
+    E_FAIL, E_INVALIDARG, E_NOTIMPL, E_POINTER, HR_INSUFFICIENT_BUFFER, HR_NOT_SUPPORTED, S_OK,
+};
+use crate::trace::note;
 
 type This = *mut c_void;
 
@@ -25,6 +28,9 @@ const E_GAMEUSER_FAILED_TO_RESOLVE: i32 = 0x8924_5107_u32 as i32;
 const E_GAMEUSER_FAILED_TO_GET_TOKEN: i32 = 0x8924_5111_u32 as i32;
 
 static HANDLES: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
+static DENIED: Mutex<Option<HashSet<u32>>> = Mutex::new(None);
+static ADDED: AtomicBool = AtomicBool::new(false);
+static REFUSED: AtomicBool = AtomicBool::new(false);
 static TOKENS: AtomicU64 = AtomicU64::new(1 << 40);
 
 /// A new handle on the one user.
@@ -118,6 +124,12 @@ unsafe extern "win64" fn add_result(_: This, block: *mut AsyncBlock, out: *mut u
     if result >= 0 {
         // SAFETY: writable, checked.
         unsafe { *out = new_handle() };
+        if !ADDED.swap(true, Ordering::Relaxed) {
+            note(format!(
+                "XUserAddAsync: the local user {} signed in offline, xuid {OFFLINE_XUID:#x}",
+                gamertag()
+            ));
+        }
     }
     result
 }
@@ -248,6 +260,17 @@ unsafe extern "win64" fn check_privilege(
     reason: *mut u32,
 ) -> i32 {
     let allowed = !NETWORK_PRIVILEGES.contains(&privilege);
+    if !allowed
+        && DENIED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(HashSet::new)
+            .insert(privilege)
+    {
+        note(format!(
+            "XUserCheckPrivilege: privilege {privilege} is denied, there is no Xbox network"
+        ));
+    }
     if !reason.is_null() {
         // SAFETY: writable, checked.
         unsafe { *reason = if allowed { 0 } else { DENIED_UNKNOWN } };
@@ -327,8 +350,42 @@ unsafe extern "win64" fn is_sign_out_present(_: This) -> u8 {
     0
 }
 
+/// The one user is the offline identity the game runs as; it cannot be signed out.
+unsafe extern "win64" fn sign_out_async(_: This, user: usize, block: *mut AsyncBlock) -> i32 {
+    if block.is_null() {
+        return E_POINTER;
+    }
+    if !valid(user) {
+        return E_INVALIDARG;
+    }
+    // SAFETY: the program's block.
+    unsafe {
+        tasks::begin_one_shot(block, "XUserSignOutAsync", || {
+            (HR_NOT_SUPPORTED, Vec::new())
+        })
+    }
+}
+
+unsafe extern "win64" fn sign_out_result(_: This, block: *mut AsyncBlock) -> i32 {
+    // SAFETY: the program's block.
+    unsafe { tasks::one_shot_result(block, "XUserSignOutAsync", 0, std::ptr::null_mut()) }
+}
+
+/// The platform prompts (remote connect, SPOP) never appear, so handlers are accepted and never called.
+unsafe extern "win64" fn platform_handlers(_: This) -> i32 {
+    S_OK
+}
+
+/// There is no prompt to cancel or complete.
+unsafe extern "win64" fn platform_no_prompt(_: This) -> i32 {
+    E_INVALIDARG
+}
+
 /// Token, signature and Microsoft account token requests fail before they start.
 unsafe extern "win64" fn token_failure(_: This) -> i32 {
+    if !REFUSED.swap(true, Ordering::Relaxed) {
+        note("XUser token, signature or picture request refused: there is no Xbox network".into());
+    }
     E_GAMEUSER_FAILED_TO_GET_TOKEN
 }
 
@@ -418,6 +475,15 @@ pub(super) fn impls() -> Vec<ClassImpl> {
                 method!("XUserGetMsaTokenSilentlyResultSize", token_failure),
                 method!("XUserIsStoreUser", is_store_user),
                 method!("XUserIsSignOutPresent", is_sign_out_present),
+                method!("XUserSignOutAsync", sign_out_async),
+                method!("XUserSignOutResult", sign_out_result),
+                method!(
+                    "XUserPlatformRemoteConnectSetEventHandlers",
+                    platform_handlers
+                ),
+                method!("XUserPlatformRemoteConnectCancelPrompt", platform_no_prompt),
+                method!("XUserPlatformSpopPromptSetEventHandlers", platform_handlers),
+                method!("XUserPlatformSpopPromptComplete", platform_no_prompt),
             ],
             failure: E_NOTIMPL,
         },

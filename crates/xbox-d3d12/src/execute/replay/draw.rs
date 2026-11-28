@@ -43,7 +43,7 @@ impl Replayer<'_> {
         self.bind(BindPoint::Graphics, pipeline)?;
         let mesh = pipeline.kind == PipelineKind::Mesh;
         if self.dirty.any() {
-            self.apply_dynamic();
+            self.apply_dynamic(pipeline.depth_bounds);
         }
         if mesh {
             return Ok(());
@@ -116,7 +116,7 @@ impl Replayer<'_> {
     }
 
     /// Sets the dynamic state the list changed since the last draw.
-    fn apply_dynamic(&mut self) {
+    fn apply_dynamic(&mut self, depth_bounds: bool) {
         let (d, cb) = (&self.ctx.device, self.cb);
         let area = self.render_area(self.colors.iter().copied().chain(self.depth));
         if self.dirty.viewport {
@@ -174,6 +174,11 @@ impl Replayer<'_> {
             };
             self.report.stats.stencil_sets += 1;
         }
+        if self.dirty.depth_bounds && depth_bounds {
+            // SAFETY: as above; the bounds are clamped to 0..=1 when recorded.
+            unsafe { d.cmd_set_depth_bounds(cb, self.depth_bounds[0], self.depth_bounds[1]) };
+            self.report.stats.depth_bounds_sets += 1;
+        }
         self.dirty = Default::default();
     }
 
@@ -198,6 +203,9 @@ impl Replayer<'_> {
                     }
                 }
                 self.vertex.pipeline_bound(mask);
+                if pipeline.depth_bounds {
+                    self.dirty.depth_bounds = true;
+                }
                 if pipeline.kind == PipelineKind::Mesh {
                     self.topology_applied = None;
                 }
