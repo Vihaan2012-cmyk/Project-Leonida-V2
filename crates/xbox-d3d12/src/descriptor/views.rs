@@ -562,11 +562,17 @@ pub fn uav(
     }
 }
 
-/// `CreateConstantBufferView`: a raw V# over `size` bytes at the buffer address.
+/// The stride of a constant buffer's V#: one float4. The title's shaders index constant arrays with
+/// `buffer_load_dwordx4 ... idxen` and an index in float4s (`4 * k + 2` for a UI batch's rows), which the hardware
+/// multiplies by the descriptor's stride; with none every index read the first row.
+pub const CONSTANT_STRIDE: u32 = 16;
+
+/// `CreateConstantBufferView`: a V# over `size` bytes at the buffer address, bounds-checked by byte offset, whose
+/// records are float4s.
 pub fn cbv(address: u64, size: u32) -> Slot {
     v_slot(Buffer {
         address,
-        stride: 0,
+        stride: CONSTANT_STRIDE,
         num_records: size,
         out_of_bounds: OutOfBounds::Raw,
         ..Buffer::default()

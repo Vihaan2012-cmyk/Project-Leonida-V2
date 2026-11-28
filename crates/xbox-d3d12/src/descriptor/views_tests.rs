@@ -315,12 +315,12 @@ fn texture_uavs_name_one_mip() {
 }
 
 #[test]
-fn constant_buffers_are_raw_descriptors_of_their_size() {
+fn constant_buffers_are_float4_records_checked_by_byte_offset() {
     let slot = cbv(0x12_3456_7800, 256);
     let b = decode_buffer(&v_words(slot)).unwrap();
     assert_eq!(
         (b.address, b.stride, b.num_records, b.out_of_bounds),
-        (0x12_3456_7800, 0, 256, OutOfBounds::Raw)
+        (0x12_3456_7800, 16, 256, OutOfBounds::Raw)
     );
     assert_eq!(slot[4..], [0; 4]);
 }
