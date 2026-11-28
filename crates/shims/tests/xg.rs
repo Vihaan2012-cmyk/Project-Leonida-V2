@@ -388,8 +388,8 @@ mod exports {
         let width = |i: usize| u32::from_le_bytes(entries[i][0..4].try_into().unwrap());
         let height = |i: usize| u16::from_le_bytes(entries[i][4..6].try_into().unwrap());
         let start = |i: usize| u32::from_le_bytes(entries[i][8..12].try_into().unwrap());
-        assert_eq!((width(0), height(0), start(0)), (2, 2, 0));
-        assert_eq!((width(1), height(1), start(1)), (1, 1, 4));
+        assert_eq!((width(0), height(0), start(0)), (2, 2, 2));
+        assert_eq!((width(1), height(1), start(1)), (1, 1, 1));
         assert_eq!(width(2), 0);
         let release: Release = slot(computer, 1);
         // SAFETY: the one reference this call made.
@@ -517,21 +517,23 @@ fn tiling_counts_64k_tiles_and_packs_small_mips() {
     assert_eq!(t.shape, [512, 256, 1]);
     assert_eq!((t.standard_mips, t.packed_mips), (2, 9));
     assert_eq!(t.total_tiles, 8 + 2 + 1);
-    assert_eq!(t.packed_start_tile, 10);
+    assert_eq!((t.packed_tiles, t.packed_start_tile), (1, 0));
     assert_eq!(t.subresources[0].width_tiles, 2);
     assert_eq!(t.subresources[0].height_tiles, 4);
-    assert_eq!(t.subresources[1].start_tile, 8);
+    assert_eq!(t.subresources[0].start_tile, 1 + 2);
+    assert_eq!(t.subresources[1].start_tile, 1);
     assert_eq!(t.subresources[2].start_tile, NO_TILE);
-    // A texture smaller than a tile is all packed.
+    // A single mip smaller than a tile is a standalone mip padded to one tile, as the layout stores it.
     let t = resource_tiling(&tex(64, 64, 1, 28, SwizzleMode::SW_64KB_D)).unwrap();
-    assert_eq!((t.standard_mips, t.packed_mips, t.total_tiles), (0, 1, 1));
-    // An array keeps every slice's chain together.
+    assert_eq!((t.standard_mips, t.packed_mips, t.total_tiles), (1, 0, 1));
+    // An array keeps every slice's chain together, the second slice one chain further on.
     let mut spec = tex(256, 256, 3, 28, SwizzleMode::SW_64KB_D);
     spec.depth = 3;
     let t = resource_tiling(&spec).unwrap();
     assert_eq!(t.total_tiles, 3 * (4 + 1 + 1));
     assert_eq!(t.subresources.len(), 9);
-    assert_eq!(t.subresources[3].start_tile, 6);
+    assert_eq!(t.subresources[0].start_tile, 2);
+    assert_eq!(t.subresources[3].start_tile, 6 + 2);
     // Volumes use the standard 3D tile.
     let t = resource_tiling(&TextureSpec {
         dimension: Dimension::D3,
@@ -542,6 +544,79 @@ fn tiling_counts_64k_tiles_and_packs_small_mips() {
     assert_eq!(t.shape, [32, 32, 16]);
     assert_eq!(t.total_tiles, 2 * 2 * 2);
     assert!(resource_tiling(&tex(64, 64, 1, 9999, SwizzleMode::SW_64KB_D)).is_err());
+}
+
+/// What the title makes of the answer (`sub_003441f0` and `sub_051fb680`): per standard mip the start tile
+/// and the grid, the packed entry last as the slice's tiles minus the standard ones, each in 16-page tiles.
+fn title_spans(t: &shims::xg::tiling::Tiling, slices: u32) -> Vec<(u32, u32)> {
+    let standard = usize::from(t.standard_mips);
+    let grids = &t.subresources[..standard];
+    let used: u32 = grids
+        .iter()
+        .map(|g| g.width_tiles * u32::from(g.height_tiles))
+        .sum();
+    let mut spans: Vec<(u32, u32)> = grids
+        .iter()
+        .map(|g| {
+            (
+                g.start_tile * 16,
+                g.width_tiles * u32::from(g.height_tiles) * 16,
+            )
+        })
+        .collect();
+    spans.push((0, (t.total_tiles / slices - used) * 16));
+    spans
+}
+
+#[test]
+fn the_titles_spans_follow_the_pack_smallest_first() {
+    // 512x512 BC7 over a full chain: the tail tile, a 16-page mip 1, a 64-page mip 0, back to back.
+    let t = resource_tiling(&tex(512, 512, 0, 98, SwizzleMode::SW_64KB_S)).unwrap();
+    assert_eq!((t.standard_mips, t.packed_mips, t.total_tiles), (2, 8, 6));
+    assert_eq!(title_spans(&t, 1), [(32, 64), (16, 16), (0, 16)]);
+    // One standard mip of eight tiles after the tail tile: 128 pages at page 16.
+    let t = resource_tiling(&tex(1024, 512, 0, 98, SwizzleMode::SW_64KB_D)).unwrap();
+    assert_eq!(title_spans(&t, 1).last(), Some(&(0, 16)));
+    let spans = title_spans(&t, 1);
+    for pair in spans.windows(2) {
+        assert_eq!(pair[1].0 + pair[1].1, pair[0].0);
+    }
+    assert_eq!(spans[0].0 + spans[0].1, t.total_tiles * 16);
+    // An array shares the rule: per slice the same chain.
+    let mut spec = tex(512, 512, 0, 98, SwizzleMode::SW_64KB_S);
+    spec.depth = 4;
+    let t = resource_tiling(&spec).unwrap();
+    assert_eq!(t.total_tiles, 4 * 6);
+    assert_eq!(title_spans(&t, 4), [(32, 64), (16, 16), (0, 16)]);
+    // A cube has six slices of one chain.
+    let mut spec = tex(512, 512, 0, 98, SwizzleMode::SW_64KB_S);
+    spec.cube = true;
+    let t = resource_tiling(&spec).unwrap();
+    assert_eq!(t.total_tiles, 6 * 6);
+    assert_eq!(title_spans(&t, 6), [(32, 64), (16, 16), (0, 16)]);
+}
+
+#[test]
+fn tiling_takes_the_layouts_tail_rule_not_the_either_side_rule() {
+    // BC7 tile is 256x256 texels. In a 512x256 chain mip 1 is 256x128: half a tile high, so D3D12 packs it
+    // and everything after, but the layout keeps it standalone (a tail needs the width within half a tile
+    // and the height within one tile), so the standard mips are the layout's two.
+    let spec = tex(512, 256, 3, 98, SwizzleMode::SW_64KB_S);
+    let t = resource_tiling(&spec).unwrap();
+    let l = compute(&spec).unwrap();
+    assert_eq!(u32::from(t.standard_mips), l.first_tail);
+    assert_eq!((t.standard_mips, t.packed_mips), (2, 1));
+    assert_eq!(t.total_tiles as u64, l.size / 65536);
+    assert_eq!(t.total_tiles, 2 + 1 + 1);
+}
+
+#[test]
+fn tiling_in_a_4k_mode_counts_4k_tiles() {
+    let t = resource_tiling(&tex(512, 512, 0, 98, SwizzleMode::SW_4KB_S)).unwrap();
+    let l = compute(&tex(512, 512, 0, 98, SwizzleMode::SW_4KB_S)).unwrap();
+    assert_eq!(t.total_tiles as u64, l.size / 4096);
+    assert_eq!(t.shape, [64, 64, 1]);
+    assert_eq!(t.packed_start_tile, 0);
 }
 
 fn fill(len: usize, salt: u8) -> Vec<u8> {

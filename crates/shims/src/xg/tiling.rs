@@ -1,10 +1,21 @@
-//! `GetResourceTiling`: the answer of `ID3D12Device::GetResourceTiling` for a texture, in 64 KiB tiles.
+//! `GetResourceTiling`: the answer of `ID3D12Device::GetResourceTiling` for a texture, in the tiles of its
+//! swizzle mode (64 KiB for the 64 KiB modes).
 //!
 //! The title calls the computer's slot 10 with that method's six arguments (a tile count, a packed-mip
 //! description, a tile shape, an in-out subresource count, the first subresource, and the per-subresource
-//! tilings) and keeps the standard mip count, the packed tile count and each mip's tile grid.
+//! tilings) and turns the answer into the start and size arrays of its resource slot (`sub_003441f0`,
+//! `sub_051fb680`): per standard mip the grid's width and height bytes and the low 16 bits of its start
+//! tile, for the packed mips the tile count of the whole slice minus the standard mips', and the start
+//! tile of every entry times 16 pages. Three things in that code fix the answer's shape:
+//!
+//! - the pack stores a resource smallest first, so the title reads the tail at tile 0 and a bigger mip
+//!   further on: `start` must grow as the mip number falls, the packed tail first;
+//! - the standard mips are the ones the console's layout keeps in tiles of their own, which is the
+//!   address library's tail rule (`layout::compute`), not the "either side under a tile" rule of
+//!   D3D12; the title merges surplus standard mips into the tail but cannot invent missing ones;
+//! - arrays answer slice 0's chain; later slices follow one slice's tiles apart.
 
-use super::layout::{Dimension, LayoutError, TextureSpec, format_info};
+use super::layout::{Dimension, LayoutError, TextureSpec, compute_slice_major, format_info};
 
 /// `D3D12_SUBRESOURCE_TILING`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,30 +43,24 @@ pub struct Tiling {
 /// A packed mip's tiling entry has no start tile.
 pub const NO_TILE: u32 = u32::MAX;
 
-/// One tile in elements: the 64 KiB tile of the console's modes (2D) or the standard volume tile.
-fn tile_elements(dimension: Dimension, element: u32) -> Result<[u32; 3], LayoutError> {
+/// One tile in elements of the standard volume tile (volumes have no mip tail in the layout code).
+fn volume_tile(element: u32) -> Result<[u32; 3], LayoutError> {
     if !matches!(element, 1 | 2 | 4 | 8 | 16) {
         return Err(LayoutError::Unsupported(
             "element sizes of 3 or 12 bytes in tiles",
         ));
     }
-    let log = element.trailing_zeros();
-    Ok(match dimension {
-        Dimension::D2 => [1 << (8 - log / 2), 1 << (8 - log.div_ceil(2)), 1],
-        Dimension::D3 => {
-            const VOLUME: [[u32; 3]; 5] = [
-                [64, 32, 32],
-                [32, 32, 32],
-                [32, 32, 16],
-                [32, 16, 16],
-                [16, 16, 16],
-            ];
-            VOLUME[log as usize]
-        }
-    })
+    const VOLUME: [[u32; 3]; 5] = [
+        [64, 32, 32],
+        [32, 32, 32],
+        [32, 32, 16],
+        [32, 16, 16],
+        [16, 16, 16],
+    ];
+    Ok(VOLUME[element.trailing_zeros() as usize])
 }
 
-pub fn resource_tiling(spec: &TextureSpec) -> Result<Tiling, LayoutError> {
+fn volume_tiling(spec: &TextureSpec) -> Result<Tiling, LayoutError> {
     let (element, block) = format_info(spec.format).ok_or(LayoutError::Format(spec.format))?;
     if spec.width == 0 || spec.height == 0 || spec.depth == 0 {
         return Err(LayoutError::Dimensions {
@@ -64,13 +69,7 @@ pub fn resource_tiling(spec: &TextureSpec) -> Result<Tiling, LayoutError> {
             depth: spec.depth,
         });
     }
-    let volume = spec.dimension == Dimension::D3;
-    let full = 32
-        - spec
-            .width
-            .max(spec.height)
-            .max(if volume { spec.depth } else { 1 })
-            .leading_zeros();
+    let full = 32 - spec.width.max(spec.height).max(spec.depth).leading_zeros();
     let mips = if spec.mips == 0 { full } else { spec.mips };
     if mips > full {
         return Err(LayoutError::Mips {
@@ -79,17 +78,12 @@ pub fn resource_tiling(spec: &TextureSpec) -> Result<Tiling, LayoutError> {
             height: spec.height,
         });
     }
-    let [tw, th, td] = tile_elements(spec.dimension, element)?;
-    let slices = if volume {
-        1
-    } else {
-        spec.depth * if spec.cube { 6 } else { 1 }
-    };
+    let [tw, th, td] = volume_tile(element)?;
     let extent = |i: u32| {
         (
             (spec.width.div_ceil(block) >> i).max(1),
             (spec.height.div_ceil(block) >> i).max(1),
-            if volume { (spec.depth >> i).max(1) } else { 1 },
+            (spec.depth >> i).max(1),
         )
     };
     // A mip is packed once either side is smaller than a tile, and every later one with it.
@@ -101,34 +95,71 @@ pub fn resource_tiling(spec: &TextureSpec) -> Result<Tiling, LayoutError> {
         .count() as u32;
     let packed = mips - standard;
     let packed_tiles = u32::from(packed > 0);
-
-    let mut per_slice = Vec::new();
-    let mut tiles_in_slice = 0u32;
-    for i in 0..mips {
-        if i < standard {
-            let (w, h, d) = extent(i);
-            let grid = SubresourceTiling {
-                width_tiles: w.div_ceil(tw),
-                height_tiles: h.div_ceil(th) as u16,
-                depth_tiles: d.div_ceil(td) as u16,
-                start_tile: tiles_in_slice,
-            };
-            tiles_in_slice +=
-                grid.width_tiles * u32::from(grid.height_tiles) * u32::from(grid.depth_tiles);
-            per_slice.push(grid);
-        } else {
-            per_slice.push(SubresourceTiling {
-                width_tiles: 0,
-                height_tiles: 0,
-                depth_tiles: 0,
-                start_tile: NO_TILE,
-            });
-        }
+    let mut grids = Vec::new();
+    let mut next = packed_tiles;
+    for i in (0..standard).rev() {
+        let (w, h, d) = extent(i);
+        let grid = SubresourceTiling {
+            width_tiles: w.div_ceil(tw),
+            height_tiles: h.div_ceil(th) as u16,
+            depth_tiles: d.div_ceil(td) as u16,
+            start_tile: next,
+        };
+        next += grid.width_tiles * u32::from(grid.height_tiles) * u32::from(grid.depth_tiles);
+        grids.push(grid);
     }
-    let standard_tiles = tiles_in_slice;
-    let slice_tiles = standard_tiles + packed_tiles;
-    let mut subresources = Vec::with_capacity((mips * slices) as usize);
-    for slice in 0..slices {
+    grids.reverse();
+    let mut subresources = grids;
+    subresources.extend((standard..mips).map(|_| packed_entry()));
+    Ok(Tiling {
+        total_tiles: next,
+        standard_mips: standard as u8,
+        packed_mips: packed as u8,
+        packed_tiles,
+        packed_start_tile: 0,
+        shape: [tw * block, th * block, td],
+        subresources,
+    })
+}
+
+fn packed_entry() -> SubresourceTiling {
+    SubresourceTiling {
+        width_tiles: 0,
+        height_tiles: 0,
+        depth_tiles: 0,
+        start_tile: NO_TILE,
+    }
+}
+
+/// The tiling of a texture as the console's layout stores it: the packed tail in the first tile, then the
+/// standard mips smallest first, each slice holding its whole chain.
+pub fn resource_tiling(spec: &TextureSpec) -> Result<Tiling, LayoutError> {
+    if spec.dimension == Dimension::D3 {
+        return volume_tiling(spec);
+    }
+    let layout = compute_slice_major(spec)?;
+    let tile = spec
+        .swizzle
+        .tile_bytes()?
+        .ok_or(LayoutError::Unsupported("tiling of a linear texture"))?;
+    let tile = u64::from(tile);
+    let tiles = |bytes: u64| (bytes / tile) as u32;
+    let mips = layout.mips.len();
+    let standard = (layout.first_tail as usize).min(mips);
+    let packed = mips - standard;
+    let slice_tiles = tiles(layout.slice_bytes.max(tile));
+    let mut per_slice = Vec::with_capacity(mips);
+    for mip in &layout.mips[..standard] {
+        per_slice.push(SubresourceTiling {
+            width_tiles: mip.padded_width_elements / layout.tile_width_elements,
+            height_tiles: (mip.padded_height_elements / layout.tile_height_elements) as u16,
+            depth_tiles: 1,
+            start_tile: tiles(mip.offset),
+        });
+    }
+    per_slice.extend((standard..mips).map(|_| packed_entry()));
+    let mut subresources = Vec::with_capacity(mips * layout.slices as usize);
+    for slice in 0..layout.slices {
         for grid in &per_slice {
             let mut grid = *grid;
             if grid.start_tile != NO_TILE {
@@ -138,12 +169,16 @@ pub fn resource_tiling(spec: &TextureSpec) -> Result<Tiling, LayoutError> {
         }
     }
     Ok(Tiling {
-        total_tiles: slice_tiles * slices,
+        total_tiles: slice_tiles * layout.slices,
         standard_mips: standard as u8,
         packed_mips: packed as u8,
-        packed_tiles,
-        packed_start_tile: if packed > 0 { standard_tiles } else { 0 },
-        shape: [tw * block, th * block, td],
+        packed_tiles: u32::from(packed > 0),
+        packed_start_tile: 0,
+        shape: [
+            layout.tile_width_elements * layout.block,
+            layout.tile_height_elements * layout.block,
+            1,
+        ],
         subresources,
     })
 }
