@@ -23,7 +23,7 @@ const CONTEXT_FULL: u32 = 0x0010_000B;
 #[repr(C, align(16))]
 struct Aligned(CONTEXT);
 
-fn thread_ids() -> Vec<u32> {
+pub(super) fn thread_ids() -> Vec<u32> {
     let mut ids = Vec::new();
     // SAFETY: a snapshot of this system's threads, read with a correctly sized entry and closed by dropping.
     unsafe {
