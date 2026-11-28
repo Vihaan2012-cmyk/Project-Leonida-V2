@@ -179,7 +179,8 @@ impl ExecTimings {
         let n = self.submissions.max(1);
         let ms = |d: Duration| d.as_secs_f64() * 1000.0 / f64::from(n);
         format!(
-            "{} submissions, ms each: prepare {:.2}, convert {:.2}, bindless {:.2}, memory {:.2}, record {:.2},              end {:.2}, submit {:.2}, gpu {:.2}, finish {:.2}, total {:.2}",
+            "{} submissions, ms each: prepare {:.2}, convert {:.2}, bindless {:.2}, memory {:.2}, record {:.2}, \
+             end {:.2}, submit {:.2}, gpu {:.2}, finish {:.2}, total {:.2}",
             self.submissions,
             ms(self.prepare),
             ms(self.convert),
