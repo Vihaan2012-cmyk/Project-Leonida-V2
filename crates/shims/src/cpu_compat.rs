@@ -23,8 +23,9 @@
 //!
 //! A `length` of 0 means 64. A REX prefix between the mandatory prefix and `0F` selects `xmm8`-`xmm15`.
 //!
-//! Each emulated instruction costs an exception; the first one at each address is noted with its count so far,
-//! and a hot site can be patched instead.
+//! Each emulated instruction costs an exception; the first one at each address is noted with its count so far.
+//! A site that keeps faulting is patched in memory after `PATCH_AFTER` hits (see [`patch`]); `LEONIDA_CPU_PATCH=0`
+//! keeps everything emulated.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -36,9 +37,13 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
 
 use crate::trace::{image_offset, note};
 
+pub mod patch;
+
 const ILLEGAL_INSTRUCTION: i32 = 0xC000_001Du32 as i32;
 const EXCEPTION_CONTINUE_EXECUTION: i32 = -1;
 const LINE: u64 = 64;
+/// How many times a site is emulated before it is patched.
+const PATCH_AFTER: u32 = 4;
 
 /// What the faulting bytes are, if they are an instruction this module emulates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,14 +187,87 @@ pub fn rdpru(ecx: u32, tsc: u64) -> (u32, u32) {
 
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 static EMULATED: AtomicU64 = AtomicU64::new(0);
-static SITES: Mutex<Option<HashMap<u64, Emulated>>> = Mutex::new(None);
 
-fn first_at(rip: u64, what: Emulated) -> bool {
+/// One address that faulted: what is there, how often it faulted, and whether it has been patched.
+struct Site {
+    what: Emulated,
+    hits: u32,
+    patched: bool,
+}
+static SITES: Mutex<Option<HashMap<u64, Site>>> = Mutex::new(None);
+
+/// What a fault at an address did to the site's record.
+struct Visit {
+    first: bool,
+    patch_now: bool,
+}
+
+fn visit(rip: u64, what: Emulated) -> Visit {
     let mut sites = SITES.lock().unwrap_or_else(|e| e.into_inner());
-    sites
+    let site = sites
         .get_or_insert_with(HashMap::new)
-        .insert(rip, what)
-        .is_none()
+        .entry(rip)
+        .or_insert(Site {
+            what,
+            hits: 0,
+            patched: false,
+        });
+    site.what = what;
+    site.hits += 1;
+    let patch_now = site.hits == PATCH_AFTER && !site.patched;
+    // Marked before the bytes change: a thread whose fault is already on its way finds the new bytes and must
+    // run them, and a failed patch leaves the old bytes, which decode as before.
+    site.patched |= patch_now;
+    Visit {
+        first: site.hits == 1,
+        patch_now,
+    }
+}
+
+/// Whether the site at `rip` has been patched: a thread that faulted on the old bytes may find the new ones.
+fn is_patched(rip: u64) -> bool {
+    let sites = SITES.lock().unwrap_or_else(|e| e.into_inner());
+    sites
+        .as_ref()
+        .and_then(|sites| sites.get(&rip))
+        .is_some_and(|site| site.patched)
+}
+
+/// How many times the instruction at `address` has faulted.
+pub fn hits_at(address: u64) -> u32 {
+    let sites = SITES.lock().unwrap_or_else(|e| e.into_inner());
+    sites
+        .as_ref()
+        .and_then(|sites| sites.get(&address))
+        .map_or(0, |site| site.hits)
+}
+
+/// Patches the site, once, if it has been hit often enough, and notes it.
+fn patch_site(rip: u64, what: Emulated, field: Option<&Field>) {
+    if !patch::enabled() {
+        return;
+    }
+    // SAFETY: `rip` is the start of the instruction that just faulted, which is `what`.
+    let done = unsafe {
+        match (what, field) {
+            (Emulated::Clzero, _) => patch::patch_clzero(rip as usize),
+            (Emulated::Monitorx | Emulated::Mwaitx, _) => patch::patch_wait(rip as usize, what),
+            (Emulated::Insertq, Some(field)) => patch::patch_insertq(rip as usize, field),
+            _ => None,
+        }
+    };
+    match done {
+        Some(text) => {
+            note(format!(
+                "{what:?} at {} {text}; it no longer faults",
+                image_offset(rip as usize)
+            ));
+        }
+        None => note(format!(
+            "{what:?} at {} stays emulated: it cannot be patched exactly",
+            image_offset(rip as usize)
+        )),
+    }
 }
 
 unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
@@ -205,7 +283,12 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
         // SAFETY: as above; an SSE4a field instruction is at most seven bytes long.
         let longer = unsafe { std::ptr::read_unaligned(rip as *const [u8; 7]) };
         let Some(field) = Field::decode(longer) else {
-            return EXCEPTION_CONTINUE_SEARCH;
+            // A site patched while this thread was on its way here holds the new code now: run that.
+            return if is_patched(rip) {
+                EXCEPTION_CONTINUE_EXECUTION
+            } else {
+                EXCEPTION_CONTINUE_SEARCH
+            };
         };
         // SAFETY: the context of a fault on x86-64 carries the XMM registers in its legacy save area.
         let xmm = unsafe { &mut context.Anonymous.FltSave.XmmRegisters };
@@ -218,11 +301,15 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
         } else {
             Emulated::Extrq
         };
-        if first_at(rip, what) {
+        let visit = visit(rip, what);
+        if visit.first {
             note(format!(
                 "{what:?} at {} is emulated (this CPU lacks it); {count} emulated so far",
                 image_offset(rip as usize)
             ));
+        }
+        if visit.patch_now {
+            patch_site(rip, what, Some(&field));
         }
         return EXCEPTION_CONTINUE_EXECUTION;
     };
@@ -244,11 +331,15 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     }
     context.Rip = rip + Emulated::LENGTH;
     let count = EMULATED.fetch_add(1, Ordering::Relaxed) + 1;
-    if first_at(rip, what) {
+    let visit = visit(rip, what);
+    if visit.first {
         note(format!(
             "{what:?} at {} is emulated (this CPU lacks it); {count} emulated so far",
             image_offset(rip as usize)
         ));
+    }
+    if visit.patch_now {
+        patch_site(rip, what, None);
     }
     EXCEPTION_CONTINUE_EXECUTION
 }
