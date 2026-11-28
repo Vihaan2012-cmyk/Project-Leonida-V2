@@ -1,6 +1,7 @@
 //! A [`BytecodeStore`] in a folder: one file per shader, named by the hash of its contents.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use sha2::{Digest, Sha256};
 
@@ -8,12 +9,16 @@ use super::seen::{BytecodeStore, PsoKey};
 
 pub struct DirBytecode {
     dir: PathBuf,
+    made: AtomicBool,
 }
 
 impl DirBytecode {
     /// The folder is made when the first shader is kept.
     pub fn new(dir: impl Into<PathBuf>) -> DirBytecode {
-        DirBytecode { dir: dir.into() }
+        DirBytecode {
+            dir: dir.into(),
+            made: AtomicBool::new(false),
+        }
     }
 
     pub fn dir(&self) -> &Path {
@@ -27,16 +32,21 @@ impl DirBytecode {
 }
 
 impl BytecodeStore for DirBytecode {
+    /// A file of the right length is taken as stored, without reading it back (`get` checks the hash). One that
+    /// is shorter, as a crash mid-write leaves it, is written again.
     fn put(&self, hash: &PsoKey, bytes: &[u8]) {
         let path = self.file(hash);
-        if path.exists() {
+        if std::fs::metadata(&path).is_ok_and(|m| m.len() == bytes.len() as u64) {
             return;
         }
-        let _ = std::fs::create_dir_all(&self.dir);
-        let temporary = path.with_extension("tmp");
-        if std::fs::write(&temporary, bytes).is_ok() && std::fs::rename(&temporary, &path).is_err()
-        {
-            let _ = std::fs::remove_file(&temporary);
+        if !self.made.load(Ordering::Relaxed) {
+            if std::fs::create_dir_all(&self.dir).is_err() {
+                return;
+            }
+            self.made.store(true, Ordering::Relaxed);
+        }
+        if std::fs::write(&path, bytes).is_err() {
+            let _ = std::fs::remove_file(&path);
         }
     }
 
