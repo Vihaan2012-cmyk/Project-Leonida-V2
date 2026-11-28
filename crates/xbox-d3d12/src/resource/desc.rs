@@ -7,6 +7,11 @@ use super::tiling::{TileMode, swizzle};
 
 pub const KIB: u64 = 1024;
 pub const BUFFER_ALIGNMENT: u64 = 64 * KIB;
+/// The small placement a texture may ask for in its description's alignment. The title asks for it for every
+/// texture of at most about 512 KiB and lays those out in 4 KiB tiles (layout `0x105`); it sizes their reads from
+/// the answer, and when the answer came back 64 KiB it read 64 KiB where its packs hold 4 KiB, and stopped on its
+/// own check of compressed block bounds.
+pub const SMALL_ALIGNMENT: u64 = 4 * KIB;
 pub const MSAA_ALIGNMENT: u64 = 4 * 1024 * KIB;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -300,8 +305,16 @@ impl ResourceDesc {
             });
         }
         let info = self.format_info()?;
+        let small = self.alignment == SMALL_ALIGNMENT
+            && match self.storage() {
+                Storage::RowMajor => true,
+                Storage::Tiled(mode) => mode.tile_bytes() <= SMALL_ALIGNMENT,
+                Storage::Unsupported(_) => false,
+            };
         let alignment = if self.sample_count > 1 {
             MSAA_ALIGNMENT
+        } else if small {
+            SMALL_ALIGNMENT
         } else {
             self.alignment.max(BUFFER_ALIGNMENT)
         };

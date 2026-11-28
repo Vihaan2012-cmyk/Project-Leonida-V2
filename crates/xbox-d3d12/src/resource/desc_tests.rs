@@ -166,6 +166,21 @@ fn a_4k_tiled_texture_is_laid_out_in_4k_tiles() {
 }
 
 #[test]
+fn a_4k_tiled_texture_that_asks_for_small_placement_gets_4k_alignment() {
+    let mut small = with_layout(Layout::Swizzle(5));
+    small.alignment = 4096;
+    let info = small.allocation_info().unwrap();
+    assert_eq!((info.size, info.alignment), (8 * 4096, 4096));
+    let mut big_tiles = with_layout(Layout::Swizzle(10));
+    big_tiles.alignment = 4096;
+    let info = big_tiles.allocation_info().unwrap();
+    assert_eq!((info.size, info.alignment), (65536, 65536));
+    let mut linear = with_layout(Layout::Swizzle(0));
+    linear.alignment = 4096;
+    assert_eq!(linear.allocation_info().unwrap().alignment, 4096);
+}
+
+#[test]
 fn a_linear_texture_is_sized_by_rows_not_tiles() {
     let mut desc = with_layout(Layout::Swizzle(0));
     desc.height = 1000;
