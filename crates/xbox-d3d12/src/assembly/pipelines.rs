@@ -12,7 +12,7 @@ use crate::compile_queue::{
     BytecodeStore, DirBytecode, DrawPolicy, PipelineBuilder, PipelineHandle, PipelineService,
     PsoKey, Resolved,
 };
-use crate::pipeline::{ComputePsoDesc, GraphicsPsoDesc, Pipeline, PipelineError};
+use crate::pipeline::{ComputePsoDesc, CreationStats, GraphicsPsoDesc, Pipeline, PipelineError};
 
 /// What the service builds with: the device's `PipelineEnv`, or something that wraps it.
 pub type SharedBuilder = Arc<dyn PipelineBuilder<Built = Arc<Pipeline>>>;
@@ -42,6 +42,10 @@ impl PipelineBuilder for DeviceBuilder {
 
     fn save_cache(&self) -> Result<(), PipelineError> {
         self.0.save_cache()
+    }
+
+    fn creation_stats(&self) -> CreationStats {
+        self.0.creation_stats()
     }
 }
 

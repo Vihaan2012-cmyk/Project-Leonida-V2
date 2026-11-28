@@ -252,13 +252,13 @@ fn pixel_locations(source: &Source, link: &Link) -> Option<AttributeLocations> {
 
 /// The stage a pipeline needs from a translation, filled in as translating the program directly would.
 fn stage_of(
-    wanted: &Wanted,
+    source: &Source,
+    base: Key,
     built: Built,
     uses_code_base: bool,
     stage: Stage,
     link: &Link,
 ) -> Result<TranslatedStage, PipelineError> {
-    let source = &wanted.source;
     let bad = |text: &str| PipelineError::Bytecode(text.to_string());
     let fssm = Fssm::parse(&source.fssm).map_err(|e| PipelineError::Bytecode(e.to_string()))?;
     let CodeRange::Header { start, .. } = fssm.code_range() else {
@@ -282,7 +282,7 @@ fn stage_of(
         uses_code_base,
         code: source.fssm.clone(),
         code_start: start as u32,
-        hash: wanted.base,
+        hash: base,
     };
     match built {
         Built::Compute(spirv) => {
@@ -334,6 +334,31 @@ fn stage_of(
     Ok(out)
 }
 
+/// The stage a pipeline needs from `built`, which was translated from `source`: filled in as the runtime source
+/// does, so a pipeline made from it is the one the game would build for the same program.
+pub fn translated_stage(
+    source: &Source,
+    built: Built,
+    uses_code_base: bool,
+    link: &Link,
+) -> Result<TranslatedStage, PipelineError> {
+    let stage = match &built {
+        Built::Compute(_) => Stage::Compute,
+        Built::Pixel(..) => Stage::Pixel,
+        Built::Vertex(..) | Built::FirstHalf(..) => Stage::Vertex,
+        Built::Geometry(..) => Stage::Geometry,
+        Built::Mesh(_) => Stage::Mesh,
+    };
+    stage_of(
+        source,
+        key_of(&source.fssm),
+        built,
+        uses_code_base,
+        stage,
+        link,
+    )
+}
+
 impl ShaderSource for StoreSource {
     fn translate(
         &self,
@@ -363,7 +388,14 @@ impl ShaderSource for StoreSource {
             return Ok(live);
         }
         let (built, uses_code_base) = self.program(&wanted)?;
-        let made = Arc::new(stage_of(&wanted, built, uses_code_base, stage, link)?);
+        let made = Arc::new(stage_of(
+            &wanted.source,
+            wanted.base,
+            built,
+            uses_code_base,
+            stage,
+            link,
+        )?);
         let mut alive = self.alive.lock().expect("live stages");
         if alive.stages.len() >= alive.sweep_at.max(4096) {
             alive.stages.retain(|_, stage| stage.strong_count() > 0);

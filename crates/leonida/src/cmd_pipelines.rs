@@ -1,19 +1,18 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use gpu::{CacheLoad, Gpu};
 use shader_container::CarvedShader;
 use shader_store::{
-    Key, PipelineOutcome, Record, Store, container_programs, key_hex, translate_with_facts,
+    Built, Key, PipelineOutcome, Record, Source, Store, container_programs, key_hex,
+    translate_with_facts,
 };
 
 use crate::cli::PipelinesArgs;
-use crate::compute_env::ComputeEnv;
-use crate::pipeline_work::{Outcomes, Partners, Selection, build_pipeline, for_each_container};
+use crate::game_env::GameEnv;
+use crate::pipeline_work::{Outcomes, Partners, Selection, for_each_container, graphics_build};
 
 const BATCH: usize = 256;
 /// Compute programs take seconds to minutes each, so their results are kept more often.
@@ -23,12 +22,24 @@ const DATABASE: &str = "leonida.db";
 /// The cache the game's device opens, so what is built here is found when the game runs.
 const CACHE: &str = "game-pipelines.cache";
 
-/// Which programs a pass builds: compute ones through the game's own device environment, the rest through the
-/// checking device.
+/// Which programs a pass builds. Both go through the game's own device environment, so what is built is what
+/// the game's device asks for.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Pass {
     Compute,
     Graphics,
+}
+
+/// Mixed into the device id of graphics outcomes: ones stored before graphics pipelines were built in the game's
+/// environment describe pipelines the game never asks for, so a run builds those programs again.
+const GAME_ENV_GRAPHICS: u64 = 0x67e1_0001_0000_0001;
+
+/// The id a pass stores its outcomes under, for the GPU and driver `device` names.
+fn outcome_device(pass: Pass, device: u64) -> u64 {
+    match pass {
+        Pass::Compute => device,
+        Pass::Graphics => device ^ GAME_ENV_GRAPHICS,
+    }
 }
 
 #[derive(Default)]
@@ -59,11 +70,9 @@ fn note(failures: &mut BTreeMap<String, (usize, String)>, error: String, name: &
 struct Run<'a> {
     pass: Pass,
     store: &'a Store,
-    gpu: Option<&'a Gpu>,
-    compute: Option<&'a ComputeEnv>,
+    env: &'a GameEnv,
     last_save: Mutex<Instant>,
     device: u64,
-    cache_path: &'a Path,
     each: bool,
     outcomes: Outcomes,
     seen: Mutex<HashSet<Key>>,
@@ -108,18 +117,8 @@ impl Run<'_> {
         }
         *last = Instant::now();
         let _saving = self.saving.lock().expect("no worker panicked");
-        match (self.gpu, self.compute) {
-            (Some(gpu), _) => {
-                if let Err(error) = gpu.save_pipeline_cache(self.cache_path) {
-                    self.fail(error);
-                }
-            }
-            (None, Some(compute)) => {
-                if let Err(error) = compute.save() {
-                    self.fail(error);
-                }
-            }
-            (None, None) => {}
+        if let Err(error) = self.env.save() {
+            self.fail(error);
         }
     }
 
@@ -210,10 +209,11 @@ impl Run<'_> {
                 }
             };
             let started = Instant::now();
-            let (outcome, shared) = match (self.compute, self.gpu) {
-                (Some(env), _) => build_compute(env, shader, &built, &self.outcomes),
-                (None, Some(gpu)) => build_pipeline(gpu, partners, &built, &self.outcomes),
-                (None, None) => unreachable!("a pass has a device"),
+            let (outcome, shared) = match self.pass {
+                Pass::Compute => build_compute(self.env, shader, &built, &self.outcomes),
+                Pass::Graphics => {
+                    build_graphics(self.env, partners, &source, &built, &self.outcomes)
+                }
             };
             if self.each {
                 println!(
@@ -245,7 +245,7 @@ impl Run<'_> {
 
 /// Builds a compute container's pipeline in the game's environment unless an identical program was built before.
 fn build_compute(
-    env: &ComputeEnv,
+    env: &GameEnv,
     shader: &CarvedShader,
     built: &shader_store::Built,
     outcomes: &Outcomes,
@@ -269,6 +269,35 @@ fn build_compute(
     (outcome, false)
 }
 
+/// Builds the pipeline of a graphics program in the game's environment unless an identical program was built
+/// before.
+fn build_graphics(
+    env: &GameEnv,
+    partners: &mut Partners,
+    source: &Source,
+    built: &Built,
+    outcomes: &Outcomes,
+) -> (Result<(), String>, bool) {
+    let fingerprint = built.fingerprint();
+    let earlier = outcomes
+        .lock()
+        .expect("no worker panicked")
+        .get(&fingerprint)
+        .cloned();
+    if let Some(outcome) = earlier {
+        return (outcome, true);
+    }
+    let outcome = graphics_build(partners, source, built).and_then(|build| {
+        env.build_graphics(&build)
+            .map_err(|error| format!("{} pipeline: {error}", built.kind()))
+    });
+    outcomes
+        .lock()
+        .expect("no worker panicked")
+        .insert(fingerprint, outcome.clone());
+    (outcome, false)
+}
+
 fn print_failures(title: &str, failures: &BTreeMap<String, (usize, String)>) {
     let total: usize = failures.values().map(|(count, _)| count).sum();
     println!("{title}: {total}");
@@ -282,19 +311,15 @@ fn run_pass(
     pass: Pass,
     args: &PipelinesArgs,
     store: &Store,
-    gpu: Option<&Gpu>,
-    compute: Option<&ComputeEnv>,
+    env: &GameEnv,
     device: u64,
-    cache_path: &Path,
 ) -> Result<bool> {
     let run = Run {
         pass,
         store,
-        gpu,
-        compute,
+        env,
         last_save: Mutex::new(Instant::now()),
-        device,
-        cache_path,
+        device: outcome_device(pass, device),
         each: args.each,
         outcomes: Arc::new(Mutex::new(HashMap::new())),
         seen: Mutex::default(),
@@ -349,14 +374,6 @@ fn run_pass(
         && counts.pipeline_failures.is_empty())
 }
 
-fn report_cache(load: CacheLoad) {
-    match load {
-        CacheLoad::Missing => println!("pipeline cache: none yet"),
-        CacheLoad::Loaded(bytes) => println!("pipeline cache: {} KiB loaded", bytes / 1024),
-        CacheLoad::Rejected(reason) => println!("pipeline cache: not used, {reason}"),
-    }
-}
-
 pub fn pipelines_command(args: &PipelinesArgs) -> Result<ExitCode> {
     let cache_path = args.output.join(CACHE);
     let db_path = args.output.join(DATABASE);
@@ -365,52 +382,30 @@ pub fn pipelines_command(args: &PipelinesArgs) -> Result<ExitCode> {
         .with_overrides(args.overrides.clone());
     let started = Instant::now();
     let mut clean = true;
-    if args.stage.as_deref().is_none_or(|stage| stage == "cs") {
-        let compute = ComputeEnv::open(&cache_path)?;
-        println!(
-            "pipeline cache: {}",
-            if compute.loaded() {
-                format!("{} KiB loaded", compute.cache_size()? / 1024)
-            } else {
-                "none yet".to_string()
-            }
-        );
-        clean &= run_pass(
-            Pass::Compute,
-            args,
-            &store,
-            None,
-            Some(&compute),
-            compute.cache_id(),
-            &cache_path,
-        )?;
-    }
-    if args.stage.as_deref() == Some("cs") {
-        println!("took {:.1} s", started.elapsed().as_secs_f64());
-        return Ok(if clean {
-            ExitCode::SUCCESS
+    let env = GameEnv::open(&cache_path)?;
+    println!(
+        "pipeline cache: {}",
+        if env.loaded() {
+            format!("{} KiB loaded", env.cache_size()? / 1024)
         } else {
-            ExitCode::FAILURE
-        });
-    }
-    let gpu = Gpu::new().context("opening the GPU")?;
-    report_cache(
-        gpu.load_pipeline_cache(&cache_path)
-            .with_context(|| format!("reading {}", cache_path.display()))?,
+            "none yet".to_string()
+        }
     );
-    clean &= run_pass(
-        Pass::Graphics,
-        args,
-        &store,
-        Some(&gpu),
-        None,
-        gpu.pipeline_cache_id(),
-        &cache_path,
-    )?;
+    let device = env.cache_id();
+    if args.stage.as_deref().is_none_or(|stage| stage == "cs") {
+        clean &= run_pass(Pass::Compute, args, &store, &env, device)?;
+    }
+    if args.stage.as_deref() != Some("cs") {
+        clean &= run_pass(Pass::Graphics, args, &store, &env, device)?;
+    }
+    println!(
+        "pipeline creation feedback: {}",
+        env.creation_stats().describe()
+    );
     println!(
         "database: {} programs; pipeline cache: {} KiB in {}",
         store.len()?,
-        gpu.pipeline_cache_data()?.len() / 1024,
+        env.cache_size()? / 1024,
         cache_path.display()
     );
     println!("took {:.1} s", started.elapsed().as_secs_f64());
@@ -419,4 +414,20 @@ pub fn pipelines_command(args: &PipelinesArgs) -> Result<ExitCode> {
     } else {
         ExitCode::FAILURE
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn graphics_outcomes_of_the_old_checking_device_are_not_reused() {
+        let device = 0x1234_5678_9abc_def0;
+        assert_eq!(outcome_device(Pass::Compute, device), device);
+        assert_ne!(outcome_device(Pass::Graphics, device), device);
+        assert_ne!(
+            outcome_device(Pass::Graphics, device),
+            outcome_device(Pass::Graphics, device + 1)
+        );
+    }
 }
