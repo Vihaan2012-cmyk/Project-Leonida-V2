@@ -18,6 +18,104 @@ pub fn configure(config: &InputConfig) {
     {
         hold_accept(holds);
     }
+    if let Some(script) = std::env::var("LEONIDA_INPUT_LOOP")
+        .ok()
+        .and_then(|v| parse_loop(&v))
+    {
+        input_loop(script);
+    }
+}
+
+/// A key the test loop presses, and how long it is held.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Press {
+    pub virtual_key: u8,
+    pub scan_code: u8,
+    pub seconds: f64,
+}
+
+/// `LEONIDA_INPUT_LOOP`'s parts: when it starts, how often the sequence repeats, and the sequence.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InputLoop {
+    pub first: u64,
+    pub every: u64,
+    pub presses: Vec<Press>,
+}
+
+/// The keys a loop may name, as the window would report them: `(virtual key, scan code)`.
+fn named_key(name: &str) -> Option<(u8, u8)> {
+    Some(match name {
+        "enter" | "a" => (0x0D, 0x1C),
+        "esc" | "escape" | "b" => (0x1B, 0x01),
+        "space" => (0x20, 0x39),
+        "up" => (0x26, 0x48),
+        "down" => (0x28, 0x50),
+        "left" => (0x25, 0x4B),
+        "right" => (0x27, 0x4D),
+        "tab" => (0x09, 0x0F),
+        _ => return None,
+    })
+}
+
+/// Reads `<first>/<every>/<key>[*seconds],<key>...`, as in `20/8/down,down,enter*3`. A key held for no stated
+/// time is tapped for 0.15 s; keys follow each other 0.25 s apart.
+pub fn parse_loop(text: &str) -> Option<InputLoop> {
+    let mut parts = text.splitn(3, '/');
+    let first = parts.next()?.trim().parse().ok()?;
+    let every = parts.next()?.trim().parse().ok()?;
+    let presses = parts
+        .next()?
+        .split(',')
+        .map(|step| {
+            let (name, seconds) = match step.trim().split_once('*') {
+                Some((name, seconds)) => (name, seconds.trim().parse().ok()?),
+                None => (step.trim(), 0.15),
+            };
+            let (virtual_key, scan_code) = named_key(&name.trim().to_ascii_lowercase())?;
+            Some(Press {
+                virtual_key,
+                scan_code,
+                seconds,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let busy: f64 = presses.iter().map(|p| p.seconds + 0.25).sum();
+    (!presses.is_empty() && (every as f64) > busy).then_some(InputLoop {
+        first,
+        every,
+        presses,
+    })
+}
+
+/// `LEONIDA_INPUT_LOOP=<first>/<every>/<keys>`: for tests left running, plays the key sequence every `every`
+/// seconds from `first` seconds after start, so a boot can walk through menus (`down,down,enter` picks the third
+/// entry of a list).
+fn input_loop(script: InputLoop) {
+    use shims::gameinput::RawInput;
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(script.first));
+        loop {
+            let started = std::time::Instant::now();
+            shims::trace::note(format!(
+                "LEONIDA_INPUT_LOOP: playing {} key(s)",
+                script.presses.len()
+            ));
+            for press in &script.presses {
+                let key = |down| RawInput::Key {
+                    virtual_key: press.virtual_key,
+                    scan_code: u32::from(press.scan_code),
+                    down,
+                };
+                shims::gameinput::submit_input(RawInput::Focus(true));
+                shims::gameinput::submit_input(key(true));
+                std::thread::sleep(std::time::Duration::from_secs_f64(press.seconds));
+                shims::gameinput::submit_input(key(false));
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+            let every = std::time::Duration::from_secs(script.every);
+            std::thread::sleep(every.saturating_sub(started.elapsed()));
+        }
+    });
 }
 
 /// When test holds of the accept button start, how often they repeat and how long each lasts, in seconds.
@@ -87,6 +185,22 @@ mod tests {
             .bindings
             .iter()
             .any(|binding| binding.source == source && binding.control == control)
+    }
+
+    #[test]
+    fn an_input_loop_reads_its_start_period_and_keys() {
+        let script = parse_loop("20/8/down,down,enter*3").unwrap();
+        assert_eq!((script.first, script.every), (20, 8));
+        assert_eq!(script.presses.len(), 3);
+        assert_eq!(script.presses[0].virtual_key, 0x28);
+        assert_eq!(script.presses[2].virtual_key, 0x0D);
+        assert!((script.presses[2].seconds - 3.0).abs() < 1e-9);
+        assert_eq!(
+            parse_loop("20/2/enter*3"),
+            None,
+            "the keys outlast the period"
+        );
+        assert_eq!(parse_loop("20/8/jump"), None, "unknown key");
     }
 
     #[test]
