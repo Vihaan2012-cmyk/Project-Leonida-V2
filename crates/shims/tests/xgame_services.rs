@@ -485,3 +485,318 @@ fn the_user_holds_no_network_privilege_and_keeps_the_local_ones() {
         );
     }
 }
+
+fn slot_named(interface: &str, name: &str) -> usize {
+    slots_of(interface)
+        .iter()
+        .position(|n| n == name)
+        .unwrap_or_else(|| panic!("{interface} has no {name}"))
+}
+
+#[test]
+fn the_one_user_is_found_by_either_id_and_cannot_be_signed_out() {
+    let user = object("XUserImpl");
+    let handle = user_handle();
+    // SAFETY: the documented shapes of each XUser call.
+    unsafe {
+        let local_id: unsafe extern "win64" fn(usize, usize, *mut u64) -> i32 =
+            slot(user, slot_named("IXUserImpl", "XUserGetLocalId"));
+        let id: unsafe extern "win64" fn(usize, usize, *mut u64) -> i32 =
+            slot(user, slot_named("IXUserImpl", "XUserGetId"));
+        let find_local: unsafe extern "win64" fn(usize, u64, *mut usize) -> i32 =
+            slot(user, slot_named("IXUserImpl", "XUserFindUserByLocalId"));
+        let find: unsafe extern "win64" fn(usize, u64, *mut usize) -> i32 =
+            slot(user, slot_named("IXUserImpl", "XUserFindUserById"));
+        let state: unsafe extern "win64" fn(usize, usize, *mut u32) -> i32 =
+            slot(user, slot_named("IXUserImpl", "XUserGetState"));
+        let guest: unsafe extern "win64" fn(usize, usize, *mut u8) -> i32 =
+            slot(user, slot_named("IXUserImpl", "XUserGetIsGuest"));
+
+        let (mut local, mut xuid) = (0u64, 0u64);
+        assert_eq!(local_id(user, handle, &mut local), 0);
+        assert_eq!(id(user, handle, &mut xuid), 0);
+        assert!(local != 0 && xuid != 0);
+
+        let (mut by_local, mut by_xuid) = (0usize, 0usize);
+        assert_eq!(find_local(user, local, &mut by_local), 0);
+        assert_eq!(find(user, xuid, &mut by_xuid), 0);
+        assert!(by_local != 0 && by_xuid != 0);
+        let mut other = 9u64;
+        assert_eq!(id(user, by_local, &mut other), 0);
+        assert_eq!(other, xuid);
+        let mut nobody = 7usize;
+        assert_eq!(
+            find_local(user, local + 1, &mut nobody),
+            0x8924_5104_u32 as i32
+        );
+        assert_eq!(nobody, 0);
+
+        let (mut value, mut is_guest) = (9u32, 9u8);
+        assert_eq!(state(user, by_xuid, &mut value), 0);
+        assert_eq!(value, 0, "signed in");
+        assert_eq!(guest(user, by_xuid, &mut is_guest), 0);
+        assert_eq!(is_guest, 0);
+
+        let sign_out: unsafe extern "win64" fn(usize, usize, *mut Block) -> i32 =
+            slot(user, slot_named("IXUserImpl6", "XUserSignOutAsync"));
+        let sign_out_result: unsafe extern "win64" fn(usize, *mut Block) -> i32 =
+            slot(user, slot_named("IXUserImpl6", "XUserSignOutResult"));
+        let mut block = Block::default();
+        assert_eq!(sign_out(user, 0xdead, &mut block), INVALID_ARG);
+        assert_eq!(sign_out(user, handle, &mut block), 0);
+        assert_eq!(wait(&mut block), NOT_SUPPORTED);
+        assert_eq!(sign_out_result(user, &mut block), NOT_SUPPORTED);
+        assert_eq!(state(user, handle, &mut value), 0);
+        assert_eq!(value, 0, "still signed in");
+
+        let missing = shims::loader::unimplemented_methods("XUserImpl");
+        assert!(missing.is_empty(), "{missing:?}");
+    }
+}
+
+static BLOB_SIZES: Mutex<Vec<(String, u32)>> = Mutex::new(Vec::new());
+static CONTAINER_NAMES: Mutex<Vec<(String, u32, u64)>> = Mutex::new(Vec::new());
+
+unsafe extern "win64" fn collect_blob(info: *const (usize, u32), _: *mut std::ffi::c_void) -> u8 {
+    // SAFETY: a name and a size, as the callback is documented.
+    let (name, size) = unsafe { (std::ffi::CStr::from_ptr((*info).0 as *const _), (*info).1) };
+    BLOB_SIZES
+        .lock()
+        .unwrap()
+        .push((name.to_string_lossy().into_owned(), size));
+    1
+}
+
+#[repr(C)]
+struct ContainerInfo {
+    name: usize,
+    display: usize,
+    blobs: u32,
+    total: u64,
+}
+
+unsafe extern "win64" fn collect_container(
+    info: *const ContainerInfo,
+    _: *mut std::ffi::c_void,
+) -> u8 {
+    // SAFETY: the documented container info.
+    unsafe {
+        let name = std::ffi::CStr::from_ptr((*info).name as *const _);
+        CONTAINER_NAMES.lock().unwrap().push((
+            name.to_string_lossy().into_owned(),
+            (*info).blobs,
+            (*info).total,
+        ));
+    }
+    1
+}
+
+/// The calls of the executable's save code (RVA 0x28d1480, 0x28d1ea0, 0x28d2870): a header and a data blob written
+/// in one update, found again by the header's name, and read into a buffer of exactly name length + size + 0x19.
+#[test]
+fn a_save_is_written_found_and_read_back_the_way_the_title_does() {
+    let save = object("XGameSaveImpl");
+    let user = user_handle();
+    let at = |name: &str| slot_named("IXGameSaveImpl3", name);
+    // SAFETY: the documented shapes of each XGameSave call.
+    unsafe {
+        let init: unsafe extern "win64" fn(usize, usize, *const u8, u8, *mut Block) -> i32 =
+            slot(save, at("XGameSaveInitializeProviderAsync"));
+        let init_result: unsafe extern "win64" fn(usize, *mut Block, *mut usize) -> i32 =
+            slot(save, at("XGameSaveInitializeProviderResult"));
+        let close_provider: unsafe extern "win64" fn(usize, usize) =
+            slot(save, at("XGameSaveCloseProvider"));
+        let quota: unsafe extern "win64" fn(usize, usize, *mut Block) -> i32 =
+            slot(save, at("XGameSaveGetRemainingQuotaAsync"));
+        let quota_result: unsafe extern "win64" fn(usize, *mut Block, *mut i64) -> i32 =
+            slot(save, at("XGameSaveGetRemainingQuotaResult"));
+        let container_info: unsafe extern "win64" fn(usize, usize, *const u8, usize, usize) -> i32 =
+            slot(save, at("XGameSaveGetContainerInfo"));
+        let enumerate: unsafe extern "win64" fn(usize, usize, usize, usize) -> i32 =
+            slot(save, at("XGameSaveEnumerateContainerInfo"));
+        let create_container: unsafe extern "win64" fn(usize, usize, *const u8, *mut usize) -> i32 =
+            slot(save, at("XGameSaveCreateContainer"));
+        let close_container: unsafe extern "win64" fn(usize, usize) =
+            slot(save, at("XGameSaveCloseContainer"));
+        let blobs_by_name: unsafe extern "win64" fn(usize, usize, *const u8, usize, usize) -> i32 =
+            slot(save, at("XGameSaveEnumerateBlobInfoByName"));
+        let read: unsafe extern "win64" fn(
+            usize,
+            usize,
+            *const *const u8,
+            *mut u32,
+            usize,
+            *mut u8,
+        ) -> i32 = slot(save, at("XGameSaveReadBlobData"));
+        let create_update: unsafe extern "win64" fn(usize, usize, *const u8, *mut usize) -> i32 =
+            slot(save, at("XGameSaveCreateUpdate"));
+        let close_update: unsafe extern "win64" fn(usize, usize) =
+            slot(save, at("XGameSaveCloseUpdate"));
+        let write: unsafe extern "win64" fn(usize, usize, *const u8, *const u8, usize) -> i32 =
+            slot(save, at("XGameSaveSubmitBlobWrite"));
+        let submit: unsafe extern "win64" fn(usize, usize, *mut Block) -> i32 =
+            slot(save, at("XGameSaveSubmitUpdateAsync"));
+        let submit_result: unsafe extern "win64" fn(usize, *mut Block) -> i32 =
+            slot(save, at("XGameSaveSubmitUpdateResult"));
+
+        let config = cstr("00000000-0000-0000-0000-000000000000");
+        let open = || {
+            let mut block = Block::default();
+            assert_eq!(init(save, user, config.as_ptr(), 0, &mut block), 0);
+            assert_eq!(wait(&mut block), 0);
+            let mut provider = 0usize;
+            assert_eq!(init_result(save, &mut block, &mut provider), 0);
+            assert_ne!(provider, 0);
+            provider
+        };
+
+        let provider = open();
+        let name = cstr("PARC_title_slot0");
+        CONTAINER_NAMES.lock().unwrap().clear();
+        assert_eq!(
+            container_info(
+                save,
+                provider,
+                name.as_ptr(),
+                0,
+                collect_container as *const () as usize
+            ),
+            0
+        );
+        assert!(
+            CONTAINER_NAMES.lock().unwrap().is_empty(),
+            "a container nobody wrote is not reported"
+        );
+
+        let mut container = 0usize;
+        assert_eq!(
+            create_container(save, provider, name.as_ptr(), &mut container),
+            0
+        );
+        let mut update = 0usize;
+        assert_eq!(
+            create_update(save, container, cstr("Slot 0").as_ptr(), &mut update),
+            0
+        );
+        let header = vec![0x5au8; 0x128];
+        let data: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+        assert_eq!(
+            write(
+                save,
+                update,
+                cstr("Save Game Header").as_ptr(),
+                header.as_ptr(),
+                header.len()
+            ),
+            0
+        );
+        assert_eq!(
+            write(
+                save,
+                update,
+                cstr("Save Game Data").as_ptr(),
+                data.as_ptr(),
+                data.len()
+            ),
+            0
+        );
+        let mut block = Block::default();
+        assert_eq!(submit(save, update, &mut block), 0);
+        assert_eq!(wait(&mut block), 0);
+        assert_eq!(submit_result(save, &mut block), 0);
+        close_update(save, update);
+        close_container(save, container);
+        close_provider(save, provider);
+
+        // a later run opens its own provider and finds the save on disk
+        let provider = open();
+        let mut block = Block::default();
+        assert_eq!(quota(save, provider, &mut block), 0);
+        assert_eq!(wait(&mut block), 0);
+        let mut left = 0i64;
+        assert_eq!(quota_result(save, &mut block, &mut left), 0);
+        assert!(
+            left > 0 && left <= i64::from(i32::MAX),
+            "the title keeps the quota in 32 bits: {left}"
+        );
+
+        CONTAINER_NAMES.lock().unwrap().clear();
+        assert_eq!(
+            enumerate(save, provider, 0, collect_container as *const () as usize),
+            0
+        );
+        assert!(
+            CONTAINER_NAMES.lock().unwrap().contains(&(
+                "PARC_title_slot0".to_string(),
+                2,
+                0x128 + 100_000
+            )),
+            "{:?}",
+            CONTAINER_NAMES.lock().unwrap()
+        );
+
+        let mut container = 0usize;
+        assert_eq!(
+            create_container(save, provider, name.as_ptr(), &mut container),
+            0
+        );
+        BLOB_SIZES.lock().unwrap().clear();
+        let header_name = cstr("Save Game Header");
+        assert_eq!(
+            blobs_by_name(
+                save,
+                container,
+                header_name.as_ptr(),
+                0,
+                collect_blob as *const () as usize
+            ),
+            0
+        );
+        assert_eq!(
+            *BLOB_SIZES.lock().unwrap(),
+            vec![("Save Game Header".to_string(), 0x128)],
+            "the prefix finds the header and not the data"
+        );
+
+        let wanted = [header_name.as_ptr()];
+        let size = "Save Game Header".len() + 0x128 + 0x19;
+        let mut buffer = vec![0u8; size];
+        let mut count = 1u32;
+        assert_eq!(
+            read(
+                save,
+                container,
+                wanted.as_ptr(),
+                &mut count,
+                size - 1,
+                buffer.as_mut_ptr()
+            ),
+            0x8083_0007_u32 as i32,
+            "one byte short"
+        );
+        assert_eq!(
+            read(
+                save,
+                container,
+                wanted.as_ptr(),
+                &mut count,
+                size,
+                buffer.as_mut_ptr()
+            ),
+            0
+        );
+        assert_eq!(count, 1);
+        let base = buffer.as_ptr() as usize;
+        let name_at = u64::from_le_bytes(buffer[0..8].try_into().unwrap()) as usize;
+        let data_at = u64::from_le_bytes(buffer[16..24].try_into().unwrap()) as usize;
+        assert_eq!(u32::from_le_bytes(buffer[8..12].try_into().unwrap()), 0x128);
+        assert!(name_at >= base && data_at >= base);
+        assert_eq!(&buffer[data_at - base..][..0x128], &header[..]);
+        assert_eq!(
+            std::ffi::CStr::from_ptr(name_at as *const _).to_bytes(),
+            b"Save Game Header"
+        );
+        close_container(save, container);
+        close_provider(save, provider);
+    }
+}
