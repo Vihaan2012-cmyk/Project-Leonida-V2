@@ -173,6 +173,26 @@ impl ExecTimings {
     pub fn take(&mut self) -> ExecTimings {
         std::mem::take(self)
     }
+
+    /// Each part's average time per submission, in milliseconds.
+    pub fn summary(&self) -> String {
+        let n = self.submissions.max(1);
+        let ms = |d: Duration| d.as_secs_f64() * 1000.0 / f64::from(n);
+        format!(
+            "{} submissions, ms each: prepare {:.2}, convert {:.2}, bindless {:.2}, memory {:.2}, record {:.2},              end {:.2}, submit {:.2}, gpu {:.2}, finish {:.2}, total {:.2}",
+            self.submissions,
+            ms(self.prepare),
+            ms(self.convert),
+            ms(self.bindless),
+            ms(self.memory),
+            ms(self.record),
+            ms(self.end),
+            ms(self.submit),
+            ms(self.gpu),
+            ms(self.finish),
+            ms(self.total)
+        )
+    }
 }
 
 /// What one submission works with at a time.
@@ -181,6 +201,8 @@ pub struct ExecState {
     pub fence: vk::Fence,
     pub spill: SpillRing,
     pub timings: ExecTimings,
+    /// When `timings` was last noted and emptied.
+    pub timings_noted: Option<std::time::Instant>,
     /// Commands in the first command buffer of a long list, which is submitted while the rest is recorded; the
     /// ones after it take twice as many each. `usize::MAX` records a submission into one buffer.
     pub first_chunk: usize,
@@ -357,6 +379,7 @@ impl Assembly {
                 fence: device.create_fence(&vk::FenceCreateInfo::default(), None)?,
                 spill: SpillRing::new(&resources),
                 timings: ExecTimings::default(),
+                timings_noted: None,
                 first_chunk: super::executor::FIRST_CHUNK,
                 spare: Vec::new(),
             }

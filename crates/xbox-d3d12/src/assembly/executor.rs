@@ -80,6 +80,8 @@ impl Executor for AssemblyExecutor {
 
 /// How often a large descriptor heap is looked through again for descriptors the title wrote itself.
 const HEAP_SCAN_INTERVAL: Duration = Duration::from_millis(100);
+/// How often the submissions' timings are noted.
+const TIMINGS_EVERY: Duration = Duration::from_secs(30);
 const SMALL_HEAP: u32 = 4096;
 const UNBOUNDED_TABLE: u64 = 1 << 16;
 
@@ -796,6 +798,13 @@ impl Assembly {
         t.gpu += gpu;
         t.finish += finish;
         t.total += begun.elapsed();
+        let due = exec
+            .timings_noted
+            .is_none_or(|at| at.elapsed() >= TIMINGS_EVERY);
+        if due {
+            exec.timings_noted = Some(Instant::now());
+            com::note_once(format!("submissions: {}", exec.timings.take().summary()));
+        }
         Ok(())
     }
 }
