@@ -110,7 +110,8 @@ pub fn classify(name: &str) -> NameInfo {
     } else if has("bodynipples") {
         NameClass::Blocked(Category::Nipples)
     } else if has("bodylowergen")
-        || has("bodyuppergen") && (gender == Some(Gender::Female) || tokens[0] == "sc")
+        || has("bodyuppergen")
+            && (gender == Some(Gender::Female) || gender.is_none() && tokens[0] == "sc")
     {
         NameClass::Blocked(Category::BareBody)
     } else if tokens[0] == "gmt" && has("mannequin") && tokens.contains(&"f") {
@@ -223,6 +224,14 @@ mod tests {
             NameClass::Other
         );
         assert_eq!(
+            class("sc_boss_demon_bodyuppergen_mr1_000_m_full.#dr"),
+            NameClass::Other
+        );
+        assert_eq!(
+            class("sc_boss_demon_bodylowergen_mr1_000_m_full.#dr"),
+            NameClass::Blocked(Category::BareBody)
+        );
+        assert_eq!(
             class("gmt_mannequin_proxy_f_01a.#dr"),
             NameClass::Blocked(Category::Mannequin)
         );
@@ -246,5 +255,25 @@ mod tests {
     fn stem_drops_suffix_and_case() {
         assert_eq!(stem("Hand_FR1_000_Nude_Cull.#dr"), "hand_fr1_000_nude_cull");
         assert_eq!(stem("plain"), "plain");
+    }
+
+    #[test]
+    fn violence_language_and_drug_names_are_never_blocked() {
+        for name in [
+            "gore_head_splat_01.#dr",
+            "blood_decal_pool_02.#dr",
+            "w_pi_pistol_mag1.#dr",
+            "w_mg_knife_blade_01.#dr",
+            "prop_weed_plant_01.#dr",
+            "prop_syringe_01.#dr",
+            "prop_cocaine_bag.#dr",
+            "player_story000_00_jacket_fr1_011_regular_hw_full.#dr",
+            "sc_zombie_bodyuppergen_mr1_000_m_full.#dr",
+            "corpse_body_fr1_000_m_full.#dr",
+            "profanity_sign_01.#dr",
+            "gmt_mannequin_m_01a.#dr",
+        ] {
+            assert_eq!(class(name), NameClass::Other, "{name}");
+        }
     }
 }

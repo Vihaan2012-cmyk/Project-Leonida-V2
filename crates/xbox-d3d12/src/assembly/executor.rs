@@ -12,7 +12,7 @@ use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
 
 use ash::vk;
-use content_filter::{DrawDecision, ResourceId as FilterId};
+use content_filter::{DrawDecision, ResourceId as FilterId, Verdict};
 
 use super::bridge::{self, BufferRef, Converted, Objects, Resolver};
 use super::hooks;
@@ -35,7 +35,7 @@ use crate::heap;
 use crate::list;
 use crate::memory::Backing;
 use crate::queue::{Executor, QueueInfo, TileCall};
-use crate::resource::{Origin, Resources};
+use crate::resource::{Origin, Resource, ResourceId, Resources};
 use crate::root::{HeapBases, ParameterKind, RangeType, RootSignature};
 use crate::stream::{self, CommandStream};
 
@@ -295,9 +295,17 @@ impl Resolver for Context<'_> {
     }
 
     fn skip_draw(&self, buffers: &[u64]) -> bool {
-        self.filter
-            .as_ref()
-            .is_some_and(|f| f.on_draw(buffers) == DrawDecision::Skip)
+        let Some(filter) = self.filter.as_ref() else {
+            return false;
+        };
+        for &address in buffers {
+            if let Some((id, _)) = self.resources.find(address)
+                && let Some(resource) = self.resources.get(id)
+            {
+                filter.on_first_use(FilterId(u64::from(id)), || resource.placed_bytes());
+            }
+        }
+        filter.on_draw(buffers) == DrawDecision::Skip
     }
 }
 
@@ -629,6 +637,11 @@ impl Assembly {
     pub fn execute(&self, lists: &[Arc<CommandStream>]) -> Result<(), vk::Result> {
         let begun = Instant::now();
         self.wait_for_pipelines(lists);
+        let stand_in = if hooks::content_filter().is_some() && self.neutral_texture().is_some() {
+            *self.neutral.lock().unwrap_or_else(PoisonError::into_inner)
+        } else {
+            None
+        };
         let mut exec = self.exec.lock().unwrap_or_else(PoisonError::into_inner);
         exec.spill.reset();
         let filter = hooks::content_filter();
@@ -654,9 +667,19 @@ impl Assembly {
         drop(context);
         let convert = lap(&mut mark);
         {
+            let hidden = hooks::content_filter();
+            let swap = |texture: &Resource| -> Option<ResourceId> {
+                let (filter, neutral) = (hidden.as_ref()?, stand_in?);
+                if texture.id == neutral {
+                    return None;
+                }
+                filter.on_first_use(FilterId(u64::from(texture.id)), || texture.placed_bytes());
+                (filter.on_bind_texture(texture.address) == Verdict::NeutralTexture)
+                    .then_some(neutral)
+            };
             let mut descriptors = self.descriptors();
             self.bindless
-                .update(&mut descriptors, &resources, &self.views)?;
+                .update(&mut descriptors, &resources, &self.views, &swap)?;
         }
         let bindless = lap(&mut mark);
         let writes = merge_ranges(

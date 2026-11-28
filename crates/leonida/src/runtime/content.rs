@@ -29,15 +29,17 @@ pub fn build(plan: &RuntimePlan) -> Result<(ContentFilter, String)> {
         },
         &list,
     );
-    let line = if filter.is_active() {
-        format!(
-            "nudity filter on, {} resources blocked, {} catalogue rules",
-            list.entries.len(),
-            list.catalogue_rules.len()
-        )
-    } else {
-        "nudity filter has nothing to block: the blocklist has no entries".to_string()
-    };
+    if !filter.is_active() {
+        bail!(
+            "nudity is set to block, but {} has no entries, so nothing would be hidden. Make it again with `leonida content scan`, or set nudity = \"allow\" in leonida.toml",
+            plan.blocklist.display()
+        );
+    }
+    let line = format!(
+        "nudity filter on, {} resources blocked, {} catalogue rules",
+        list.entries.len(),
+        list.catalogue_rules.len()
+    );
     Ok((filter, line))
 }
 
@@ -127,13 +129,13 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_blocklist_is_reported_and_a_broken_one_is_an_error() {
+    fn an_empty_or_broken_blocklist_stops_the_run() {
         let home = tempfile::tempdir().unwrap();
         let plan = plan_in(home.path(), true);
         Blocklist::new("1.0.2.1").save(&plan.blocklist).unwrap();
-        let (filter, line) = build(&plan).unwrap();
-        assert!(!filter.is_active());
-        assert!(line.contains("no entries"), "{line}");
+        let error = build(&plan).err().unwrap().to_string();
+        assert!(error.contains("no entries"), "{error}");
+        assert!(error.contains("leonida content scan"), "{error}");
         std::fs::write(&plan.blocklist, "{ not json").unwrap();
         let error = build(&plan).err().unwrap();
         assert!(

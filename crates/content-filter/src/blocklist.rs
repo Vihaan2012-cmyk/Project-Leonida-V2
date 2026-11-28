@@ -233,6 +233,11 @@ impl BlockIndex {
         self.content_lengths.contains(&len)
     }
 
+    /// The distinct lengths of the blocked payloads.
+    pub fn lengths(&self) -> impl Iterator<Item = u64> + '_ {
+        self.content_lengths.iter().copied()
+    }
+
     pub fn has_content(&self) -> bool {
         !self.content_lengths.is_empty()
     }
