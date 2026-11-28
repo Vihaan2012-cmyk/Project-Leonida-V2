@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use crate::com::{
     self, E_INVALIDARG, E_NOINTERFACE, E_POINTER, Guid, Kind, S_OK, add_ref, release, state,
 };
+use crate::display::{DisplaySource, FixedDisplay, new_dxgi_device};
 use crate::heap::{self, FixedWindow, HeapInfo, HeapPlacement, HeapRegistry};
 use crate::list::{self, NoUploadMemory, UploadMemory};
 use crate::queue::{self, CountingExecutor, Executor, HostTimelines, TimelineFactory};
@@ -99,6 +100,8 @@ pub struct Integration {
     pub frame_events: Arc<dyn FrameEvents>,
     /// GPU-addressable upload memory (memory step).
     pub upload: Arc<dyn UploadMemory>,
+    /// The adapter, output and display modes the title's `IDXGIDevice` shows.
+    pub display: Arc<dyn DisplaySource>,
     /// Device methods `(slot, extern "win64" function)` that replace the default: resources, descriptors,
     /// pipelines and root signatures. They receive the device object as `this` and reach the shared state
     /// through `device_core`.
@@ -117,6 +120,7 @@ impl Default for Integration {
             placement: Arc::new(FixedWindow::default()),
             frame_events: Arc::new(ImmediateFrames::default()),
             upload: Arc::new(NoUploadMemory),
+            display: Arc::new(FixedDisplay::default()),
             device_methods: Vec::new(),
             queue_methods: Vec::new(),
             list_methods: Vec::new(),
@@ -259,6 +263,10 @@ unsafe extern "win64" fn d_query_interface(
         let wanted = Guid::read(riid);
         if com::base_iids(Kind::Device).contains(&wanted) {
             return com::query_interface_for(Kind::Device, this, riid, out);
+        }
+        if com::base_iids(Kind::DxgiDevice).contains(&wanted) {
+            *out = new_dxgi_device(device_core(this).integration.display.clone());
+            return S_OK;
         }
         if com::is_known_iid(&wanted) {
             *out = std::ptr::null_mut();
