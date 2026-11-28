@@ -17,6 +17,10 @@ mod memmap;
 #[cfg(windows)]
 pub mod probes;
 #[cfg(windows)]
+mod profile;
+#[cfg(windows)]
+mod sampler;
+#[cfg(windows)]
 mod screen;
 #[cfg(windows)]
 mod threads;
@@ -556,7 +560,8 @@ pub fn watch_crashes(folder: PathBuf, base: usize, size: usize) {
             crash::install();
             screen::schedule(dumps.clone());
             memmap::schedule(dumps.clone());
-            threads::schedule(dumps);
+            threads::schedule(dumps.clone());
+            sampler::schedule(dumps);
         }
     }
     #[cfg(not(windows))]
