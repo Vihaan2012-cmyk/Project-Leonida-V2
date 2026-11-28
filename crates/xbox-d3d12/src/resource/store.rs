@@ -549,6 +549,7 @@ impl Resources {
 
     pub fn destroy(&mut self, id: ResourceId) -> Result<(), ResourceError> {
         let r = self.items.remove(&id).ok_or(ResourceError::Unknown(id))?;
+        super::stale::forget(id);
         if self.inside.get(&r.address) == Some(&id) {
             self.inside.remove(&r.address);
         }
@@ -701,7 +702,7 @@ impl Resources {
                 image.upload(&handles, mip, slice, &rows)?;
             }
         }
-        super::texel_watch::read(r.memory, r.size);
+        super::stale::read(id, memory);
         if sampled {
             self.space().mark_cold(r.memory, r.size);
             self.detiled
@@ -710,6 +711,40 @@ impl Resources {
                 .insert((r.memory, id));
         }
         Ok(())
+    }
+
+    /// `LEONIDA_STALE_CHECK`: reads the memory of the textures due again and makes the image of each whose memory
+    /// changed since it was read. Call it with the address space unlocked.
+    pub fn check_stale(&self) {
+        let due = super::stale::due();
+        if due.is_empty() {
+            return;
+        }
+        let mut changed = Vec::new();
+        for (id, then) in &due {
+            let Some(r) = self.items.get(id) else {
+                super::stale::forget(*id);
+                continue;
+            };
+            let now = if super::host::backed(r.memory, r.size, false) {
+                // SAFETY: checked to be committed, readable host memory, `size` bytes long.
+                super::stale::hash(unsafe {
+                    std::slice::from_raw_parts(r.memory as *const u8, r.size as usize)
+                })
+            } else {
+                match self.gather(r.memory, r.size) {
+                    Some(bytes) => super::stale::hash(&bytes),
+                    None => continue,
+                }
+            };
+            if now != *then && self.upload_texture(*id).is_ok() {
+                changed.push(format!(
+                    "{:?} {}x{} format {} layout {:?} memory {:#x}+{:#x}",
+                    id, r.desc.width, r.desc.height, r.desc.format, r.desc.layout, r.memory, r.size
+                ));
+            }
+        }
+        super::stale::report(due.len(), &changed);
     }
 
     /// The bytes the GPU sees at `va..va + len` when the host has none at that address: memory the title's page

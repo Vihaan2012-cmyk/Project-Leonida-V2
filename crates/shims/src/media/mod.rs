@@ -38,7 +38,8 @@
 //!   are set. Audio tracks are therefore picked by id.
 //! - Handle words the game reads (`002ef0e0`, `0442f340`, `0442f580`, `0442f6e0`, `0442f9e0`, `0442fa20`, `018bea90`):
 //!   `+0x08` frames, `+0x0c` current frame, `+0x10` last decoded frame (the game treats all ones as "none yet"),
-//!   `+0x14`/`+0x18` frame rate, `+0x38` audio track count, `+0x11c` paused (nonzero makes the game call `BinkPause(0)`).
+//!   `+0x14`/`+0x18` frame rate, `+0x38` audio track count, `+0x11c` paused (nonzero makes the game call `BinkPause(0)`),
+//!   and `+0x60..+0xa0`, the YCrCb-to-RGB conversion its movie shader uses (`006f0380`, from the draw set-up `01052060`).
 //! - Playing: `BinkPause(h, 1)` right after opening (`05536e00`); `BinkSetWillLoop`; then per tick `BinkWait(h) != 0`
 //!   means not due, else `BinkNextFrame`, `BinkDoFrameAsyncMulti(h, thread_ids, count)` and
 //!   `BinkDoFrameAsyncWait(h, -1)`; when `BinkShouldSkip` the same three run in a loop; `BinkGoto(h, n, 0)` plus the

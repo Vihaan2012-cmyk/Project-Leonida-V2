@@ -23,6 +23,16 @@ const RATE: usize = 0x14 / 4;
 const RATE_DIV: usize = 0x18 / 4;
 const AUDIO_TRACKS: usize = 0x38 / 4;
 const PAUSED: usize = 0x11C / 4;
+/// The YCrCb-to-RGB conversion the game's movie shader takes from the handle (`006f0380` copies `+0x60..+0xa0` into
+/// its constant buffer, and `006f0560` reads `+0x60` and `+0x74` again): four rows of four floats, the Cr, Cb,
+/// constant and Y terms of red, green and blue. Bink's own BT.601 limited-range conversion, chroma read as 0 to 1.
+const COLOR_SPACE: usize = 0x60 / 4;
+const COLOR_SPACE_ROWS: [[f32; 4]; 4] = [
+    [1.595_794_7, -0.813_476_56, 0.0, 0.0],
+    [0.0, -0.391_448_97, 2.017_822_3, 0.0],
+    [-0.870_655_06, 0.529_705_05, -1.081_668_9, 0.0],
+    [1.164_123_5, 1.164_123_5, 1.164_123_5, 0.0],
+];
 
 /// `BinkOpen` flags: a stream in memory, and the sound-track option list.
 const FLAG_FROM_MEMORY: u32 = 0x0400_0000;
@@ -273,6 +283,9 @@ pub extern "win64" fn open_with_options(
     movie.word(RATE_DIV, info.fps_den);
     let tracks = movie.player.track_count();
     movie.word(AUDIO_TRACKS, tracks);
+    for (i, value) in COLOR_SPACE_ROWS.iter().flatten().enumerate() {
+        movie.word(COLOR_SPACE + i, value.to_bits());
+    }
     movie.sync();
     let handle = movie.image.as_ptr() as usize;
     note(format!(

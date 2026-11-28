@@ -6,8 +6,8 @@ pub mod host;
 pub mod image;
 pub mod layout;
 pub mod shared;
+pub mod stale;
 pub mod store;
-pub mod texel_watch;
 pub mod tiling;
 pub mod va;
 

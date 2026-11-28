@@ -828,6 +828,7 @@ impl Assembly {
         let gpu = lap(&mut mark);
         drop(space);
         crate::resource::dump::maybe(&resources);
+        resources.check_stale();
         drop(resources);
         for note in report {
             com::note_once(note);
@@ -859,7 +860,6 @@ impl Assembly {
         if due {
             exec.timings_noted = Some(Instant::now());
             com::note_once(format!("submissions: {}", exec.timings.take().summary()));
-            crate::resource::texel_watch::report();
         }
         Ok(())
     }
