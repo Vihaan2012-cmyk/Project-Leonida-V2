@@ -301,3 +301,69 @@ fn descriptor_heap_memory_is_below_four_gib_and_bound() {
         assert!(!resources.space().is_bound(heap));
     });
 }
+
+fn render_target() -> ResourceDesc {
+    let mut desc = ResourceDesc::texture_2d(dxgi::R8G8B8A8_UNORM, 64, 64, 1);
+    desc.flags = super::desc::ALLOW_RENDER_TARGET;
+    desc
+}
+
+#[test]
+fn a_target_placed_again_over_the_same_memory_keeps_one_image() {
+    each_gpu(|_, resources, _| {
+        let desc = render_target();
+        let size = desc.allocation_info().unwrap().size;
+        let region = Region::new(size.next_multiple_of(PAGE), false);
+        resources
+            .space_mut()
+            .map_host(
+                region.address,
+                region.len,
+                crate::memory::SyncPolicy::Always,
+            )
+            .unwrap();
+        let a = resources.create_placed(region.address, &desc).unwrap();
+        let b = resources.create_placed(region.address, &desc).unwrap();
+        let c = resources.create_placed(region.address, &desc).unwrap();
+        let raw = |id| resources.get(id).unwrap().image.as_ref().unwrap().image;
+        assert_eq!((raw(a), raw(a)), (raw(b), raw(c)));
+        assert_eq!(resources.image_counts(), (1, 2));
+        assert!(resources.image_is_shared(a));
+
+        resources.destroy(a).unwrap();
+        resources.destroy(c).unwrap();
+        assert!(!resources.image_is_shared(b));
+        assert!(resources.get(b).unwrap().image.is_some());
+        resources.destroy(b).unwrap();
+    });
+}
+
+#[test]
+fn a_target_placed_with_another_description_gets_its_own_image() {
+    each_gpu(|_, resources, _| {
+        let (small, big) = (render_target(), {
+            let mut d = render_target();
+            d.width = 128;
+            d
+        });
+        let size = big.allocation_info().unwrap().size;
+        let region = Region::new(size.next_multiple_of(PAGE), false);
+        resources
+            .space_mut()
+            .map_host(
+                region.address,
+                region.len,
+                crate::memory::SyncPolicy::Always,
+            )
+            .unwrap();
+        let a = resources.create_placed(region.address, &small).unwrap();
+        let b = resources.create_placed(region.address, &big).unwrap();
+        assert_ne!(
+            resources.get(a).unwrap().image.as_ref().unwrap().image,
+            resources.get(b).unwrap().image.as_ref().unwrap().image
+        );
+        assert_eq!(resources.image_counts(), (2, 0));
+        resources.destroy(a).unwrap();
+        resources.destroy(b).unwrap();
+    });
+}

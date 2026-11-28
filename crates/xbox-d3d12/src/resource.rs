@@ -4,6 +4,7 @@ pub mod desc;
 pub mod host;
 pub mod image;
 pub mod layout;
+pub mod shared;
 pub mod store;
 pub mod tiling;
 pub mod va;
@@ -24,6 +25,9 @@ mod va_tests;
 
 #[cfg(test)]
 mod image_tests;
+
+#[cfg(test)]
+mod shared_tests;
 
 #[cfg(test)]
 mod store_tests;
