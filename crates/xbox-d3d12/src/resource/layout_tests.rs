@@ -173,3 +173,177 @@ fn a_mip_has_the_blocks_of_its_halved_texel_size() {
     assert_eq!((bc.mips[3].blocks_w, bc.mips[3].blocks_h), (3, 3));
     assert_eq!((bc.mips[6].blocks_w, bc.mips[6].blocks_h), (1, 1));
 }
+
+/// The addressing as it was first written: one `block_offset` per block.
+mod reference {
+    use super::*;
+
+    pub fn detile(array: &ArrayLayout, slice: u32, mip: u32, memory: &[u8]) -> Vec<u8> {
+        let m = &array.slice.mips[mip as usize];
+        let element = array.slice.element_bytes as usize;
+        let mut out = vec![0; m.blocks_w as usize * m.blocks_h as usize * element];
+        for y in 0..m.blocks_h {
+            for x in 0..m.blocks_w {
+                let at = array.block_offset(slice, mip, x, y).unwrap() as usize;
+                let line = (y * m.blocks_w + x) as usize * element;
+                out[line..line + element].copy_from_slice(&memory[at..at + element]);
+            }
+        }
+        out
+    }
+
+    pub fn tile(array: &ArrayLayout, slice: u32, mip: u32, rows: &[u8], memory: &mut [u8]) {
+        let m = &array.slice.mips[mip as usize];
+        let element = array.slice.element_bytes as usize;
+        for y in 0..m.blocks_h {
+            for x in 0..m.blocks_w {
+                let at = array.block_offset(slice, mip, x, y).unwrap() as usize;
+                let line = (y * m.blocks_w + x) as usize * element;
+                memory[at..at + element].copy_from_slice(&rows[line..line + element]);
+            }
+        }
+    }
+
+    pub fn detile_mip(layout: &CompactLayout, mip: u32, tiled: &[u8]) -> Vec<u8> {
+        let m = &layout.mips[mip as usize];
+        let element = layout.element_bytes as usize;
+        let mut out = vec![0; m.blocks_w as usize * m.blocks_h as usize * element];
+        for y in 0..m.blocks_h {
+            for x in 0..m.blocks_w {
+                let at = layout.block_offset(mip, x, y).unwrap() as usize;
+                let line = (y * m.blocks_w + x) as usize * element;
+                out[line..line + element].copy_from_slice(&tiled[at..at + element]);
+            }
+        }
+        out
+    }
+}
+
+fn noise(len: usize, seed: u64) -> Vec<u8> {
+    let mut state = seed | 1;
+    (0..len)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 24) as u8
+        })
+        .collect()
+}
+
+fn mips_of(width: u32, height: u32) -> u32 {
+    32 - width.max(height).leading_zeros()
+}
+
+#[test]
+fn detiling_and_tiling_match_the_block_by_block_addressing_byte_for_byte() {
+    for mode in [TileMode::Sw4kS, TileMode::Sw64kD] {
+        for element in [1u32, 2, 4, 8, 16] {
+            for (w, h, slices, block) in [
+                (256, 256, 3, 1),
+                (100, 70, 2, 1),
+                (37, 211, 1, 1),
+                (512, 128, 2, 4),
+                (4, 4, 1, 4),
+                (1, 1, 1, 1),
+                (1000, 3, 2, 4),
+            ] {
+                let mips = mips_of(w, h);
+                let array = array_layout(mode, w, h, slices, mips, element, block).unwrap();
+                let memory = noise(array.size as usize, u64::from(w * 31 + h + element));
+                let mut rebuilt = vec![0u8; array.size as usize];
+                let mut expected = vec![0u8; array.size as usize];
+                for slice in 0..slices {
+                    for mip in 0..mips {
+                        let what = format!("{mode:?} {w}x{h} e{element} b{block} s{slice} m{mip}");
+                        let rows = array.detile(slice, mip, &memory).unwrap();
+                        assert_eq!(
+                            rows,
+                            reference::detile(&array, slice, mip, &memory),
+                            "{what}"
+                        );
+                        array.tile(slice, mip, &rows, &mut rebuilt).unwrap();
+                        reference::tile(&array, slice, mip, &rows, &mut expected);
+                    }
+                }
+                assert!(
+                    rebuilt == expected,
+                    "{mode:?} {w}x{h} e{element}: tiled memory differs"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn single_slice_mips_match_the_block_by_block_addressing() {
+    for mode in [TileMode::Sw4kS, TileMode::Sw64kD] {
+        let layout = compact_layout(mode, 300, 130, mips_of(300, 130), 4, 1).unwrap();
+        let memory = noise(layout.size as usize, 5);
+        for mip in 0..layout.mips.len() as u32 {
+            assert_eq!(
+                layout.detile_mip(mip, &memory).unwrap(),
+                reference::detile_mip(&layout, mip, &memory),
+                "{mode:?} mip {mip}"
+            );
+        }
+    }
+}
+
+fn time<T>(what: &str, work: impl FnOnce() -> T) -> (T, std::time::Duration) {
+    let start = std::time::Instant::now();
+    let out = work();
+    let took = start.elapsed();
+    println!("{what}: {took:?}");
+    (out, took)
+}
+
+fn compare_speed(what: &str, mode: TileMode, width: u32, height: u32, element: u32, block: u32) {
+    let mips = mips_of(width, height);
+    let array = array_layout(mode, width, height, 1, mips, element, block).unwrap();
+    let memory = noise(array.size as usize, 99);
+    println!(
+        "{what}: {width}x{height}, {mips} mips, {} MiB of tiled memory",
+        array.size >> 20
+    );
+    let (old, old_detile) = time("  detile, block by block", || {
+        (0..mips)
+            .map(|mip| reference::detile(&array, 0, mip, &memory))
+            .collect::<Vec<_>>()
+    });
+    let (new, new_detile) = time("  detile, tables and runs", || {
+        (0..mips)
+            .map(|mip| array.detile(0, mip, &memory).unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert!(old == new, "{what}: detiled mips differ");
+    let mut old_memory = vec![0u8; array.size as usize];
+    let mut new_memory = vec![0u8; array.size as usize];
+    let (_, old_tile) = time("  tile, block by block", || {
+        for (mip, rows) in old.iter().enumerate() {
+            reference::tile(&array, 0, mip as u32, rows, &mut old_memory);
+        }
+    });
+    let (_, new_tile) = time("  tile, tables and runs", || {
+        for (mip, rows) in new.iter().enumerate() {
+            array.tile(0, mip as u32, rows, &mut new_memory).unwrap();
+        }
+    });
+    assert!(old_memory == new_memory, "{what}: tiled memory differs");
+    println!(
+        "  speed-up: detile {:.1}x, tile {:.1}x",
+        old_detile.as_secs_f64() / new_detile.as_secs_f64().max(1e-9),
+        old_tile.as_secs_f64() / new_tile.as_secs_f64().max(1e-9),
+    );
+}
+
+#[test]
+fn a_4k_rgba8_texture_with_mips_detiles_the_same_and_faster() {
+    compare_speed("RGBA8 64K_D", TileMode::Sw64kD, 4096, 4096, 4, 1);
+}
+
+#[test]
+fn a_4k_block_compressed_texture_with_mips_detiles_the_same_and_faster() {
+    compare_speed("BC7 64K_D", TileMode::Sw64kD, 4096, 4096, 16, 4);
+    compare_speed("BC1 4K_S", TileMode::Sw4kS, 4096, 4096, 8, 4);
+}

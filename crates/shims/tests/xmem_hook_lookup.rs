@@ -71,7 +71,11 @@ fn image_with_many_exports(hooks: [usize; 2]) -> usize {
         image[at..at + name.len()].copy_from_slice(name.as_bytes());
         put32(&mut image, names + 4 * index, at as u32);
         put16(&mut image, ordinals + 2 * index, index as u16);
-        put32(&mut image, functions + 4 * index, TABLE_RVA as u32 + 0x10 * index as u32 + 0x800);
+        put32(
+            &mut image,
+            functions + 4 * index,
+            TABLE_RVA as u32 + 0x10 * index as u32 + 0x800,
+        );
         at += name.len() + 1;
     }
     put32(&mut image, functions + 4 * (NAMES - 1), TABLE_RVA as u32);

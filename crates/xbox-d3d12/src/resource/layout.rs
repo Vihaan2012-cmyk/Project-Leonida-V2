@@ -5,7 +5,7 @@
 //! tail"). Measured on 356,413 textures of the game package with no mismatch (`docs/specs/textures.md`, "The
 //! layout is the AMD mip tail"); an array stores each mip for every slice together.
 
-use super::tiling::{TileMode, Tiled2D};
+use super::tiling::{Swizzle, TileMode, Tiled2D, move_run};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum LayoutError {
@@ -183,22 +183,31 @@ impl CompactLayout {
         }
     }
 
+    /// Where a mip's surface begins in memory, how it is addressed, and where the mip's first block is in it.
+    fn place(&self, m: &MipLayout) -> Option<(usize, Swizzle, (u32, u32))> {
+        let surface = Tiled2D::new(self.mode, self.element_bytes, m.padded_w, m.padded_h)?;
+        Some(if m.in_tail {
+            (0, surface.swizzle(), (m.tile_x, m.tile_y))
+        } else {
+            (m.offset as usize, surface.swizzle(), (0, 0))
+        })
+    }
+
     /// One mip as tightly packed rows of blocks.
     pub fn detile_mip(&self, mip: u32, tiled: &[u8]) -> Option<Vec<u8>> {
         let m = self.mips.get(mip as usize)?;
-        let element = self.element_bytes as usize;
         if (tiled.len() as u64) < self.size {
             return None;
         }
-        let mut out = vec![0; m.blocks_w as usize * m.blocks_h as usize * element];
-        for y in 0..m.blocks_h {
-            for x in 0..m.blocks_w {
-                let at = self.block_offset(mip, x, y)? as usize;
-                let line = (y * m.blocks_w + x) as usize * element;
-                out[line..line + element].copy_from_slice(&tiled[at..at + element]);
-            }
-        }
-        Some(out)
+        let (base, swizzle, origin) = self.place(m)?;
+        Some(detile_window(
+            &swizzle,
+            tiled,
+            base,
+            origin,
+            m,
+            self.element_bytes,
+        ))
     }
 
     /// Writes tightly packed rows of blocks into one mip of the texture's memory.
@@ -210,15 +219,55 @@ impl CompactLayout {
         {
             return None;
         }
-        for y in 0..m.blocks_h {
-            for x in 0..m.blocks_w {
-                let at = self.block_offset(mip, x, y)? as usize;
-                let line = (y * m.blocks_w + x) as usize * element;
-                tiled[at..at + element].copy_from_slice(&linear[line..line + element]);
-            }
-        }
+        let (base, swizzle, origin) = self.place(m)?;
+        tile_window(&swizzle, linear, tiled, base, origin, m, self.element_bytes);
         Some(())
     }
+}
+
+/// The blocks of one mip, as tightly packed rows, from the tiled memory its surface begins in at `base`.
+fn detile_window(
+    swizzle: &Swizzle,
+    tiled: &[u8],
+    base: usize,
+    origin: (u32, u32),
+    m: &MipLayout,
+    element: u32,
+) -> Vec<u8> {
+    let row = m.blocks_w as usize * element as usize;
+    let mut out = vec![0; row * m.blocks_h as usize];
+    swizzle.walk(
+        base,
+        origin,
+        (m.blocks_w, m.blocks_h),
+        row,
+        |at, line, len| {
+            move_run(&mut out[line..line + len], &tiled[at..at + len]);
+        },
+    );
+    out
+}
+
+/// The inverse of [`detile_window`].
+fn tile_window(
+    swizzle: &Swizzle,
+    rows: &[u8],
+    tiled: &mut [u8],
+    base: usize,
+    origin: (u32, u32),
+    m: &MipLayout,
+    element: u32,
+) {
+    let row = m.blocks_w as usize * element as usize;
+    swizzle.walk(
+        base,
+        origin,
+        (m.blocks_w, m.blocks_h),
+        row,
+        |at, line, len| {
+            move_run(&mut tiled[at..at + len], &rows[line..line + len]);
+        },
+    );
 }
 
 /// An array (or cube) of the same chain: the tail tile of every slice first, then each standalone mip from the
@@ -279,22 +328,38 @@ impl ArrayLayout {
         })
     }
 
+    /// Where a subresource's surface begins in the texture's memory, how it is addressed, and where its first
+    /// block is in it.
+    fn place(&self, slice: u32, mip: u32) -> Option<(usize, Swizzle, (u32, u32))> {
+        if slice >= self.slices {
+            return None;
+        }
+        let m = self.slice.mips.get(mip as usize)?;
+        let (start, stride) = self.mips[mip as usize];
+        let step = (u64::from(slice) * stride) as usize;
+        let (base, swizzle, origin) = self.slice.place(m)?;
+        Some(if m.in_tail {
+            (base + step, swizzle, origin)
+        } else {
+            (start as usize + step, swizzle, origin)
+        })
+    }
+
     /// One subresource as tightly packed rows of blocks.
     pub fn detile(&self, slice: u32, mip: u32, memory: &[u8]) -> Option<Vec<u8>> {
-        let m = self.slice.mips.get(mip as usize)?;
-        let element = self.slice.element_bytes as usize;
         if (memory.len() as u64) < self.size {
             return None;
         }
-        let mut out = vec![0; m.blocks_w as usize * m.blocks_h as usize * element];
-        for y in 0..m.blocks_h {
-            for x in 0..m.blocks_w {
-                let at = self.block_offset(slice, mip, x, y)? as usize;
-                let line = (y * m.blocks_w + x) as usize * element;
-                out[line..line + element].copy_from_slice(&memory[at..at + element]);
-            }
-        }
-        Some(out)
+        let (base, swizzle, origin) = self.place(slice, mip)?;
+        let m = &self.slice.mips[mip as usize];
+        Some(detile_window(
+            &swizzle,
+            memory,
+            base,
+            origin,
+            m,
+            self.slice.element_bytes,
+        ))
     }
 
     /// Writes tightly packed rows of blocks into one subresource of the texture's memory.
@@ -306,13 +371,16 @@ impl ArrayLayout {
         {
             return None;
         }
-        for y in 0..m.blocks_h {
-            for x in 0..m.blocks_w {
-                let at = self.block_offset(slice, mip, x, y)? as usize;
-                let line = (y * m.blocks_w + x) as usize * element;
-                memory[at..at + element].copy_from_slice(&rows[line..line + element]);
-            }
-        }
+        let (base, swizzle, origin) = self.place(slice, mip)?;
+        tile_window(
+            &swizzle,
+            rows,
+            memory,
+            base,
+            origin,
+            m,
+            self.slice.element_bytes,
+        );
         Some(())
     }
 }

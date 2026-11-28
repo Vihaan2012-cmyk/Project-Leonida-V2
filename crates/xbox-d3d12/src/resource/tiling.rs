@@ -146,18 +146,47 @@ impl Tiled2D {
         if !linear_ok || !tiled_ok {
             return false;
         }
-        for y in 0..self.height {
-            for x in 0..self.width {
-                let tiled = self.offset(x, y).expect("inside") as usize;
-                let linear = y as usize * pitch + x as usize * element;
-                if to_tiled {
-                    to[tiled..tiled + element].copy_from_slice(&from[linear..linear + element]);
-                } else {
-                    to[linear..linear + element].copy_from_slice(&from[tiled..tiled + element]);
-                }
-            }
+        let swizzle = self.swizzle();
+        let size = (self.width, self.height);
+        if to_tiled {
+            swizzle.walk(0, (0, 0), size, pitch, |tiled, linear, len| {
+                move_run(&mut to[tiled..tiled + len], &from[linear..linear + len]);
+            });
+        } else {
+            swizzle.walk(0, (0, 0), size, pitch, |tiled, linear, len| {
+                move_run(&mut to[linear..linear + len], &from[tiled..tiled + len]);
+            });
         }
         true
+    }
+
+    /// The tile's address bits as lookup tables, for walking many elements of this surface.
+    pub(crate) fn swizzle(&self) -> Swizzle {
+        let element = self.element_bytes as usize;
+        // No pattern mode here uses the pipe/bank XOR, so an element's offset is the x bits' share and the y
+        // bits' share or-ed together.
+        let x: Vec<u32> = (0..self.tile_width)
+            .map(|x| self.intra_offset(x, 0) as u32)
+            .collect();
+        let y: Vec<u32> = (0..self.tile_height)
+            .map(|y| self.intra_offset(0, y) as u32)
+            .collect();
+        let mut run = 1u32;
+        while run < self.tile_width
+            && (run..2 * run).all(|at| x[at as usize] as usize == at as usize * element)
+        {
+            run *= 2;
+        }
+        Swizzle {
+            x,
+            y,
+            run,
+            element,
+            tile_width: self.tile_width,
+            tile_height: self.tile_height,
+            tile_bytes: self.mode.tile_bytes() as usize,
+            tiles_x: self.tiles_x as usize,
+        }
     }
 
     /// Lays linear rows `pitch` bytes apart out into `tiled`. False, and nothing written, if a buffer is short.
@@ -167,5 +196,78 @@ impl Tiled2D {
 
     pub fn detile(&self, tiled: &[u8], linear: &mut [u8], pitch: usize) -> bool {
         self.copy(tiled, linear, pitch, false)
+    }
+}
+
+/// One tile's addressing as two tables, so no address is worked out bit by bit: the offset of an element inside
+/// its tile is `x[x % tile_width] | y[y % tile_height]`.
+pub(crate) struct Swizzle {
+    x: Vec<u32>,
+    y: Vec<u32>,
+    /// Elements in a row that sit next to each other in the tile (a power of two, aligned): the most one copy
+    /// can move.
+    run: u32,
+    element: usize,
+    tile_width: u32,
+    tile_height: u32,
+    tile_bytes: usize,
+    tiles_x: usize,
+}
+
+impl Swizzle {
+    /// Calls `copy(tiled, linear, bytes)` for every run of elements of the `size` window of the surface that
+    /// starts at `origin` elements in: the run is at byte `tiled` of the tiled memory and byte `linear` of the
+    /// window's rows, which are `pitch` bytes apart. The surface begins at byte `base` of the tiled memory. It
+    /// goes tile by tile, so each tile is read or written while it is hot.
+    pub(crate) fn walk(
+        &self,
+        base: usize,
+        origin: (u32, u32),
+        size: (u32, u32),
+        pitch: usize,
+        mut copy: impl FnMut(usize, usize, usize),
+    ) {
+        let (ox, oy) = origin;
+        let (x_end, y_end) = (ox + size.0, oy + size.1);
+        let (x_mask, y_mask) = (self.tile_width - 1, self.tile_height - 1);
+        let run_mask = self.run - 1;
+        for tile_y in oy / self.tile_height..=(y_end - 1) / self.tile_height {
+            let rows =
+                (tile_y * self.tile_height).max(oy)..((tile_y + 1) * self.tile_height).min(y_end);
+            for tile_x in ox / self.tile_width..=(x_end - 1) / self.tile_width {
+                let tile =
+                    base + (tile_y as usize * self.tiles_x + tile_x as usize) * self.tile_bytes;
+                let first = (tile_x * self.tile_width).max(ox);
+                let last = ((tile_x + 1) * self.tile_width).min(x_end);
+                for y in rows.clone() {
+                    let in_row = tile + self.y[(y & y_mask) as usize] as usize;
+                    let line = (y - oy) as usize * pitch;
+                    let mut x = first;
+                    while x < last {
+                        let count = (self.run - (x & run_mask)).min(last - x);
+                        copy(
+                            in_row + self.x[(x & x_mask) as usize] as usize,
+                            line + (x - ox) as usize * self.element,
+                            count as usize * self.element,
+                        );
+                        x += count;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `to.copy_from_slice(from)`, with the 16-byte run most formats' tiles are made of as a plain register move
+/// instead of a call.
+#[inline(always)]
+pub(crate) fn move_run(to: &mut [u8], from: &[u8]) {
+    if let (Ok(to), Ok(from)) = (
+        <&mut [u8; 16]>::try_from(&mut *to),
+        <&[u8; 16]>::try_from(from),
+    ) {
+        *to = *from;
+    } else {
+        to.copy_from_slice(from);
     }
 }
