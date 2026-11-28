@@ -69,6 +69,18 @@ impl Mem {
     }
 }
 
+fn layout_of(raw: u32) -> Layout {
+    if raw != 0 && raw != 1 {
+        crate::com::note_once(format!("resource layout value {raw:#x} is in use"));
+    }
+    Layout::from_raw(raw).unwrap_or_else(|| {
+        crate::com::note_once(format!(
+            "a resource description has the layout value {raw:#x}, which is not known and is taken as left open"
+        ));
+        Layout::Unknown
+    })
+}
+
 /// `D3D12_RESOURCE_DESC`, 56 bytes.
 ///
 /// # Safety
@@ -87,7 +99,7 @@ pub unsafe fn read_resource_desc(p: *const u8) -> Option<ResourceDesc> {
             format: m.u32(32),
             sample_count: m.u32(36).max(1),
             sample_quality: m.u32(40),
-            layout: Layout::from_raw(m.u32(44)).unwrap_or(Layout::Unknown),
+            layout: layout_of(m.u32(44)),
             flags: m.u32(48),
         })
     }

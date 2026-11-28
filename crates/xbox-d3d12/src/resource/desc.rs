@@ -3,7 +3,7 @@
 use crate::descriptor::format::{self, Format};
 
 use super::layout::{self, ArrayLayout, CompactLayout, LayoutError};
-use super::tiling::TileMode;
+use super::tiling::{TileMode, swizzle};
 
 pub const KIB: u64 = 1024;
 pub const BUFFER_ALIGNMENT: u64 = 64 * KIB;
@@ -29,7 +29,7 @@ impl Dimension {
     }
 }
 
-/// `D3D12_TEXTURE_LAYOUT` and the console's tiled value, which the game passes in the same field.
+/// `D3D12_TEXTURE_LAYOUT` and the console's swizzle values, which the title passes in the same field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Layout {
     /// Left to the implementation: a buffer is linear, a texture takes the console's tiling.
@@ -37,9 +37,23 @@ pub enum Layout {
     RowMajor,
     Undefined64K,
     Standard64K,
-    /// `0x101`, the console's tiled layout: GFX10 `SW_64KB_D`.
-    ConsoleTiled,
+    /// `0x100 | swizzle mode` (`tiling::swizzle`). The title writes `0x100` for a linear texture, `0x100 | byte`
+    /// for the swizzle byte of a texture's header, `0x102` for a 1D texture the GPU writes, `0x10a` for a sparse
+    /// texture, and what `XGSuggestSwizzleMode` answers when the byte is 0xff.
+    Swizzle(u8),
 }
+
+/// Where a texture's bytes are and how they are arranged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Storage {
+    /// Rows of blocks `GetCopyableFootprints` apart.
+    RowMajor,
+    Tiled(TileMode),
+    /// A swizzle mode this layer has no equations for.
+    Unsupported(u8),
+}
+
+const SWIZZLE_FIELD: u32 = 0x100;
 
 impl Layout {
     pub fn from_raw(raw: u32) -> Option<Layout> {
@@ -48,9 +62,19 @@ impl Layout {
             1 => Layout::RowMajor,
             2 => Layout::Undefined64K,
             3 => Layout::Standard64K,
-            0x101 => Layout::ConsoleTiled,
+            r if r & !0xFF == SWIZZLE_FIELD => Layout::Swizzle((r & 0xFF) as u8),
             _ => return None,
         })
+    }
+
+    pub fn raw(self) -> u32 {
+        match self {
+            Layout::Unknown => 0,
+            Layout::RowMajor => 1,
+            Layout::Undefined64K => 2,
+            Layout::Standard64K => 3,
+            Layout::Swizzle(mode) => SWIZZLE_FIELD | u32::from(mode),
+        }
     }
 }
 
@@ -126,7 +150,7 @@ impl ResourceDesc {
             format,
             sample_count: 1,
             sample_quality: 0,
-            layout: Layout::ConsoleTiled,
+            layout: Layout::Swizzle(swizzle::SW_64KB_D),
             flags: 0,
         }
     }
@@ -209,20 +233,35 @@ impl ResourceDesc {
         Ok(())
     }
 
-    /// The mode a console tiled texture is stored in.
-    pub fn tile_mode(&self) -> TileMode {
-        TileMode::Sw64kD
+    /// How the texture's memory is arranged. A volume, a multisampled texture and the PC's own layouts are read
+    /// as rows; a texture the title left the layout of takes the 64 KiB tiling.
+    pub fn storage(&self) -> Storage {
+        if self.is_buffer() || self.dimension == Dimension::Texture3D || self.sample_count > 1 {
+            return Storage::RowMajor;
+        }
+        match self.layout {
+            Layout::RowMajor | Layout::Standard64K => Storage::RowMajor,
+            Layout::Unknown | Layout::Undefined64K => Storage::Tiled(TileMode::Sw64kD),
+            Layout::Swizzle(swizzle::LINEAR) => Storage::RowMajor,
+            Layout::Swizzle(number) => match TileMode::from_swizzle(number) {
+                Some(mode) => Storage::Tiled(mode),
+                None => Storage::Unsupported(number),
+            },
+        }
     }
 
-    /// Whether the texture is kept in the console's tiled layout.
+    /// The mode a tiled texture is stored in; the 64 KiB one for modes this layer cannot detile, which is only
+    /// used to size their memory.
+    pub fn tile_mode(&self) -> TileMode {
+        match self.storage() {
+            Storage::Tiled(mode) => mode,
+            _ => TileMode::Sw64kD,
+        }
+    }
+
+    /// Whether the texture is kept in a tiled layout this layer can detile.
     pub fn is_tiled(&self) -> bool {
-        !self.is_buffer()
-            && self.dimension != Dimension::Texture3D
-            && self.sample_count <= 1
-            && matches!(
-                self.layout,
-                Layout::ConsoleTiled | Layout::Unknown | Layout::Undefined64K
-            )
+        matches!(self.storage(), Storage::Tiled(_))
     }
 
     /// The compact mip chain of a tiled 2D texture (one slice).
@@ -266,7 +305,7 @@ impl ResourceDesc {
         } else {
             self.alignment.max(BUFFER_ALIGNMENT)
         };
-        let bytes = if self.is_tiled()
+        let bytes = if self.storage() != Storage::RowMajor
             && info.block[0] == info.block[1]
             && info.bytes.is_power_of_two()
             && info.bytes <= 16

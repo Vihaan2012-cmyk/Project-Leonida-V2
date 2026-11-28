@@ -6,6 +6,20 @@
 //! tables for these two modes give them, and as validated against the textures of the game package
 //! (`docs/specs/textures.md`). Neither mode here uses the pipe/bank XOR, so a tile is a pure bit permutation.
 
+/// The swizzle mode numbers a description's layout field carries as `0x100 | mode`, in AMD's address library
+/// order. The title's own dictionary textures store the 4 KiB `S` tile as 5 and linear as 0
+/// (`assets::texture::dict`, measured); the other numbers follow the same enumeration.
+pub mod swizzle {
+    pub const LINEAR: u8 = 0;
+    pub const SW_256B_S: u8 = 1;
+    pub const SW_256B_D: u8 = 2;
+    pub const SW_4KB_S: u8 = 5;
+    pub const SW_64KB_S: u8 = 9;
+    pub const SW_64KB_D: u8 = 10;
+    pub const SW_64KB_Z_X: u8 = 24;
+    pub const SW_64KB_R_X: u8 = 27;
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TileMode {
     Sw4kS,
@@ -29,6 +43,22 @@ const PATTERNS_64K: [[i8; 16]; 5] = [
 ];
 
 impl TileMode {
+    /// The mode of a swizzle number, for the two modes whose equations are measured.
+    pub fn from_swizzle(number: u8) -> Option<TileMode> {
+        match number {
+            swizzle::SW_4KB_S => Some(TileMode::Sw4kS),
+            swizzle::SW_64KB_D => Some(TileMode::Sw64kD),
+            _ => None,
+        }
+    }
+
+    pub fn swizzle(self) -> u8 {
+        match self {
+            TileMode::Sw4kS => swizzle::SW_4KB_S,
+            TileMode::Sw64kD => swizzle::SW_64KB_D,
+        }
+    }
+
     pub fn tile_bytes(self) -> u64 {
         match self {
             TileMode::Sw4kS => 4096,

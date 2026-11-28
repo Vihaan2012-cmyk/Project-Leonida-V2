@@ -190,6 +190,8 @@ fn suggestions_follow_use_and_size() {
 mod exports {
     #![allow(unsafe_code)]
 
+    use shims::xg::layout::SwizzleMode;
+
     const E_NOTIMPL: i32 = 0x8000_4001_u32 as i32;
     const E_INVALIDARG: i32 = 0x8007_0057_u32 as i32;
 
@@ -252,7 +254,7 @@ mod exports {
     fn a_computer_reports_the_chain_layout() {
         let create: Create = shim("XGCreateTextureComputer");
         let mut computer = std::ptr::null_mut();
-        let d = desc(128, 128, 8, 28, 0, 0x100 | 4);
+        let d = desc(128, 128, 8, 28, 0, 0x100 | SwizzleMode::SW_4KB_S.0);
         // SAFETY: valid description and out pointer.
         assert_eq!(unsafe { create(&d, &mut computer) }, 0);
         assert!(!computer.is_null());
@@ -290,7 +292,7 @@ mod exports {
     fn unknown_slots_answer_not_implemented_and_write_nothing() {
         let create: Create = shim("XGCreateTextureComputer");
         let mut computer = std::ptr::null_mut();
-        let d = desc(64, 64, 1, 71, 0, 0x104);
+        let d = desc(64, 64, 1, 71, 0, 0x100 | SwizzleMode::SW_4KB_S.0);
         // SAFETY: as above.
         assert_eq!(unsafe { create(&d, &mut computer) }, 0);
         for index in [6, 7, 11, 31] {
@@ -307,7 +309,7 @@ mod exports {
     fn a_failed_creation_still_stores_a_usable_object() {
         let create: Create = shim("XGCreateTextureComputer");
         let mut computer = std::ptr::null_mut();
-        let d = desc(0, 64, 1, 71, 0, 0x104);
+        let d = desc(0, 64, 1, 71, 0, 0x100 | SwizzleMode::SW_4KB_S.0);
         // SAFETY: as above.
         assert_eq!(unsafe { create(&d, &mut computer) }, E_INVALIDARG);
         assert!(!computer.is_null());
@@ -328,11 +330,11 @@ mod exports {
         let d = desc(64, 64, 1, 71, 0, 0);
         // SAFETY: valid pointers.
         assert_eq!(unsafe { suggest(&d, 0, &mut mode) }, 0);
-        assert_eq!(mode, 0x100 | 4);
+        assert_eq!(mode, 0x100 | SwizzleMode::SW_4KB_S.0);
         let d = desc(1920, 1080, 1, 28, 1, 0);
         // SAFETY: as above.
         assert_eq!(unsafe { suggest(&d, 0, &mut mode) }, 0);
-        assert_eq!(mode, 0x100 | 22);
+        assert_eq!(mode, 0x100 | SwizzleMode::SW_64KB_R_X.0);
         let d = desc(0, 0, 1, 28, 0, 0);
         mode = 0;
         // SAFETY: as above.
@@ -359,7 +361,7 @@ mod exports {
         let create: Create = shim("XGCreateTextureComputer");
         let mut computer = std::ptr::null_mut();
         // 256x256 RGBA8, a full chain, in 64KB_D.
-        let d = desc(256, 256, 9, 28, 0, 0x100 | 9);
+        let d = desc(256, 256, 9, 28, 0, 0x100 | SwizzleMode::SW_64KB_D.0);
         // SAFETY: valid description and out pointer.
         assert_eq!(unsafe { create(&d, &mut computer) }, 0);
         let tiling: Tiling = slot(computer, 10);
@@ -398,7 +400,7 @@ mod exports {
     fn slots_8_and_9_tile_and_detile_every_subresource() {
         let create: Create = shim("XGCreateTextureComputer");
         let mut computer = std::ptr::null_mut();
-        let d = desc(128, 64, 8, 28, 0, 0x100 | 4);
+        let d = desc(128, 64, 8, 28, 0, 0x100 | SwizzleMode::SW_4KB_S.0);
         // SAFETY: valid description and out pointer.
         assert_eq!(unsafe { create(&d, &mut computer) }, 0);
         let mut out = vec![0u8; 4096];
@@ -630,5 +632,35 @@ fn linear_and_unmeasured_modes_are_told_apart() {
         0,
         &mut memory,
     );
-    assert_eq!(result, Err(CopyError::Mode(22)));
+    assert_eq!(result, Err(CopyError::Mode(SwizzleMode::SW_64KB_R_X.0)));
+}
+
+/// What the title's own copy writes is what the renderer's detiler reads back, in the mode the layout field names.
+#[test]
+fn the_renderer_detiles_what_the_computer_copies_in() {
+    use xbox_d3d12::resource::desc::{Layout, ResourceDesc};
+    for (mode, format, mips) in [
+        (SwizzleMode::SW_4KB_S, 28, 8),
+        (SwizzleMode::SW_64KB_D, 28, 9),
+        (SwizzleMode::SW_4KB_S, 71, 6),
+        (SwizzleMode::SW_64KB_D, 61, 4),
+    ] {
+        let l = runtime(512, 256, mips, format, mode);
+        let mut desc = ResourceDesc::texture_2d(format, 512, 256, mips);
+        desc.layout = Layout::from_raw(0x100 | mode.0).unwrap();
+        let reader = desc.array_layout().unwrap();
+        assert_eq!(reader.size, l.size, "mode {} format {format}", mode.0);
+        let mut tiled = vec![0u8; l.size as usize];
+        for m in 0..l.mips.len() {
+            let row = l.mips[m].width_elements as usize * l.element_bytes as usize;
+            let source = fill(row * l.mips[m].height_elements as usize, m as u8);
+            copy_into(&l, mode, Dimension::D2, m as u32, &source, 0, 0, &mut tiled).unwrap();
+            assert_eq!(
+                reader.detile(0, m as u32, &tiled).unwrap(),
+                source,
+                "mode {} format {format} mip {m}",
+                mode.0
+            );
+        }
+    }
 }

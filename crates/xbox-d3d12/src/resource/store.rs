@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use ash::vk::Handle;
 
-use super::desc::{AllocationInfo, DescError, ResourceDesc};
+use super::desc::{AllocationInfo, DescError, ResourceDesc, Storage};
 use super::image::{GpuImage, ImageError};
 use super::layout;
 use super::shared::SharedImages;
@@ -74,6 +74,8 @@ pub enum ResourceError {
     Unmapped(ResourceId),
     #[error("tiled data of {0:?} textures is not handled")]
     Format(Kind),
+    #[error("swizzle mode {0} has no equations in this layer")]
+    Swizzle(u8),
 }
 
 pub struct Resource {
@@ -576,6 +578,9 @@ impl Resources {
         if info.kind != Kind::Color {
             return Err(ResourceError::Format(info.kind));
         }
+        if let Storage::Unsupported(mode) = desc.storage() {
+            return Err(ResourceError::Swizzle(mode));
+        }
         if !super::host::backed(r.memory, r.size, false) {
             return Err(ResourceError::Unmapped(id));
         }
@@ -677,6 +682,9 @@ impl Resources {
         let info = desc.format_info()?;
         if info.kind != Kind::Color {
             return Err(ResourceError::Format(info.kind));
+        }
+        if let Storage::Unsupported(mode) = desc.storage() {
+            return Err(ResourceError::Swizzle(mode));
         }
         if !super::host::backed(r.memory, r.size, true) {
             return Err(ResourceError::Unmapped(id));
