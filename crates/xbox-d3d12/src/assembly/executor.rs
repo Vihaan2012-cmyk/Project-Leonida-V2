@@ -673,11 +673,15 @@ impl Assembly {
         );
         if !host_writes.is_empty() {
             let mut space = resources.space();
-            for (va, len) in host_writes {
+            for &(va, len) in &host_writes {
                 space.mark_dirty(va, len);
             }
         }
-        resources.refresh_written();
+        let ranges: Vec<(u64, u64)> = host_writes
+            .iter()
+            .map(|&(va, len)| (va, va + len))
+            .collect();
+        resources.refresh_written_in(&ranges);
         if let Some(filter) = &filter {
             self.filter_uploads(filter, &resources, lists);
         }

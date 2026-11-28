@@ -119,15 +119,19 @@ unsafe fn target(desc: *const u8, set: u32, plane: usize) -> Option<Target> {
 /// Rows are copied at the smaller of the decoded plane's, the texture's and the pitch's width, and only for
 /// as many rows as both have; an alpha plane the decoder did not produce is filled opaque.
 ///
+/// Returns how many planes had a buffer to write.
+///
 /// # Safety
 /// `desc` must be a description whose registered buffers are valid for `pitch * height` bytes of writes
 /// for each plane with its `Allocate` word set.
-pub unsafe fn fill(desc: *mut u8, frame: &DecodedFrame, set: u32) {
+pub unsafe fn fill(desc: *mut u8, frame: &DecodedFrame, set: u32) -> usize {
+    let mut written = 0;
     for plane in [Y, CR, CB, ALPHA] {
         // SAFETY: the caller's guarantee.
         let Some(t) = (unsafe { target(desc, set, plane) }) else {
             continue;
         };
+        written += 1;
         match frame.planes.get(plane) {
             Some(src) => {
                 let width = src.width.min(t.width).min(t.pitch).min(src.stride);
@@ -169,6 +173,7 @@ pub unsafe fn fill(desc: *mut u8, frame: &DecodedFrame, set: u32) {
     }
     // SAFETY: inside the description.
     unsafe { (desc.add(0x14) as *mut u32).write_volatile(set) };
+    written
 }
 
 /// Fills every set with a black frame (Y 0, chroma 128, alpha opaque) and makes set 0 current.
@@ -195,10 +200,41 @@ pub unsafe fn fill_black(desc: *mut u8) {
                     std::ptr::write_bytes(t.buffer.add(row * t.pitch), value, t.width.min(t.pitch))
                 };
             }
+            xbox_d3d12::assembly::state::host_wrote(t.buffer as u64, (t.pitch * t.height) as u64);
         }
     }
     // SAFETY: inside the description.
     unsafe { (desc.add(0x14) as *mut u32).write_volatile(0) };
+}
+
+/// The buffers the game registered, for a trace note: per set, the address and pitch of each plane that has an
+/// `Allocate` word (`-` for a plane without one).
+///
+/// # Safety
+/// `desc` must be valid for [`SIZE`] bytes of reads.
+pub unsafe fn registered_summary(desc: *const u8) -> String {
+    let mut out = String::new();
+    for set in 0..TOTAL_FRAMES {
+        out.push_str(&format!("set {set}:"));
+        for (name, plane) in [("Y", Y), ("cR", CR), ("cB", CB), ("A", ALPHA)] {
+            let at = plane_at(set, plane);
+            // SAFETY: inside the description.
+            let (buffer, allocate, pitch) = unsafe {
+                (
+                    (desc.add(at) as *const u64).read_unaligned(),
+                    get(desc, at + 8),
+                    get(desc, at + 12),
+                )
+            };
+            if allocate == 0 {
+                out.push_str(&format!(" {name} -"));
+            } else {
+                out.push_str(&format!(" {name} {buffer:#x} pitch {pitch}"));
+            }
+        }
+        out.push_str("; ");
+    }
+    out
 }
 
 /// Whether the game's description has a buffer for the Y plane of set 0, which is what makes it worth filling.
@@ -378,6 +414,32 @@ mod tests {
             0x55,
             "padding past the texture is not touched"
         );
+    }
+
+    #[test]
+    fn fill_counts_the_planes_that_had_a_buffer_and_the_summary_names_them() {
+        let i = info(16, 16, false);
+        let mut game = Game::new(&i);
+        let mut decoder = FakeDecoder::new(2, 16, 16, 0, false);
+        let frame = decoder.decode_next().unwrap();
+        // SAFETY: the game's buffers are PITCH * height bytes.
+        let written = unsafe { fill(game.desc.as_mut_ptr() as *mut u8, &frame, 1) };
+        assert_eq!(written, 3);
+        // SAFETY: `desc` is SIZE bytes.
+        let summary = unsafe { registered_summary(game.base()) };
+        assert!(summary.starts_with("set 0: Y 0x"), "{summary}");
+        assert!(
+            summary.contains(&format!("pitch {PITCH} cR 0x")),
+            "{summary}"
+        );
+        assert!(summary.contains(" A -; set 1:"), "{summary}");
+        let mut bare = vec![0u64; SIZE / 8];
+        // SAFETY: `bare` is SIZE bytes.
+        let written = unsafe {
+            describe(bare.as_mut_ptr() as *mut u8, &i);
+            fill(bare.as_mut_ptr() as *mut u8, &frame, 0)
+        };
+        assert_eq!(written, 0, "nothing registered, nothing written");
     }
 
     #[test]

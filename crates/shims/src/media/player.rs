@@ -85,6 +85,7 @@ pub struct Player {
     audio_clock: AudioClock,
     registered: Option<usize>,
     slot: u32,
+    filled: bool,
 }
 
 impl Player {
@@ -118,6 +119,7 @@ impl Player {
             audio_clock: AudioClock::default(),
             registered: None,
             slot: 0,
+            filled: false,
         }
     }
 
@@ -214,11 +216,20 @@ impl Player {
         self.registered = Some(description);
         // SAFETY: the caller's guarantee.
         unsafe {
-            if layout::registered(description as *const u8) {
+            let mapped = layout::registered(description as *const u8);
+            note(format!(
+                "Bink: frame buffers registered for the {}x{} movie, set 0 {}: {}",
+                self.info.width,
+                self.info.height,
+                if mapped { "mapped" } else { "NOT mapped" },
+                layout::registered_summary(description as *const u8)
+            ));
+            if mapped {
                 layout::fill_black(description as *mut u8);
             }
         }
         self.slot = 0;
+        self.filled = false;
     }
 
     fn ensure_worker(&mut self) {
@@ -318,7 +329,14 @@ impl Player {
         if let Some(description) = self.registered {
             let set = self.slot;
             // SAFETY: `register`'s guarantee.
-            unsafe { layout::fill(description as *mut u8, &item.frame, set) };
+            let planes = unsafe { layout::fill(description as *mut u8, &item.frame, set) };
+            if !self.filled {
+                self.filled = true;
+                note(format!(
+                    "Bink: first decoded frame (index {}) written to set {set}: {planes} plane(s) had a buffer",
+                    item.frame.index
+                ));
+            }
             self.slot = (set + 1) % layout::TOTAL_FRAMES;
         }
         if !self.started {
