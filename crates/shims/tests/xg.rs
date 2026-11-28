@@ -1,7 +1,7 @@
 //! The texture layout computer against the package's measured chains, and the two exports.
 
 use shims::xg::abi;
-use shims::xg::copy::{CopyError, copy_from, copy_into};
+use shims::xg::copy::{CopyError, copy_from, copy_into, texel_offset};
 use shims::xg::layout::{
     Dimension, LayoutError, ResourceLayout, SwizzleMode, TextureSpec, compute, compute_slice_major,
     suggest_swizzle_mode,
@@ -199,6 +199,8 @@ mod exports {
     type Suggest = unsafe extern "win64" fn(*const [u32; 15], u32, *mut u32) -> i32;
     type Release = unsafe extern "win64" fn(*mut usize) -> u32;
     type GetLayout = unsafe extern "win64" fn(*mut usize, *mut u8) -> i32;
+    type Texel =
+        unsafe extern "win64" fn(*mut usize, u32, u32, u64, u32, u32, u32, *mut u32) -> u64;
     type Unknown = unsafe extern "win64" fn(*mut usize, usize, usize, usize, usize, usize) -> i32;
 
     fn shim<T: Copy>(name: &str) -> T {
@@ -295,13 +297,45 @@ mod exports {
         let d = desc(64, 64, 1, 71, 0, 0x100 | SwizzleMode::SW_4KB_S.0);
         // SAFETY: as above.
         assert_eq!(unsafe { create(&d, &mut computer) }, 0);
-        for index in [6, 7, 11, 31] {
+        for index in [7, 11, 31] {
             let call: Unknown = slot(computer, index);
             // SAFETY: the shim ignores its arguments.
             assert_eq!(unsafe { call(computer, 0, 0, 0, 0, 0) }, E_NOTIMPL);
         }
         let release: Release = slot(computer, 1);
         // SAFETY: as above.
+        unsafe { release(computer) };
+    }
+
+    #[test]
+    fn slot_6_is_get_texel_element_offset_bytes() {
+        use shims::xg::copy::texel_offset;
+        use shims::xg::layout::{Dimension, TextureSpec, compute_slice_major};
+        let mode = SwizzleMode::SW_4KB_S;
+        let create: Create = shim("XGCreateTextureComputer");
+        let mut computer = std::ptr::null_mut();
+        let d = desc(256, 128, 5, 28, 0, 0x100 | mode.0);
+        // SAFETY: valid description and out pointer.
+        assert_eq!(unsafe { create(&d, &mut computer) }, 0);
+        let l = compute_slice_major(&TextureSpec::texture_2d(256, 128, 5, 28, mode)).unwrap();
+        let texel: Texel = slot(computer, 6);
+        for (mip, x, y) in [(0u32, 0u32, 0u32), (0, 255, 127), (1, 17, 9), (3, 5, 2)] {
+            let mut bits = 0xFFFF_FFFFu32;
+            // SAFETY: a bit offset out value.
+            let got = unsafe { texel(computer, 0, mip, u64::from(x), y, 0, 0, &mut bits) };
+            assert_eq!(
+                got,
+                texel_offset(&l, mode, Dimension::D2, mip, x, y, 0).unwrap()
+            );
+            assert_eq!(bits, 0);
+        }
+        // SAFETY: a null bit offset is allowed; an unplaceable subresource answers offset 0.
+        assert_eq!(
+            unsafe { texel(computer, 0, 9, 0, 0, 0, 0, std::ptr::null_mut()) },
+            0
+        );
+        let release: Release = slot(computer, 1);
+        // SAFETY: the one reference this call made.
         unsafe { release(computer) };
     }
 
@@ -708,6 +742,61 @@ fn linear_and_unmeasured_modes_are_told_apart() {
         &mut memory,
     );
     assert_eq!(result, Err(CopyError::Mode(SwizzleMode::SW_64KB_R_X.0)));
+}
+
+#[test]
+fn a_texel_offset_is_where_the_copy_puts_the_element() {
+    for (mode, format, mips) in [
+        (SwizzleMode::SW_4KB_S, 28, 8),
+        (SwizzleMode::SW_64KB_D, 28, 9),
+        (SwizzleMode::SW_4KB_S, 71, 6),
+        (SwizzleMode::SW_64KB_D, 71, 4),
+        (SwizzleMode::LINEAR, 28, 5),
+    ] {
+        let l = runtime(512, 256, mips, format, mode);
+        let element = l.element_bytes as usize;
+        let mut tiled = vec![0u8; l.size as usize];
+        for m in 0..l.mips.len() {
+            let (w, h) = (
+                l.mips[m].width_elements as usize,
+                l.mips[m].height_elements as usize,
+            );
+            let mut source = vec![0u8; w * h * element];
+            for i in 0..w * h {
+                source[i * element..i * element + 4].copy_from_slice(&(i as u32 + 1).to_le_bytes());
+            }
+            copy_into(&l, mode, Dimension::D2, m as u32, &source, 0, 0, &mut tiled).unwrap();
+            for (x, y) in [
+                (0, 0),
+                (w - 1, 0),
+                (0, h - 1),
+                (w - 1, h - 1),
+                (w / 2, h / 3),
+            ] {
+                let at = texel_offset(&l, mode, Dimension::D2, m as u32, x as u32, y as u32, 0)
+                    .unwrap() as usize;
+                let index = (y * w + x) as u32 + 1;
+                assert_eq!(
+                    tiled[at..at + 4],
+                    index.to_le_bytes(),
+                    "mode {} format {format} mip {m} at {x},{y}",
+                    mode.0
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_texel_offset_of_a_slice_adds_the_slice_base() {
+    let mode = SwizzleMode::SW_4KB_S;
+    let mut spec = tex(64, 64, 3, 28, mode);
+    spec.depth = 3;
+    let l = compute_slice_major(&spec).unwrap();
+    let flat = texel_offset(&l, mode, Dimension::D2, 1, 5, 7, 0).unwrap();
+    let third = texel_offset(&l, mode, Dimension::D2, 2 * 3 + 1, 5, 7, 0).unwrap();
+    assert_eq!(third - flat, 2 * l.slice_bytes);
+    assert!(texel_offset(&l, mode, Dimension::D2, 9, 0, 0, 0).is_err());
 }
 
 /// What the title's own copy writes is what the renderer's detiler reads back, in the mode the layout field names.
