@@ -36,7 +36,8 @@ pub mod vfs_link;
 
 pub use blocklist::{BlockEntry, BlockIndex, Blocklist, BlocklistError, Replacement, ResourceKind};
 pub use filter::{
-    ContentFilter, DrawDecision, GpuKind, ResourceDesc, ResourceId, ResourceTag, Verdict,
+    ContentFilter, DrawDecision, FilterStats, GpuKind, ResourceDesc, ResourceId, ResourceTag,
+    Verdict,
 };
 pub use rules::CatalogueFile;
 pub use scan::{ScanReport, Scanner};

@@ -695,6 +695,9 @@ impl Assembly {
                 .update(&mut descriptors, &resources, &self.views, &swap)?;
         }
         let bindless = lap(&mut mark);
+        if let Some(filter) = hooks::content_filter() {
+            hooks::note_content_filter(&filter);
+        }
         let writes = merge_ranges(
             converted
                 .iter()

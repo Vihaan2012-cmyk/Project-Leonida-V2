@@ -414,6 +414,83 @@ fn a_draw_that_reads_a_hidden_buffer_is_dropped_and_a_dispatch_is_not() {
     );
 }
 
+fn view_commands(view: RootView, compute: bool, index: u32, address: u64) -> Vec<stream::Command> {
+    vec![
+        stream::Command::SetRootView {
+            compute,
+            view,
+            index,
+            address,
+        },
+        stream::Command::DrawInstanced {
+            vertex_count: 3,
+            instance_count: 1,
+            start_vertex: 0,
+            start_instance: 0,
+        },
+        stream::Command::Dispatch {
+            x: 1,
+            y: 1,
+            z: 1,
+            extra: None,
+        },
+    ]
+}
+
+fn counts(done: &Converted) -> (usize, usize) {
+    let draws = done
+        .commands
+        .iter()
+        .filter(|c| matches!(c, Command::Draw { .. }))
+        .count();
+    let dispatches = done
+        .commands
+        .iter()
+        .filter(|c| matches!(c, Command::Dispatch(_)))
+        .count();
+    (draws, dispatches)
+}
+
+#[test]
+fn a_draw_fetching_vertices_through_a_hidden_root_view_is_dropped() {
+    let mut fake = Fake::default();
+    fake.hidden.push(0x7000);
+    let drawn = |view, compute, address| {
+        counts(&convert(
+            &stream(view_commands(view, compute, 3, address)),
+            &fake,
+        ))
+    };
+    assert_eq!(drawn(RootView::ShaderResource, false, 0x7000), (0, 1));
+    assert_eq!(drawn(RootView::ShaderResource, false, 0x9000), (1, 1));
+    assert_eq!(drawn(RootView::ConstantBuffer, false, 0x7000), (1, 1));
+    assert_eq!(drawn(RootView::UnorderedAccess, false, 0x7000), (1, 1));
+}
+
+#[test]
+fn a_dispatch_reading_a_hidden_root_view_is_dropped_and_other_dispatches_are_not() {
+    let mut fake = Fake::default();
+    fake.hidden.push(0x7000);
+    let run = |address| {
+        counts(&convert(
+            &stream(view_commands(RootView::ShaderResource, true, 1, address)),
+            &fake,
+        ))
+    };
+    assert_eq!(run(0x7000), (1, 0));
+    assert_eq!(run(0x9000), (1, 1));
+}
+
+#[test]
+fn rebinding_a_root_parameter_forgets_the_hidden_buffer() {
+    let mut fake = Fake::default();
+    fake.hidden.push(0x7000);
+    let mut commands = view_commands(RootView::ShaderResource, false, 2, 0x7000);
+    commands.truncate(1);
+    commands.extend(view_commands(RootView::ShaderResource, false, 2, 0x9000));
+    assert_eq!(counts(&convert(&stream(commands), &fake)), (1, 1));
+}
+
 #[test]
 fn root_state_follows_the_bind_point_and_tables_are_announced() {
     let (root, buffer) = (object(), object());

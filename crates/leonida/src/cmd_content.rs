@@ -87,6 +87,23 @@ pub fn scan_command(args: &ContentScanArgs) -> Result<ExitCode> {
             report.base_bodies.len()
         );
     }
+    println!(
+        "{} blocked drawables carry content hashes (the only way the running game can recognise them)",
+        report.with_content
+    );
+    if !report.shared_streams.is_empty() {
+        println!(
+            "{} blocked names share a stream with an allowed name, so none of their pages were hashed: {}",
+            report.shared_streams.len(),
+            report
+                .shared_streams
+                .iter()
+                .take(10)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
     for note in &list.notes {
         println!("note: {note}");
     }
@@ -94,5 +111,10 @@ pub fn scan_command(args: &ContentScanArgs) -> Result<ExitCode> {
         "blocklist written to {} (derived from your game; do not share or commit it)",
         out.display()
     );
+    if report.with_content == 0 {
+        bail!(
+            "no blocked drawable has content hashes, so the running game could not recognise anything; add --archive levels.rpf or check the archives were read"
+        );
+    }
     Ok(ExitCode::SUCCESS)
 }

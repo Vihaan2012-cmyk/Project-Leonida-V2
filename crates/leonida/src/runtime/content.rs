@@ -35,9 +35,18 @@ pub fn build(plan: &RuntimePlan) -> Result<(ContentFilter, String)> {
             plan.blocklist.display()
         );
     }
+    if !filter.can_match() {
+        bail!(
+            "nudity is set to block, but {} lists {} resources and no content hashes, and the running game gives the filter only bytes to recognise them by, so nothing would be hidden. Make it again with `leonida content scan` (with levels.rpf if the default archives found none), or set nudity = \"allow\" in leonida.toml",
+            plan.blocklist.display(),
+            list.entries.len()
+        );
+    }
+    let hashes: usize = list.entries.iter().map(|entry| entry.content.len()).sum();
     let line = format!(
-        "nudity filter on, {} resources blocked, {} catalogue rules",
+        "nudity filter on, {} resources blocked ({} content hashes), {} catalogue rules",
         list.entries.len(),
+        hashes,
         list.catalogue_rules.len()
     );
     Ok((filter, line))
@@ -86,6 +95,17 @@ mod tests {
     }
 
     fn entry() -> BlockEntry {
+        let mut entry = bare_entry();
+        entry
+            .content
+            .push(content_filter::blocklist::ContentRecord {
+                hash: content_filter::hash::ContentHash::of(b"a blocked page"),
+                len: 14,
+            });
+        entry
+    }
+
+    fn bare_entry() -> BlockEntry {
         BlockEntry {
             kind: ResourceKind::Drawable,
             category: Category::Genitals,
@@ -125,7 +145,22 @@ mod tests {
         list.save(&plan.blocklist).unwrap();
         let (filter, line) = build(&plan).unwrap();
         assert!(filter.is_active());
-        assert!(line.contains("1 resources blocked"), "{line}");
+        assert!(
+            line.contains("1 resources blocked (1 content hashes)"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn a_blocklist_that_lists_names_but_no_content_stops_the_run() {
+        let home = tempfile::tempdir().unwrap();
+        let plan = plan_in(home.path(), true);
+        let mut list = Blocklist::new("1.0.2.1");
+        list.entries.push(bare_entry());
+        list.save(&plan.blocklist).unwrap();
+        let error = build(&plan).err().unwrap().to_string();
+        assert!(error.contains("no content hashes"), "{error}");
+        assert!(error.contains("leonida content scan"), "{error}");
     }
 
     #[test]

@@ -41,6 +41,11 @@ pub struct ScanReport {
     pub emptied: usize,
     pub unnamed_states: usize,
     pub base_bodies: Vec<BaseBodyReport>,
+    /// Blocked names that share their stream with an allowed name (a dictionary, say): their pages are not hashed,
+    /// because the pages would also describe the allowed drawables.
+    pub shared_streams: Vec<String>,
+    /// Blocked entries that ended up with at least one content hash, the only way the running game can match them.
+    pub with_content: usize,
 }
 
 /// Collects streams from any number of archives, then builds the blocklist.
@@ -121,14 +126,24 @@ impl Scanner {
             .collect();
         let derived = derive(catalogues, &dict, &blocked_names);
 
+        let blocked_set: HashSet<&str> = blocked_names.iter().map(String::as_str).collect();
+        let mut shared_streams: Vec<String> = Vec::new();
         let mut pages: HashMap<String, Vec<ContentRecord>> = HashMap::new();
         let mut seen: HashSet<(String, ContentHash)> = HashSet::new();
         for group in &self.groups {
-            for name in &group.names {
-                let name = stem(name);
-                if !blocked_names.contains(&name) {
+            let stems: Vec<String> = group.names.iter().map(|name| stem(name)).collect();
+            let all_blocked = stems.iter().all(|name| blocked_set.contains(name.as_str()));
+            for name in &stems {
+                if !blocked_set.contains(name.as_str()) {
                     continue;
                 }
+                if !all_blocked {
+                    if !shared_streams.contains(name) {
+                        shared_streams.push(name.clone());
+                    }
+                    continue;
+                }
+                let name = name.clone();
                 for (hash, len) in &group.streams {
                     if self.hash_counts[hash] == 1 && seen.insert((name.clone(), *hash)) {
                         pages.entry(name.clone()).or_default().push(ContentRecord {
@@ -148,6 +163,7 @@ impl Scanner {
             emptied: derived.emptied,
             unnamed_states: derived.unnamed_states,
             base_bodies: derived.base_bodies.clone(),
+            shared_streams,
             ..ScanReport::default()
         };
         for mut entry in derived.entries {
@@ -167,6 +183,7 @@ impl Scanner {
                 if let Some(content) = pages.remove(name) {
                     entry.content = content;
                 }
+                report.with_content += usize::from(!entry.content.is_empty());
             }
             list.entries.push(entry);
         }
@@ -180,7 +197,7 @@ fn notes(with_catalogues: bool) -> Vec<String> {
     let mut notes = vec![
         "Drawables are matched by name rules (see names.rs); names come from the plaintext inside inflated streams, not from the table of contents.".to_string(),
         "Content hashes are of whole inflated streams, as read from the archive; a runtime match needs the game to upload those exact bytes (not measured).".to_string(),
-        "Pages are the unnamed streams that follow a named stream, up to 16, by file order (assumption).".to_string(),
+        "Pages are the unnamed streams that follow a named stream, up to 16, by file order (assumption). Only streams whose every name is blocked are attributed: a stream that also names an allowed drawable gives no hashes.".to_string(),
     ];
     if !with_catalogues {
         notes.push("No catalogue data was given: no replacement rules and no texture blocklist were derived.".to_string());
@@ -326,6 +343,89 @@ mod tests {
                 )
                 .is_some()
         );
+    }
+
+    #[test]
+    fn a_stream_that_also_names_an_allowed_drawable_gives_no_page_hashes() {
+        let mut dictionary = named_payload("bodygenitalsgen_fr1_008_regular_ws00_full.#dr", 16);
+        dictionary.extend_from_slice(b"pantsjeans_fr1_002_regular_hw_mid_full.#dr ");
+        let own = vec![0x31u8; 4000];
+        let nude = named_payload("bodygenitalsgen_mr1_000_regular_ws00_full.#dr", 16);
+        let nude_page = vec![0x32u8; 4100];
+        let mut scanner = Scanner::new();
+        scanner.add_archive_bytes(
+            "packs.rpf",
+            &archive(
+                &[
+                    stream(&dictionary),
+                    stream(&own),
+                    stream(&nude),
+                    stream(&nude_page),
+                ],
+                0,
+            ),
+            WalkOptions::default(),
+        );
+        let (list, report) = scanner.finish("1.0.2.1", &[]);
+        let hashes = |name: &str| -> Vec<ContentHash> {
+            list.entries
+                .iter()
+                .find(|entry| entry.name.as_deref() == Some(name))
+                .unwrap()
+                .content
+                .iter()
+                .map(|record| record.hash)
+                .collect()
+        };
+        assert!(hashes("bodygenitalsgen_fr1_008_regular_ws00_full").is_empty());
+        assert!(
+            hashes("bodygenitalsgen_mr1_000_regular_ws00_full")
+                .contains(&ContentHash::of(&nude_page))
+        );
+        assert_eq!(
+            report.shared_streams,
+            vec!["bodygenitalsgen_fr1_008_regular_ws00_full".to_string()]
+        );
+        assert_eq!(report.with_content, 1);
+        assert!(list.entries.iter().all(|entry| {
+            entry
+                .content
+                .iter()
+                .all(|r| r.hash != ContentHash::of(&own))
+        }));
+    }
+
+    #[test]
+    fn only_nudity_names_are_ever_listed() {
+        let names = [
+            "gore_head_splat_01.#dr",
+            "blood_decal_pool_02.#dr",
+            "w_pi_pistol_mag1.#dr",
+            "prop_weed_plant_01.#dr",
+            "prop_syringe_01.#dr",
+            "player_story000_00_jacket_fr1_011_regular_hw_full.#dr",
+            "undiesgstring_fr1_002_slim_hw_full.#dr",
+            "brabikini_fr1_012_regular_ws00_full.#dr",
+            "hand_fr1_000_nude_cull.#dr",
+            "feet_mr1_000_nude_cull.#dr",
+            "cs_farmm_bodyuppergen_mr1_000_m_full.#dr",
+            "gmt_mannequin_m_01a.#dr",
+            "bodynipplesgen_mr1_000_regular_ws00_full.#dr",
+            "bodygenitalsgen_fr1_008_regular_ws00_full.#dr",
+        ];
+        let streams: Vec<Vec<u8>> = names
+            .iter()
+            .flat_map(|name| [stream(&named_payload(name, 8)), stream(&[9u8; 4096])])
+            .collect();
+        let mut scanner = Scanner::new();
+        scanner.add_archive_bytes("packs.rpf", &archive(&streams, 0), WalkOptions::default());
+        let (list, _) = scanner.finish("1.0.2.1", &[]);
+        let listed: Vec<_> = list
+            .entries
+            .iter()
+            .filter_map(|entry| entry.name.as_deref())
+            .collect();
+        assert_eq!(listed, vec!["bodygenitalsgen_fr1_008_regular_ws00_full"]);
     }
 
     #[test]
