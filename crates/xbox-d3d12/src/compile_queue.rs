@@ -19,10 +19,10 @@ pub use dir::DirBytecode;
 pub use seen::{
     BytecodeStore, MemoryBytecode, Pso, PsoKey, SeenEntry, SeenError, SeenLog, read_entries,
 };
-pub(crate) use service::commit_left;
 pub use service::{
     PipelineBuilder, PipelineHandle, PipelineService, Resolved, ServiceConfig, ServiceStats,
 };
+pub(crate) use service::{commit_left, private_bytes};
 
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::hash::Hash;

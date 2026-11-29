@@ -49,6 +49,31 @@ impl AssemblyExecutor {
     }
 }
 
+/// Where the process's commit goes: Leonida's heap, the layer's Vulkan memory in system RAM by class, and the
+/// rest (the game's own memory, the driver's and the compiler's), with what the system has left.
+fn commit_line(counters: &crate::memory::Counters) -> String {
+    const MIB: u64 = 1 << 20;
+    let private = crate::compile_queue::private_bytes();
+    let heap = crate::memory::OWN_HEAP_BYTES.load(std::sync::atomic::Ordering::Relaxed);
+    let [targets, game, textures] = counters.spilled;
+    format!(
+        "commit: {} MiB private, of it {} MiB Leonida's heap; in system RAM by Vulkan: {} MiB textures, {} MiB          targets, {} MiB of the game's own memory mapped for the GPU; {} MiB the game's, the driver's and the rest;          the system has {} MiB left",
+        private / MIB,
+        heap / MIB,
+        textures / MIB,
+        targets / MIB,
+        game / MIB,
+        private.saturating_sub(heap) / MIB,
+        crate::compile_queue::commit_left() / MIB
+    )
+}
+
+/// Whether idle textures' images are let go: on unless `LEONIDA_TEXTURE_EVICT=0`.
+fn texture_eviction() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LEONIDA_TEXTURE_EVICT").map_or(true, |v| v != "0"))
+}
+
 impl Executor for AssemblyExecutor {
     fn execute(&self, _queue: &QueueInfo, lists: &[Arc<CommandStream>]) {
         if let Err(e) = self.asm.execute(lists) {
@@ -606,6 +631,57 @@ impl Assembly {
     /// transition out of a copy destination or an undefined state.
     /// Makes the deferred images of the textures this submission uses: those its copies and barriers name and
     /// those registered for shaders since the last submission.
+    /// After a submission: the textures its programs used (`Bindless::take_feedback`) are marked with this
+    /// submission, evicted slots among them made again, and (unless `LEONIDA_TEXTURE_EVICT=0`) the images of placed
+    /// textures no program used for `IDLE` submissions are let go every `SWEEP`: game memory keeps their texels, as
+    /// it is the only copy on the console, and a use makes them again.
+    fn track_texture_use(&self, resources: &mut Resources) {
+        const SWEEP: u64 = 120;
+        const IDLE: u64 = 600;
+        static TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let tick = TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let used = self.bindless.take_feedback();
+        let descriptors = self.descriptors();
+        for &slot in &used {
+            if let Some(entry) = descriptors.registry.texture(slot)
+                && let Some((resource, _)) = resources.view_for(&entry.image)
+            {
+                let id = resource.id;
+                resources.mark_used(id, tick);
+            }
+        }
+        self.bindless.revive(&used);
+        if !tick.is_multiple_of(SWEEP) || tick <= IDLE || !texture_eviction() {
+            return;
+        }
+        let idle: std::collections::HashSet<ResourceId> =
+            resources.idle_textures(tick - IDLE).into_iter().collect();
+        if idle.is_empty() {
+            return;
+        }
+        let mut slots = Vec::new();
+        for (slot, entry) in descriptors.registry.texture_slots() {
+            if let Some((resource, _)) = resources.view_for(&entry.image)
+                && idle.contains(&resource.id)
+            {
+                slots.push(slot);
+            }
+        }
+        drop(descriptors);
+        self.bindless.evict_slots(&slots);
+        let mut freed = 0;
+        for id in idle {
+            if let Some(image) = resources.evict(id) {
+                self.views.forget(image);
+                freed += 1;
+            }
+        }
+        com::note(format!(
+            "textures: {freed} images no program used for {IDLE} submissions were let go ({} slots)",
+            slots.len()
+        ));
+    }
+
     fn materialize_used(&self, resources: &mut Resources, lists: &[Arc<CommandStream>]) {
         let mut wanted: Vec<ResourceId> = self
             .bindless
@@ -995,6 +1071,7 @@ impl Assembly {
         let gpu = lap(&mut mark);
         crate::execute::gpu_timer::finish(&self.gpu.ctx.device, gpu.as_secs_f64() * 1e3);
         drop(space);
+        self.track_texture_use(&mut resources);
         crate::resource::dump::maybe(&resources);
         resources.check_stale();
         drop(resources);
@@ -1027,6 +1104,7 @@ impl Assembly {
         if noted.elapsed() >= TIMINGS_EVERY {
             exec.timings_noted = Some(Instant::now());
             com::note_once(format!("submissions: {}", exec.timings.take().summary()));
+            com::note(commit_line(&self.gpu.handles.budget.counters()));
         }
         Ok(())
     }

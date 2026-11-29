@@ -17,6 +17,7 @@ pub(super) struct ImageTypes {
     ptr_sampler: Word,
     samplers: Word,
     tables: [Word; 2],
+    feedback: Word,
 }
 
 /// The image operands that set the level of detail, and whether the hardware derives it from derivatives.
@@ -111,6 +112,7 @@ impl Emitter {
         for table in tables {
             self.b.decorate(table, Decoration::NonWritable, []);
         }
+        let feedback = self.global(block, StorageClass::StorageBuffer, images::FEEDBACK);
         let types = ImageTypes {
             i32_,
             floats,
@@ -119,6 +121,7 @@ impl Emitter {
             ptr_sampler,
             samplers,
             tables,
+            feedback,
         };
         self.image_types = Some(types);
         types
@@ -447,6 +450,10 @@ impl Emitter {
         let index = ok(self.b.bitwise_and(u32_, None, entry, mask))?;
         let thirty = self.u32c(30);
         let number = ok(self.b.shift_right_logical(u32_, None, entry, thirty))?;
+        let feedback = self.image_types().feedback;
+        let used = self.element(feedback, index)?;
+        let one = self.u32c(1);
+        ok(self.b.store(used, one, None, []))?;
         Ok((index, number))
     }
 

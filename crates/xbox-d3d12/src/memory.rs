@@ -78,6 +78,9 @@ pub const DEVICE_EXTENSIONS: [&CStr; 1] = [external_memory_host::NAME];
 /// live below this address, inside the window.
 pub const LOW_LIMIT: u64 = 1 << 32;
 
+/// Bytes Leonida's own heap holds, kept by the process's allocator (`shims::heap`), for the commit line.
+pub static OWN_HEAP_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 #[derive(Debug, thiserror::Error)]
 pub enum MemoryError {
     #[error("Vulkan call failed: {0}")]

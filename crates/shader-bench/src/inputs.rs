@@ -176,6 +176,7 @@ pub fn resources(spirv: &[u32]) -> Vec<(u32, Resource)> {
     for binding in bindings(spirv) {
         let mut resource = match binding {
             images::TEXTURE_TABLE | images::SAMPLER_TABLE => Some(Resource::Buffer(empty.clone())),
+            images::FEEDBACK => Some(Resource::Buffer(vec![0; 1 << 16])),
             images::SAMPLERS => Some(Resource::Samplers(vec![Sampler {
                 linear: true,
                 repeat: true,

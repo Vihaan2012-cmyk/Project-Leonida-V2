@@ -59,6 +59,10 @@ pub fn atomic_binding(view: View, wide: bool) -> u32 {
     22 + 3 * u32::from(wide) + view as u32
 }
 
+/// One word per texture slot that every program sampling, loading or storing through the slot sets to 1: which
+/// textures were used since the runtime last read and cleared it, so it can let the images of the others go.
+pub const FEEDBACK: u32 = 28;
+
 /// Which array a texture with this T# belongs in, from the FORMAT field (word 1, bits 20-28).
 pub fn number(descriptor: &[u32; 8]) -> Number {
     match rdna::format::number((descriptor[1] >> 20) & 0x1FF) {

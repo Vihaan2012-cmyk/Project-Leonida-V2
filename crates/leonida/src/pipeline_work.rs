@@ -31,6 +31,7 @@ fn bindings() -> Vec<(u32, BindingKind, u32)> {
     let mut list = vec![
         (images::TEXTURE_TABLE, BindingKind::Buffer, 1),
         (images::SAMPLER_TABLE, BindingKind::Buffer, 1),
+        (images::FEEDBACK, BindingKind::Buffer, 1),
         (images::SAMPLERS, BindingKind::Samplers, ARRAY),
         (images::COMPARE_SAMPLERS, BindingKind::Samplers, ARRAY),
     ];

@@ -21,7 +21,7 @@ use crate::image::{Image, ImageDesc, ImageKind, ImageView, ViewDesc};
 use crate::pipeline::{PipelineLayout, SetLayout};
 use crate::sampler::{Sampler, SamplerDesc};
 
-const BINDINGS: u32 = 28;
+const BINDINGS: u32 = 29;
 const VIEW_NAMES: [&str; 3] = ["2D image", "2D array image", "3D image"];
 
 /// How many indices each array holds. Index 0 is the fallback, so the usable count is one less.
@@ -199,6 +199,8 @@ pub struct BindlessSet {
     samplers: HashMap<[u32; 4], SamplerEntry>,
     texture_table: Table,
     sampler_table: Table,
+    /// Where programs mark the slots they use (`images::FEEDBACK`); nothing here reads it.
+    feedback: Buffer,
     retired: Vec<(Vec<u64>, ImageView)>,
     fallbacks: Option<Fallbacks>,
 }
@@ -215,7 +217,7 @@ impl BindlessSet {
         let mut bindings = Vec::new();
         for binding in 0..BINDINGS {
             let (kind, count) = match binding {
-                images::TEXTURE_TABLE | images::SAMPLER_TABLE => {
+                images::TEXTURE_TABLE | images::SAMPLER_TABLE | images::FEEDBACK => {
                     (vk::DescriptorType::STORAGE_BUFFER, 1)
                 }
                 images::SAMPLERS | images::COMPARE_SAMPLERS => {
@@ -254,7 +256,7 @@ impl BindlessSet {
         let pool_sizes = [
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::STORAGE_BUFFER,
-                descriptor_count: 2,
+                descriptor_count: 3,
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLER,
@@ -323,11 +325,21 @@ impl BindlessSet {
             samplers: HashMap::new(),
             texture_table: make_table("texture table")?,
             sampler_table: make_table("sampler table")?,
+            feedback: Buffer::new(
+                device,
+                &BufferDesc {
+                    name: "slot feedback",
+                    size: u64::from(image_total.max(sizes.samplers).max(1)) * 4,
+                    usage: vk::BufferUsageFlags::STORAGE_BUFFER,
+                    location: MemoryLocation::Upload,
+                },
+            )?,
             retired: Vec::new(),
             fallbacks: None,
         };
         this.write_table_descriptor(images::TEXTURE_TABLE, &this.texture_table.buffer.clone());
         this.write_table_descriptor(images::SAMPLER_TABLE, &this.sampler_table.buffer.clone());
+        this.write_table_descriptor(images::FEEDBACK, &this.feedback.clone());
         this.fallbacks = Some(this.make_fallbacks(queue)?);
         Ok(this)
     }

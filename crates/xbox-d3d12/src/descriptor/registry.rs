@@ -175,6 +175,15 @@ impl Registry {
         self.textures.get(index)
     }
 
+    /// Every registered texture with its slot.
+    pub fn texture_slots(&self) -> impl Iterator<Item = (u32, &TextureEntry)> {
+        self.textures
+            .entries
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| entry.as_ref().map(|e| (index as u32, e)))
+    }
+
     pub fn sampler(&self, index: u32) -> Option<&SamplerEntry> {
         self.samplers.get(index)
     }

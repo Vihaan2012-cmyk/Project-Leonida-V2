@@ -300,6 +300,7 @@ fn resources(scene: &Scene) -> Vec<(u32, Resource)> {
         images::SAMPLER_TABLE,
         Resource::Buffer(images::table(&sampler_entries).unwrap()),
     ));
+    out.push((images::FEEDBACK, Resource::Buffer(vec![0; 1024])));
     out.push((images::SAMPLERS, Resource::Samplers(samplers)));
     out
 }
@@ -1053,6 +1054,7 @@ fn stores_write_storage_textures() {
             images::SAMPLER_TABLE,
             Resource::Buffer(images::table(&[]).unwrap()),
         ));
+        resources.push((images::FEEDBACK, Resource::Buffer(vec![0; 1024])));
         let mut user = vec![0u32; 20];
         user[..8].copy_from_slice(&targets[*target].0);
         user[16] = INPUT;

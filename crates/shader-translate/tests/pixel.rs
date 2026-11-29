@@ -451,6 +451,7 @@ fn pixel_shaders_sample_with_screen_derivatives() {
         images::SAMPLER_TABLE,
         Resource::Buffer(images::table(&[(images::sampler_key(&sampler), 1)]).unwrap()),
     ));
+    resources.push((images::FEEDBACK, Resource::Buffer(vec![0; 1024])));
     resources.push((images::SAMPLERS, Resource::Samplers(vec![plain, plain])));
     let mut user = key.to_vec();
     user.extend(sampler);

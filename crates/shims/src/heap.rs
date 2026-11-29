@@ -51,6 +51,9 @@ thread_local! {
 }
 
 fn remember(address: *mut u8, size: usize) {
+    if !address.is_null() {
+        xbox_d3d12::memory::OWN_HEAP_BYTES.fetch_add(size as u64, Ordering::Relaxed);
+    }
     if address.is_null() || size < LARGE || RECORDING.with(|r| r.replace(true)) {
         return;
     }
@@ -66,6 +69,9 @@ fn remember(address: *mut u8, size: usize) {
 }
 
 fn forget(address: *mut u8, size: usize) {
+    if !address.is_null() {
+        xbox_d3d12::memory::OWN_HEAP_BYTES.fetch_sub(size as u64, Ordering::Relaxed);
+    }
     if size < LARGE || RECORDING.with(|r| r.replace(true)) {
         return;
     }

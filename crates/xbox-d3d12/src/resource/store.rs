@@ -95,6 +95,8 @@ pub struct Resource {
     /// A placed texture only sampled whose image is made when something first uses it (`materialize`): the
     /// title streams far more textures into memory than it draws with, and their images took gigabytes.
     pub deferred: bool,
+    /// The submission a program last used this texture in (`mark_used`), for letting the images of idle ones go.
+    pub last_used: u64,
 }
 
 impl Resource {
@@ -312,6 +314,7 @@ impl Resources {
                 owns_host,
                 keyed: false,
                 deferred: false,
+                last_used: 0,
             },
         );
         id
@@ -527,6 +530,7 @@ impl Resources {
                 owns_host: false,
                 keyed: false,
                 deferred: false,
+                last_used: 0,
             },
         );
         self.inside.insert(va, id);
@@ -584,6 +588,53 @@ impl Resources {
     /// How many images were made and how many resources took an existing one instead.
     pub fn image_counts(&self) -> (u64, u64) {
         (self.images.made, self.images.reused)
+    }
+
+    /// Notes that a program used the texture in submission `tick`.
+    pub fn mark_used(&mut self, id: ResourceId, tick: u64) {
+        if let Some(r) = self.items.get_mut(&id) {
+            r.last_used = tick;
+        }
+    }
+
+    /// Placed, sampled-only textures whose image has not been used since submission `before`: game memory holds
+    /// their texels, as on the console, and the image is made again from it when a program uses them.
+    pub fn idle_textures(&self, before: u64) -> Vec<ResourceId> {
+        self.items
+            .values()
+            .filter(|r| {
+                r.origin == Origin::Placed
+                    && r.image.is_some()
+                    && r.last_used < before
+                    && r.desc.detiles_for_sampling()
+            })
+            .filter(|r| !self.image_is_shared(r.id))
+            .map(|r| r.id)
+            .collect()
+    }
+
+    /// Lets the image of `id` go and makes it deferred again: the next use makes it from game memory. Returns the
+    /// image, whose views the caller forgets, when there was one to let go.
+    pub fn evict(&mut self, id: ResourceId) -> Option<ash::vk::Image> {
+        if self.image_is_shared(id) {
+            return None;
+        }
+        let handles = self.handles();
+        let r = self.items.get_mut(&id)?;
+        if r.origin != Origin::Placed || !r.desc.detiles_for_sampling() {
+            return None;
+        }
+        let image = r.image.take()?;
+        r.deferred = true;
+        let (memory, handle) = (r.memory, image.image);
+        if self.images.release(handle) {
+            image.destroy(&handles);
+        }
+        self.detiled
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&(memory, id));
+        Some(handle)
     }
 
     /// Whether other resources use the image of this one.

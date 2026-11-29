@@ -395,6 +395,7 @@ pub fn bindless_bindings(count: u32) -> Vec<vk::DescriptorSetLayoutBinding<'stat
     let mut list = vec![
         one(images::TEXTURE_TABLE, vk::DescriptorType::STORAGE_BUFFER, 1),
         one(images::SAMPLER_TABLE, vk::DescriptorType::STORAGE_BUFFER, 1),
+        one(images::FEEDBACK, vk::DescriptorType::STORAGE_BUFFER, 1),
         one(images::SAMPLERS, vk::DescriptorType::SAMPLER, count),
         one(images::COMPARE_SAMPLERS, vk::DescriptorType::SAMPLER, count),
     ];

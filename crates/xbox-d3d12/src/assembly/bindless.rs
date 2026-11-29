@@ -105,6 +105,11 @@ struct State {
     tables_version: Option<u64>,
     textures: Option<TableBuffer>,
     samplers: Option<TableBuffer>,
+    /// One word per slot that programs set when they use it (`images::FEEDBACK`).
+    feedback: Option<TableBuffer>,
+    /// Slots whose texture's image was let go (`evict_slots`): they show the fallback and are not made again until
+    /// a program uses them (`revive`).
+    evicted: std::collections::HashSet<u32>,
     made_samplers: Vec<vk::Sampler>,
 }
 
@@ -174,7 +179,7 @@ impl Bindless {
                     .descriptor_count(2 * count),
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::STORAGE_BUFFER)
-                    .descriptor_count(2),
+                    .descriptor_count(3),
             ];
             let pool = device.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
@@ -218,6 +223,72 @@ impl Bindless {
         }
     }
 
+    /// Points `slots` at the fallbacks now, before their texture's image is let go, and keeps them pending so they
+    /// are written again once the texture has an image; until a program uses them they are not made again.
+    pub fn evict_slots(&self, slots: &[u32]) {
+        let Some(fallback) = &self.fallback else {
+            return;
+        };
+        let mut infos = Vec::new();
+        for &slot in slots {
+            fallback.writes_at(slot, &mut infos);
+        }
+        let image_infos: Vec<[vk::DescriptorImageInfo; 1]> =
+            infos.iter().map(|(_, _, _, i)| [*i]).collect();
+        let writes: Vec<vk::WriteDescriptorSet> = infos
+            .iter()
+            .zip(&image_infos)
+            .map(|((binding, element, ty, _), info)| {
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.set)
+                    .dst_binding(*binding)
+                    .dst_array_element(*element)
+                    .descriptor_type(*ty)
+                    .image_info(info)
+            })
+            .collect();
+        // SAFETY: no submitted work uses the set while the executor holds it between submissions; the infos outlive
+        // the call.
+        unsafe { self.device.update_descriptor_sets(&writes, &[]) };
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        for &slot in slots {
+            state.evicted.insert(slot);
+            if !state.pending_textures.contains(&slot) {
+                state.pending_textures.push(slot);
+            }
+        }
+    }
+
+    /// Lets evicted slots that programs used be made again.
+    pub fn revive(&self, used: &[u32]) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.evicted.is_empty() {
+            return;
+        }
+        for slot in used {
+            state.evicted.remove(slot);
+        }
+    }
+
+    /// The texture slots programs used since the last call, which it clears. Call it only while no submitted work runs.
+    pub fn take_feedback(&self) -> Vec<u32> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(table) = state.feedback.as_ref() else {
+            return Vec::new();
+        };
+        let count = (self.count as usize).min(table.capacity as usize / 4);
+        // SAFETY: the mapping holds `capacity` bytes of host-coherent memory, and no submitted work writes it now.
+        let words = unsafe { std::slice::from_raw_parts_mut(table.ptr as *mut u32, count) };
+        let mut used = Vec::new();
+        for (index, word) in words.iter_mut().enumerate() {
+            if *word != 0 {
+                used.push(index as u32);
+                *word = 0;
+            }
+        }
+        used
+    }
+
     /// A descriptor was registered under `index`; its view is made on the next `update`.
     /// The image descriptors the last updates found naming memory no texture covers (none at all, or a buffer):
     /// the title wrote them itself, for textures it laid out in its own memory.
@@ -227,6 +298,7 @@ impl Bindless {
         state
             .pending_textures
             .iter()
+            .filter(|index| !state.evicted.contains(index))
             .filter_map(|&index| descriptors.registry.texture(index))
             .map(|entry| entry.image.address)
             .collect()
@@ -613,6 +685,13 @@ impl Bindless {
             buffers.push((images::SAMPLER_TABLE, second?, (samplers.len() * 4) as u64));
             state.tables_version = Some(version);
         }
+        if state.feedback.is_none() {
+            let mut slot = None;
+            let zeros = vec![0u32; self.count as usize];
+            let made = self.table_buffer(&mut slot, &zeros)?;
+            state.feedback = slot;
+            buffers.push((images::FEEDBACK, made, u64::from(self.count) * 4));
+        }
         if infos.is_empty() && buffers.is_empty() {
             return Ok(());
         }
@@ -658,6 +737,8 @@ impl Drop for Bindless {
         let (mut textures, mut samplers) = (state.textures.take(), state.samplers.take());
         self.release_table(&mut textures);
         self.release_table(&mut samplers);
+        let mut feedback = state.feedback.take();
+        self.release_table(&mut feedback);
         // SAFETY: the owner drops this once the GPU is idle.
         unsafe {
             for sampler in state.made_samplers.drain(..) {

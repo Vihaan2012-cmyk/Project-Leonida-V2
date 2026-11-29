@@ -238,14 +238,16 @@ impl ShaderSource for DirectTranslation {
                 bytes >> 10
             ));
         }
-        let kept = Kept {
-            stage: Arc::new(built.without_spirv()),
-            packed: pack(&built.spirv),
-        };
-        self.done
-            .lock()
-            .expect("translation table")
-            .insert(key, kept);
+        if file.is_none() {
+            let kept = Kept {
+                stage: Arc::new(built.without_spirv()),
+                packed: pack(&built.spirv),
+            };
+            self.done
+                .lock()
+                .expect("translation table")
+                .insert(key, kept);
+        }
         Ok(built)
     }
 }

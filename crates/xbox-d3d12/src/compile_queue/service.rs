@@ -678,21 +678,21 @@ const HEAVY_BUILD: u64 = 512 << 20;
 /// up by gigabytes for a few seconds, and on a machine near its commit limit that ended the process.
 const BIG_CODE: u64 = 256 << 10;
 
-/// A build waits while the system has less commit than this left, up to `COMMIT_WAIT`: a draw then waits or is
-/// skipped instead of the process running out of memory.
+/// A build waits while the system has less commit than this left: a draw then waits or is skipped instead of the
+/// process running out of memory. Giving up after a while and building anyway ran a machine out of commit as the
+/// world loaded, with 3.6 GiB left and a large program to compile.
 const COMMIT_FLOOR: u64 = 8 << 30;
-const COMMIT_WAIT: Duration = Duration::from_secs(30);
+const COMMIT_NOTE_EVERY: Duration = Duration::from_secs(60);
 
 fn wait_for_commit(name: &str) {
-    let started = Instant::now();
-    let mut noted = false;
-    while commit_left() < COMMIT_FLOOR && started.elapsed() < COMMIT_WAIT {
-        if !noted {
+    let mut noted: Option<Instant> = None;
+    while commit_left() < COMMIT_FLOOR {
+        if noted.is_none_or(|at| at.elapsed() >= COMMIT_NOTE_EVERY) {
             crate::com::note(format!(
                 "pipeline {name} waits to build: {} MiB of the system's commit left",
                 commit_left() >> 20
             ));
-            noted = true;
+            noted = Some(Instant::now());
         }
         std::thread::sleep(Duration::from_millis(250));
     }
@@ -721,7 +721,7 @@ pub(crate) fn commit_left() -> u64 {
 
 /// The process's private (committed) bytes.
 #[cfg(windows)]
-fn private_bytes() -> u64 {
+pub(crate) fn private_bytes() -> u64 {
     use windows_sys::Win32::System::ProcessStatus::{
         K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
     };
@@ -744,7 +744,7 @@ fn private_bytes() -> u64 {
 }
 
 #[cfg(not(windows))]
-fn private_bytes() -> u64 {
+pub(crate) fn private_bytes() -> u64 {
     0
 }
 
