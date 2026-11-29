@@ -374,6 +374,65 @@ fn run_pass(
         && counts.pipeline_failures.is_empty())
 }
 
+/// Builds the pipelines the game drew with in earlier sessions into the cache, from the descriptions the game
+/// created them with, so its next start finds them compiled. One at a time: each build can take gigabytes.
+fn used_pass(args: &PipelinesArgs, env: &GameEnv) -> Result<bool> {
+    let used: HashSet<[u8; 32]> = std::fs::read(args.output.join("pipelines-used"))
+        .unwrap_or_default()
+        .chunks_exact(32)
+        .map(|k| k.try_into().expect("32 bytes"))
+        .collect();
+    let seen =
+        xbox_d3d12::assembly::pipelines::PipelinesSeen::beside(args.output.join("pipelines-seen"));
+    let mut wanted: Vec<_> = xbox_d3d12::compile_queue::read_entries(&seen.path)
+        .into_iter()
+        .filter(|entry| used.contains(&entry.key))
+        .collect();
+    wanted.reverse();
+    let mut kept = HashSet::new();
+    wanted.retain(|entry| kept.insert(entry.key));
+    wanted.reverse();
+    if let Some(limit) = args.limit {
+        wanted.truncate(limit);
+    }
+    println!(
+        "{} pipelines the game drew with, {} of them described in the log",
+        used.len(),
+        wanted.len()
+    );
+    let (mut built, mut failed) = (0usize, 0usize);
+    for (i, entry) in wanted.iter().enumerate() {
+        let started = Instant::now();
+        let outcome = entry
+            .load(&*seen.bytecode)
+            .map_err(|e| e.to_string())
+            .and_then(|pso| env.build_pso(&pso).map_err(|e| e.to_string()));
+        match outcome {
+            Ok(()) => built += 1,
+            Err(e) => {
+                failed += 1;
+                println!("pipeline {}: {e}", key_hex(&entry.key));
+            }
+        }
+        if args.each {
+            println!(
+                "{}/{} {} in {:.2} s",
+                i + 1,
+                wanted.len(),
+                key_hex(&entry.key),
+                started.elapsed().as_secs_f64()
+            );
+        }
+        if (i + 1) % 32 == 0 {
+            env.save()?;
+            println!("{}/{} built, {failed} failed", i + 1, wanted.len());
+        }
+    }
+    env.save()?;
+    println!("{built} built, {failed} failed");
+    Ok(failed == 0)
+}
+
 pub fn pipelines_command(args: &PipelinesArgs) -> Result<ExitCode> {
     let cache_path = args.output.join(CACHE);
     let db_path = args.output.join(DATABASE);
@@ -392,10 +451,12 @@ pub fn pipelines_command(args: &PipelinesArgs) -> Result<ExitCode> {
         }
     );
     let device = env.cache_id();
-    if args.stage.as_deref().is_none_or(|stage| stage == "cs") {
+    if args.used {
+        clean &= used_pass(args, &env)?;
+    } else if args.stage.as_deref().is_none_or(|stage| stage == "cs") {
         clean &= run_pass(Pass::Compute, args, &store, &env, device)?;
     }
-    if args.stage.as_deref() != Some("cs") {
+    if !args.used && args.stage.as_deref() != Some("cs") {
         clean &= run_pass(Pass::Graphics, args, &store, &env, device)?;
     }
     println!(

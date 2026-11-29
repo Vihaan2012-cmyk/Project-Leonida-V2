@@ -54,6 +54,10 @@ pub struct PipelinesArgs {
     /// Print each program with its size and how long the driver took.
     #[arg(long)]
     pub each: bool,
+    /// Build only the pipelines the game drew with in earlier sessions (`pipelines-used`), from the descriptions
+    /// it created them with (`pipelines-seen`), instead of every program of the game.
+    #[arg(long)]
+    pub used: bool,
     /// Only containers of this stage: ps, vs, gs, ms or cs.
     #[arg(long)]
     pub stage: Option<String>,

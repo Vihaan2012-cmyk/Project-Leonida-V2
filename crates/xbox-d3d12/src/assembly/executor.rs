@@ -64,6 +64,9 @@ impl Executor for AssemblyExecutor {
                 if let Some(last) = crate::execute::checkpoints::report(queue) {
                     com::note_once(format!("LEONIDA_CHECKPOINTS: the GPU last reached {last}"));
                 }
+                if let Some(fault) = crate::execute::checkpoints::fault() {
+                    com::note_once(format!("LEONIDA_CHECKPOINTS: the device fault: {fault}"));
+                }
             }
         }
     }

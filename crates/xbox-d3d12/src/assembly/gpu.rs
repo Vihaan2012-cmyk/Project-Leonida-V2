@@ -521,6 +521,13 @@ impl Gpu {
             if checkpoints {
                 add(ash::nv::device_diagnostic_checkpoints::NAME);
             }
+            let fault = crate::execute::checkpoints::requested()
+                && has(&extensions, ash::ext::device_fault::NAME);
+            let mut e_fault = vk::PhysicalDeviceFaultFeaturesEXT::default().device_fault(true);
+            if fault {
+                chain = chain.push_next(&mut e_fault);
+                add(ash::ext::device_fault::NAME);
+            }
             let device = instance.create_device(
                 physical,
                 &vk::DeviceCreateInfo::default()
@@ -531,6 +538,9 @@ impl Gpu {
             )?;
             if checkpoints {
                 crate::execute::checkpoints::install(&instance, &device);
+            }
+            if fault {
+                crate::execute::checkpoints::install_fault(&instance, &device);
             }
             let main_queue = device.get_device_queue(choice.family, 0);
             let separate_bind_queue = queue_count > 1;

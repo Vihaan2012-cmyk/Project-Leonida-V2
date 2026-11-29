@@ -66,3 +66,55 @@ pub fn report(queue: vk::Queue) -> Option<String> {
         .collect();
     Some(lines.join("; "))
 }
+
+static FAULT: OnceLock<ash::ext::device_fault::Device> = OnceLock::new();
+
+/// Loads `VK_EXT_device_fault` for a device made with it.
+pub fn install_fault(instance: &ash::Instance, device: &ash::Device) {
+    let _ = FAULT.set(ash::ext::device_fault::Device::new(instance, device));
+}
+
+/// What the driver says the lost device faulted on: its description and the addresses involved.
+pub fn fault() -> Option<String> {
+    let loader = FAULT.get()?;
+    let get = loader.fp().get_device_fault_info_ext;
+    let mut counts = vk::DeviceFaultCountsEXT::default();
+    // SAFETY: a lost device of this loader; counts first, as the extension asks.
+    let _ = unsafe { get(loader.device(), &mut counts, std::ptr::null_mut()) };
+    let mut addresses =
+        vec![vk::DeviceFaultAddressInfoEXT::default(); counts.address_info_count as usize];
+    let mut vendors =
+        vec![vk::DeviceFaultVendorInfoEXT::default(); counts.vendor_info_count as usize];
+    counts.vendor_binary_size = 0;
+    let mut info = vk::DeviceFaultInfoEXT {
+        p_address_infos: addresses.as_mut_ptr(),
+        p_vendor_infos: vendors.as_mut_ptr(),
+        ..Default::default()
+    };
+    // SAFETY: the arrays have the counts the first call gave.
+    let _ = unsafe { get(loader.device(), &mut counts, &mut info) };
+    let text = |chars: &[std::ffi::c_char]| {
+        let bytes: Vec<u8> = chars
+            .iter()
+            .take_while(|&&c| c != 0)
+            .map(|&c| c as u8)
+            .collect();
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+    let mut out = text(&info.description);
+    for a in &addresses {
+        out.push_str(&format!(
+            "; {:?} at {:#x} (within {:#x})",
+            a.address_type, a.reported_address, a.address_precision
+        ));
+    }
+    for v in &vendors {
+        out.push_str(&format!(
+            "; vendor {}: {:#x} {:#x}",
+            text(&v.description),
+            v.vendor_fault_code,
+            v.vendor_fault_data
+        ));
+    }
+    Some(out)
+}

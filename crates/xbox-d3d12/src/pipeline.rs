@@ -469,6 +469,13 @@ impl PipelineEnv {
         })
     }
 
+    /// Destroys the shader libraries kept so far; later pipelines build theirs again (from the pipeline cache).
+    /// Only while nothing is being built.
+    pub fn forget_libraries(&self) {
+        // SAFETY: as documented, no pipeline is being linked from them.
+        unsafe { self.libraries.destroy(&self.ctx.device) };
+    }
+
     /// Pipeline cache hits and misses of the pipelines built so far.
     pub fn creation_stats(&self) -> CreationStats {
         self.creation.stats()
