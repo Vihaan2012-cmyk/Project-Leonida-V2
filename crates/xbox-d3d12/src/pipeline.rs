@@ -54,6 +54,10 @@ pub enum PipelineError {
     Cache(String),
     #[error("shader code upload failed: {0}")]
     Upload(String),
+    #[error(
+        "{0} MiB of SPIR-V, more than the {1} MiB a pipeline may have (LEONIDA_PIPELINE_MAX_SPIRV_MB)"
+    )]
+    TooLarge(usize, usize),
 }
 
 /// Where shader programs live while pipelines use them: the arena, at console VAs.
@@ -615,6 +619,13 @@ impl PipelineEnv {
         let mesh = first.stage == Stage::Mesh;
         let has_geometry = geometry.is_some();
         self.check_features(mesh, has_geometry)?;
+        check_size(
+            [Some(&first), geometry.as_ref(), pixel.as_ref()]
+                .into_iter()
+                .flatten()
+                .map(|t| t.spirv.len())
+                .sum(),
+        )?;
         let mut stages = Vec::new();
         if mesh {
             stages.push(self.stage_info(
@@ -1259,6 +1270,7 @@ impl PipelineEnv {
                 layout.end, translated.user_sgprs
             ));
         }
+        check_size(translated.spirv.len())?;
         let module = self.module(&translated.spirv)?;
         let features = &self.ctx.features;
         let mut required = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
@@ -1344,6 +1356,24 @@ impl Drop for PipelineEnv {
                 .destroy_descriptor_set_layout(self.empty_set, None);
         }
     }
+}
+
+/// Refuses a pipeline of more than `LEONIDA_PIPELINE_MAX_SPIRV_MB` (default 16) MiB of SPIR-V. The two largest
+/// translated programs, 37 MB each, took the driver a minute and 8 GB each to build even unoptimized, and the
+/// game ran out of memory; their dispatches are left out instead.
+fn check_size(words: usize) -> Result<(), PipelineError> {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let limit = *LIMIT.get_or_init(|| {
+        std::env::var("LEONIDA_PIPELINE_MAX_SPIRV_MB")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(16)
+    });
+    let mib = (words * 4) >> 20;
+    if mib >= limit {
+        return Err(PipelineError::TooLarge(mib, limit));
+    }
+    Ok(())
 }
 
 /// How much the driver does for a pipeline. Its optimizer is nearly all of a build's time: a translated compute
