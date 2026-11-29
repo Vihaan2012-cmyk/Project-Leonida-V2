@@ -31,6 +31,11 @@ pub trait PipelineBuilder: Send + Sync + 'static {
     fn tiered(&self) -> bool {
         false
     }
+    /// Whether a quick build is worth building again optimized.
+    fn worth_optimizing(&self, built: &Self::Built) -> bool {
+        let _ = built;
+        true
+    }
     /// As [`graphics`](Self::graphics) at `tier`; a builder without tiers builds as it always does.
     fn graphics_tier(
         &self,
@@ -71,6 +76,12 @@ impl PipelineBuilder for PipelineEnv {
 
     fn tiered(&self) -> bool {
         true
+    }
+
+    /// Not a pipeline of more than [`OPTIMIZE_WORDS`] of SPIR-V: optimizing the largest translated programs (tens
+    /// of megabytes) took the driver minutes and gigabytes each, and the game was stopped for want of memory.
+    fn worth_optimizing(&self, built: &Arc<Pipeline>) -> bool {
+        built.spirv_words <= OPTIMIZE_WORDS
     }
 
     fn graphics_tier(
@@ -379,7 +390,9 @@ impl<B: PipelineBuilder> Shared<B> {
         if self.tiers && env.tiered() {
             let quick =
                 Self::build_tier(env, &pso, Tier::Quick).map_err(|e| BuildError(e.to_string()))?;
-            self.upgrades.push(*key, wanted);
+            if env.worth_optimizing(&quick) {
+                self.upgrades.push(*key, wanted);
+            }
             return Ok(quick);
         }
         Self::build_tier(env, &pso, Tier::configured()).map_err(|e| BuildError(e.to_string()))
@@ -1033,6 +1046,9 @@ fn seen_thread<B: PipelineBuilder>(
         shared.counters.cache_saves.fetch_add(1, Ordering::Relaxed);
     }
 }
+
+/// The largest pipeline, in SPIR-V words, built again optimized: 4 MiB.
+const OPTIMIZE_WORDS: usize = 1 << 20;
 
 /// How long a pipeline an optimized build replaced is kept: a submission that bound it may still be running.
 const RETIRE_AFTER: Duration = Duration::from_secs(10);

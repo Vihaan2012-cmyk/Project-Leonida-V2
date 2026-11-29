@@ -324,6 +324,8 @@ pub struct Pipeline {
     /// The thread-group size of a compute or mesh shader.
     pub threads: Option<[u32; 3]>,
     pub key: [u8; 32],
+    /// The SPIR-V words of all the pipeline's stages together.
+    pub spirv_words: usize,
 }
 
 impl Drop for Pipeline {
@@ -752,6 +754,7 @@ impl PipelineEnv {
                 .then_some(s.translated.threads)
                 .flatten()
         });
+        let spirv_words = stages.iter().map(|s| s.translated.spirv.len()).sum();
         let stages = stages.into_iter().map(StageInfo::without_spirv).collect();
         Ok(Arc::new(Pipeline {
             device: self.ctx.device.clone(),
@@ -780,6 +783,7 @@ impl PipelineEnv {
             dynamic_polygon_mode: self.ctx.features.rect_lists && !mesh,
             threads,
             key: desc.key(),
+            spirv_words,
         }))
     }
 
@@ -1306,6 +1310,7 @@ impl PipelineEnv {
             kind: PipelineKind::Compute,
             root,
             threads: translated.threads,
+            spirv_words: translated.spirv.len(),
             stages: vec![stage.without_spirv()],
             layouts: vec![layout],
             vertex_slots: Vec::new(),

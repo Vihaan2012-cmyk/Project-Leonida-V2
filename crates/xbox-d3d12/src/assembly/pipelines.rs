@@ -42,6 +42,10 @@ impl PipelineBuilder for DeviceBuilder {
         self.0.tiered()
     }
 
+    fn worth_optimizing(&self, built: &Arc<Pipeline>) -> bool {
+        self.0.worth_optimizing(built)
+    }
+
     fn graphics_tier(
         &self,
         desc: &GraphicsPsoDesc,
