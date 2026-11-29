@@ -72,7 +72,6 @@ mod imp {
     use windows_sys::Win32::System::ProcessStatus::{
         K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
     };
-    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
     use xbox_d3d12::memory::hooks::{self, GpuMemoryHooks};
@@ -1046,8 +1045,6 @@ mod imp {
         FALSE
     }
 
-    const DEFAULT_LIMIT: u64 = 12 << 30;
-
     /// # Safety
     /// `stats` is null or points at a buffer of at least 16 bytes.
     pub unsafe extern "win64" fn get_working_set_statistics(kind: u32, stats: *mut u64) -> i32 {
@@ -1063,17 +1060,8 @@ mod imp {
         {
             return FALSE;
         }
-        let mut status = MEMORYSTATUSEX {
-            dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
-            ..Default::default()
-        };
-        // SAFETY: fills a plain status structure.
-        let physical =
-            if unsafe { GlobalMemoryStatusEx(&mut status) } != 0 && status.ullTotalPhys != 0 {
-                status.ullTotalPhys
-            } else {
-                DEFAULT_LIMIT
-            };
+        // The console's title memory, not this machine's: the game sizes its budgets by it.
+        let physical = crate::console::title_memory();
         // SAFETY: the callers' buffers are at least 0x80 bytes.
         unsafe {
             stats.write_unaligned(physical);

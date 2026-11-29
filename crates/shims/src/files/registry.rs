@@ -1,7 +1,8 @@
-//! The registry as the sandbox shows it: empty. The game reads one machine-wide value to learn which console it
-//! runs on (`0x055deb88` in the executable) and treats a missing key as the large console, so every open is
-//! answered "not found" without touching the real registry, and every write is refused. With the sandbox off the
-//! calls reach Windows.
+//! The registry as the sandbox shows it: one value. The game reads `ConsoleMode` under
+//! `HKLM\Software\Microsoft\Windows NT\CurrentVersion\OEM` to learn which console it runs on (`0x055deb88` in
+//! the executable; a missing key counts as the large console), and that key is answered with the model
+//! [`crate::console`] names, sandbox or not. Every other open is answered "not found" without touching the real
+//! registry, and every write is refused. With the sandbox off the other calls reach Windows.
 
 use super::*;
 
@@ -9,6 +10,68 @@ const ERROR_SUCCESS: i32 = 0;
 const FILE_NOT_FOUND: i32 = 2;
 const ACCESS_DENIED: i32 = 5;
 const INVALID_HANDLE: i32 = 6;
+const MORE_DATA: i32 = 234;
+const REG_DWORD: u32 = 4;
+
+const OEM_KEY: &str = r"Software\Microsoft\Windows NT\CurrentVersion\OEM";
+const CONSOLE_MODE: &str = "ConsoleMode";
+/// Stands for the OEM key. Odd, so never a handle Windows gives out.
+const OEM_HANDLE: usize = 0x4f45_4d01;
+
+fn is_oem(root: usize, sub: &str) -> bool {
+    root as u32 == 0x8000_0002 && sub.trim_matches('\\').eq_ignore_ascii_case(OEM_KEY)
+}
+
+/// Opens the OEM key when `root\sub` names it.
+fn open_oem(root: usize, sub: &str, out: *mut usize) -> Option<i32> {
+    if !is_oem(root, sub) {
+        return None;
+    }
+    if !out.is_null() {
+        // SAFETY: the program's output slot.
+        unsafe { *out = OEM_HANDLE };
+    }
+    note_once(
+        "registry:console",
+        format!(
+            "the game asked which console it runs on: {}",
+            crate::console::name()
+        ),
+    );
+    Some(ERROR_SUCCESS)
+}
+
+/// Writes `ConsoleMode` as `RegQueryValueEx` and `RegGetValue` do: the type, the length, and the value when the
+/// buffer holds it.
+fn console_mode_value(name: &str, kind: *mut u32, data: *mut u8, length: *mut u32) -> i32 {
+    if !name.eq_ignore_ascii_case(CONSOLE_MODE) {
+        return FILE_NOT_FOUND;
+    }
+    // SAFETY: the program's output slots, each null or writable.
+    unsafe {
+        if !kind.is_null() {
+            *kind = REG_DWORD;
+        }
+        if length.is_null() {
+            return if data.is_null() {
+                ERROR_SUCCESS
+            } else {
+                INVALID_HANDLE
+            };
+        }
+        let room = *length;
+        *length = 4;
+        if data.is_null() {
+            return ERROR_SUCCESS;
+        }
+        if room < 4 {
+            return MORE_DATA;
+        }
+        data.cast::<u32>()
+            .write_unaligned(crate::console::console_mode());
+    }
+    ERROR_SUCCESS
+}
 
 /// The system's own function of this name, only when the sandbox is off.
 fn passthrough(name: &str) -> Option<usize> {
@@ -56,6 +119,9 @@ fn narrow(text: *const u8) -> String {
 }
 
 unsafe extern "win64" fn open_key_w(root: usize, sub: *const u16, out: *mut usize) -> i32 {
+    if let Some(done) = open_oem(root, &wide_ptr_to_string(sub), out) {
+        return done;
+    }
     if let Some(function) = passthrough("RegOpenKeyW") {
         // SAFETY: the system's function of this name and shape.
         return unsafe {
@@ -69,6 +135,9 @@ unsafe extern "win64" fn open_key_w(root: usize, sub: *const u16, out: *mut usiz
 }
 
 unsafe extern "win64" fn open_key_a(root: usize, sub: *const u8, out: *mut usize) -> i32 {
+    if let Some(done) = open_oem(root, &narrow(sub), out) {
+        return done;
+    }
     if let Some(function) = passthrough("RegOpenKeyA") {
         // SAFETY: the system's function of this name and shape.
         return unsafe {
@@ -88,6 +157,9 @@ unsafe extern "win64" fn open_key_ex_w(
     access: u32,
     out: *mut usize,
 ) -> i32 {
+    if let Some(done) = open_oem(root, &wide_ptr_to_string(sub), out) {
+        return done;
+    }
     if let Some(function) = passthrough("RegOpenKeyExW") {
         // SAFETY: the system's function of this name and shape.
         return unsafe {
@@ -107,6 +179,9 @@ unsafe extern "win64" fn open_key_ex_a(
     access: u32,
     out: *mut usize,
 ) -> i32 {
+    if let Some(done) = open_oem(root, &narrow(sub), out) {
+        return done;
+    }
     if let Some(function) = passthrough("RegOpenKeyExA") {
         // SAFETY: the system's function of this name and shape.
         return unsafe {
@@ -130,6 +205,9 @@ unsafe extern "win64" fn query_value_ex_w(
     data: *mut u8,
     length: *mut u32,
 ) -> i32 {
+    if key == OEM_HANDLE {
+        return console_mode_value(&wide_ptr_to_string(name), kind, data, length);
+    }
     if let Some(function) = passthrough("RegQueryValueExW") {
         // SAFETY: the system's function of this name and shape.
         return unsafe {
@@ -149,6 +227,9 @@ unsafe extern "win64" fn query_value_ex_a(
     data: *mut u8,
     length: *mut u32,
 ) -> i32 {
+    if key == OEM_HANDLE {
+        return console_mode_value(&narrow(name), kind, data, length);
+    }
     if let Some(function) = passthrough("RegQueryValueExA") {
         // SAFETY: the system's function of this name and shape.
         return unsafe {
@@ -169,6 +250,9 @@ unsafe extern "win64" fn get_value_w(
     data: *mut c_void,
     length: *mut u32,
 ) -> i32 {
+    if key == OEM_HANDLE || is_oem(key, &wide_ptr_to_string(sub)) {
+        return console_mode_value(&wide_ptr_to_string(name), kind, data.cast(), length);
+    }
     if let Some(function) = passthrough("RegGetValueW") {
         // SAFETY: the system's function of this name and shape.
         return unsafe {
@@ -190,6 +274,9 @@ unsafe extern "win64" fn get_value_w(
 }
 
 unsafe extern "win64" fn close_key(key: usize) -> i32 {
+    if key == OEM_HANDLE {
+        return ERROR_SUCCESS;
+    }
     if let Some(function) = passthrough("RegCloseKey") {
         // SAFETY: the system's function of this name and shape.
         return unsafe {
@@ -261,4 +348,52 @@ pub(super) fn shims() -> Vec<Shim> {
         }
     }
     shims
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain([0]).collect()
+    }
+
+    #[test]
+    fn the_console_mode_is_read_from_the_oem_key() {
+        let mut key = 0usize;
+        let path = wide(r"Software\Microsoft\Windows NT\CurrentVersion\OEM");
+        // SAFETY: valid strings and output slots.
+        let opened = unsafe { open_key_ex_w(0x8000_0002, path.as_ptr(), 0, 0x2_0019, &mut key) };
+        assert_eq!((opened, key), (ERROR_SUCCESS, OEM_HANDLE));
+        let (mut kind, mut value, mut length) = (0u32, 0u32, 4u32);
+        let name = wide("ConsoleMode");
+        // SAFETY: as above; `value` has the four bytes `length` says.
+        let read = unsafe {
+            query_value_ex_w(
+                key,
+                name.as_ptr(),
+                std::ptr::null_mut(),
+                &mut kind,
+                (&raw mut value).cast(),
+                &mut length,
+            )
+        };
+        assert_eq!((read, kind, length), (ERROR_SUCCESS, REG_DWORD, 4));
+        assert_eq!(value, crate::console::console_mode());
+        let mut small = 2u32;
+        // SAFETY: as above.
+        let short = unsafe {
+            query_value_ex_w(
+                key,
+                name.as_ptr(),
+                std::ptr::null_mut(),
+                &mut kind,
+                (&raw mut value).cast(),
+                &mut small,
+            )
+        };
+        assert_eq!((short, small), (MORE_DATA, 4));
+        // SAFETY: the pseudo handle.
+        assert_eq!(unsafe { close_key(key) }, ERROR_SUCCESS);
+    }
 }

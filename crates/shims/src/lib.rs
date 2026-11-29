@@ -12,6 +12,7 @@ pub mod bvh_builder;
 #[cfg(windows)]
 mod code;
 #[cfg(windows)]
+pub mod console;
 pub mod constants;
 #[cfg(windows)]
 pub mod cpu_compat;
