@@ -354,7 +354,7 @@ fn physical_pages_are_reported_where_mapped_remapped_unmapped_and_freed() {
             hooks.take(),
             vec![
                 Event::Unmapped(inner_va, 2 * PAGE),
-                Event::Pages(inner_va, 2, SyncPolicy::Always)
+                Event::Pages(inner_va, 2, SyncPolicy::Scanned)
             ]
         );
 
@@ -370,7 +370,7 @@ fn physical_pages_are_reported_where_mapped_remapped_unmapped_and_freed() {
             hooks.take(),
             vec![
                 Event::Unmapped(alias, PAGE),
-                Event::Scatter(vec![alias], SyncPolicy::Always)
+                Event::Scatter(vec![alias], SyncPolicy::Scanned)
             ]
         );
 

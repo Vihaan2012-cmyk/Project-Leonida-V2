@@ -339,8 +339,7 @@ impl Pipeline {
         user: &UserData,
         heap_base: u64,
     ) -> [u32; shader_translate::PUSH_WORDS as usize] {
-        let mut words = [0u32; shader_translate::PUSH_WORDS as usize];
-        words[..32].copy_from_slice(&user.sgprs);
+        let mut words = user.sgprs;
         let heap = shader_translate::PUSH_HEAP as usize;
         words[heap] = heap_base as u32;
         words[heap + 1] = (heap_base >> 32) as u32;

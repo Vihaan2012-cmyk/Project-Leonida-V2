@@ -13,6 +13,7 @@
 mod dir;
 mod seen;
 mod service;
+mod used;
 
 pub use dir::DirBytecode;
 pub use seen::{

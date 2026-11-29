@@ -105,6 +105,9 @@ pub const FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED: u32 = 0x800;
 /// The D3D12 cost limit of a root signature, in dwords.
 pub const COST_LIMIT: u32 = 64;
 pub const USER_SGPRS: u32 = 32;
+/// The words of the push block the user data takes (`UserData::sgprs`).
+pub const USER_WORDS: usize = shader_translate::PUSH_WORDS as usize;
+pub use shader_translate::user_word;
 /// Bytes a descriptor table takes in the spill array. Unmeasured, and the census cannot measure it: no program
 /// of `shaders.rpf` reads a spill array. The console compiler's notes give 4 for a constant and 8 for a
 /// descriptor; a table is taken to keep the 32-bit form it has inline.
@@ -801,8 +804,10 @@ pub struct HeapBases {
 /// The user data one draw or dispatch starts with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserData {
-    /// `s0..s31`. When `spill` is not empty the replay stores its 40-bit address in words 0 and 1.
-    pub sgprs: [u32; 32],
+    /// The push block's user words: `s0..s31` of every stage but pixel, then a pixel shader's own `s8..s31` at
+    /// `shader_translate::PUSH_USER_PIXEL` (`user_word`); the words between stay zero. When `spill` is not empty
+    /// the replay stores its 40-bit address in words 0 and 1.
+    pub sgprs: [u32; USER_WORDS],
     /// The packed spill array: constants 4 bytes, root views 8, tables 4, no alignment.
     pub spill: Vec<u8>,
 }
@@ -814,23 +819,25 @@ pub fn pack(
     arguments: &RootArguments,
     heaps: HeapBases,
 ) -> Result<UserData, RootError> {
-    let mut sgprs = [0u32; 32];
-    let mut owner: [Option<(u32, u32)>; 32] = [None; 32];
+    let mut sgprs = [0u32; USER_WORDS];
+    let mut owner: [Option<(u32, u32)>; USER_WORDS] = [None; USER_WORDS];
     let mut spill = Vec::new();
-    let mut put = |param: u32, part: u32, sgpr: u32, value: u32| -> Result<(), RootError> {
-        let slot = sgpr as usize;
-        match owner[slot] {
-            Some(who) if who != (param, part) => {
-                return Err(RootError::StageWindowsClash { param, sgpr });
+    let mut put =
+        |pixel: bool, param: u32, part: u32, sgpr: u32, value: u32| -> Result<(), RootError> {
+            let slot = user_word(pixel, sgpr) as usize;
+            match owner[slot] {
+                Some(who) if who != (param, part) => {
+                    return Err(RootError::StageWindowsClash { param, sgpr });
+                }
+                _ => {}
             }
-            _ => {}
-        }
-        owner[slot] = Some((param, part));
-        sgprs[slot] = value;
-        Ok(())
-    };
+            owner[slot] = Some((param, part));
+            sgprs[slot] = value;
+            Ok(())
+        };
     let mut spill_done = false;
     for layout in layouts {
+        let pixel = layout.stage == UserStage::Pixel;
         for (index, place) in layout.places.iter().enumerate() {
             let param = index as u32;
             let argument = arguments.get(param);
@@ -838,7 +845,7 @@ pub fn pack(
                 Place::Inline { sgpr, dwords } => {
                     for k in 0..dwords {
                         let value = argument_dword(argument, param, k)?;
-                        put(param, k, sgpr + k, value)?;
+                        put(pixel, param, k, sgpr + k, value)?;
                     }
                 }
                 Place::Spill { .. } if !spill_done => {
@@ -859,10 +866,10 @@ pub fn pack(
         }
         spill_done |= layout.spills();
         if let Some(sgpr) = layout.resource_heap {
-            put(u32::MAX, 0, sgpr, heaps.resource)?;
+            put(pixel, u32::MAX, 0, sgpr, heaps.resource)?;
         }
         if let Some(sgpr) = layout.sampler_heap {
-            put(u32::MAX, 1, sgpr, heaps.sampler)?;
+            put(pixel, u32::MAX, 1, sgpr, heaps.sampler)?;
         }
     }
     Ok(UserData { sgprs, spill })
@@ -1175,7 +1182,7 @@ mod tests {
     }
 
     #[test]
-    fn mesh_and_pixel_windows_coexist_while_they_do_not_overlap() {
+    fn mesh_and_pixel_windows_take_words_of_their_own() {
         let mut signature = fidelity_shape(RootVersion::V1_1);
         signature.parameters.truncate(3);
         let (mesh, pixel) = (
@@ -1184,9 +1191,11 @@ mod tests {
         );
         let args = set_up(&signature);
         let data = pack(&[&mesh, &pixel], &args, HeapBases::default()).unwrap();
-        assert_eq!(&data.sgprs[8..10], &[0x1_0000, 0x2_0000]);
+        let pixel_s8 = user_word(true, 8) as usize;
+        assert_eq!(&data.sgprs[pixel_s8..pixel_s8 + 2], &[0x1_0000, 0x2_0000]);
         assert_eq!(&data.sgprs[16..18], &[0x1_0000, 0x2_0000]);
-        // Eight dwords of parameters at s8 run into the mesh window at s16 with different owners.
+        assert_eq!(&data.sgprs[8..10], &[0, 0]);
+        // Ten dwords at s8 would run into the mesh window at s16; the pixel shader's own words keep them apart.
         let wide = RootSignature {
             parameters: vec![constants(10)],
             ..signature
@@ -1195,12 +1204,13 @@ mod tests {
             wide.layout(UserStage::Mesh).unwrap(),
             wide.layout(UserStage::Pixel).unwrap(),
         );
-        let clash = pack(
-            &[&mesh, &pixel],
-            &RootArguments::new(&wide),
-            HeapBases::default(),
-        );
-        assert!(matches!(clash, Err(RootError::StageWindowsClash { .. })));
+        let mut args = RootArguments::new(&wide);
+        args.set_constants(0, 0, &(1..=10).collect::<Vec<u32>>())
+            .unwrap();
+        let data = pack(&[&mesh, &pixel], &args, HeapBases::default()).unwrap();
+        let values: Vec<u32> = (1..=10).collect();
+        assert_eq!(&data.sgprs[16..26], &values[..]);
+        assert_eq!(&data.sgprs[pixel_s8..pixel_s8 + 10], &values[..]);
     }
 
     #[test]
@@ -1293,14 +1303,16 @@ mod tests {
             parameters: vec![constants(10)],
             ..signature
         };
-        let clash = pack(
-            &[
-                &wide.layout(UserStage::Geometry).unwrap(),
-                &wide.layout(UserStage::Pixel).unwrap(),
-            ],
-            &RootArguments::new(&wide),
-            HeapBases::default(),
+        assert!(
+            pack(
+                &[
+                    &wide.layout(UserStage::Geometry).unwrap(),
+                    &wide.layout(UserStage::Pixel).unwrap(),
+                ],
+                &RootArguments::new(&wide),
+                HeapBases::default(),
+            )
+            .is_ok()
         );
-        assert!(matches!(clash, Err(RootError::StageWindowsClash { .. })));
     }
 }

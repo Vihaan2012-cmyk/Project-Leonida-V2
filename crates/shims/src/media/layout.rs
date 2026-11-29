@@ -42,13 +42,14 @@ fn plane_at(set: u32, plane: usize) -> usize {
 /// Tells the device of a plane written, at its address and at the other views of the same memory the GPU reads
 /// it from (the buffer the title registers is its CPU view of the frame texture). The lookup is cached, as the
 /// same few buffers are written every frame.
+type Aliases = std::collections::HashMap<(usize, usize), Vec<usize>>;
+
 fn wrote(buffer: usize, len: usize) {
-    use std::collections::HashMap;
     use std::sync::Mutex;
-    static SEEN: Mutex<Option<HashMap<(usize, usize), Vec<usize>>>> = Mutex::new(None);
+    static SEEN: Mutex<Option<Aliases>> = Mutex::new(None);
     let aliases = {
         let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-        let seen = seen.get_or_insert_with(HashMap::new);
+        let seen = seen.get_or_insert_with(Aliases::new);
         if seen.len() > 256 {
             seen.clear();
         }

@@ -28,7 +28,7 @@ static USER_DATA: Mutex<Option<HashSet<[u8; 32]>>> = Mutex::new(None);
 /// The first user data a traced pipeline is replayed with, once per pipeline: `s0..s15`, and for each value that
 /// is the address of a readable buffer descriptor, the descriptor's base and the first 16 words there as floats
 /// (a constant buffer a program loads through a table pointer, as `s_load_dwordx4 s[0:3], s[8:9]` does).
-pub(crate) fn user_data(key: &[u8; 32], sgprs: &[u32; 32]) {
+pub(crate) fn user_data(key: &[u8; 32], sgprs: &[u32]) {
     if !enabled() {
         return;
     }

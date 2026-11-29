@@ -104,6 +104,12 @@ pub struct Registry {
     samplers: Slots<SamplerEntry>,
     version: u64,
     built: Option<Tables>,
+    /// What changed since `built` was made, applied to it in place by `tables`: `(sampler table, key, slot word)`,
+    /// slot word 0 for a release. Making the tables again from every registration took milliseconds a submission
+    /// while a game loaded thousands of textures.
+    changes: Vec<(bool, [u32; 8], u32)>,
+    /// Entries the built tables hold, released ones included: they stay until the tables are made again.
+    occupied: [usize; 2],
 }
 
 impl Registry {
@@ -122,8 +128,12 @@ impl Registry {
             image,
             number: images::number(words),
         };
+        let number = entry.number;
         let registration = self.textures.insert(*words, entry);
         self.version += u64::from(registration.new);
+        if registration.new {
+            self.changed(false, *words, images::slot(registration.index, number));
+        }
         Ok(registration)
     }
 
@@ -132,8 +142,12 @@ impl Registry {
             words: *words,
             sampler: gfx10::decode_sampler(words),
         };
-        let registration = self.samplers.insert(images::sampler_key(words), entry);
+        let key = images::sampler_key(words);
+        let registration = self.samplers.insert(key, entry);
         self.version += u64::from(registration.new);
+        if registration.new {
+            self.changed(true, key, images::slot(registration.index, Number::Float));
+        }
         registration
     }
 
@@ -141,12 +155,19 @@ impl Registry {
     pub fn release_texture(&mut self, words: &ImageWords) -> bool {
         let removed = self.textures.remove(words).is_some();
         self.version += u64::from(removed);
+        if removed {
+            self.changed(false, *words, 0);
+        }
         removed
     }
 
     pub fn release_sampler(&mut self, words: &SamplerWords) -> bool {
-        let removed = self.samplers.remove(&images::sampler_key(words)).is_some();
+        let key = images::sampler_key(words);
+        let removed = self.samplers.remove(&key).is_some();
         self.version += u64::from(removed);
+        if removed {
+            self.changed(true, key, 0);
+        }
         removed
     }
 
@@ -236,8 +257,48 @@ impl Registry {
         self.version
     }
 
-    /// The tables as the shaders read them, rebuilt only when something changed.
+    fn changed(&mut self, sampler: bool, key: [u32; 8], slot: u32) {
+        if self.built.is_some() {
+            self.changes.push((sampler, key, slot));
+        }
+    }
+
+    /// Applies the changes since the tables were made to them; false when one did not fit.
+    fn patch_built(&mut self) -> bool {
+        let Some(built) = self.built.as_mut() else {
+            return false;
+        };
+        for (sampler, key, slot) in self.changes.drain(..) {
+            let (table, occupied) = if sampler {
+                (&mut built.samplers, &mut self.occupied[1])
+            } else {
+                (&mut built.textures, &mut self.occupied[0])
+            };
+            if slot == 0 {
+                images::remove(table, &key);
+            } else {
+                if *occupied >= images::capacity(table) || !images::insert(table, &key, slot) {
+                    return false;
+                }
+                *occupied += 1;
+            }
+        }
+        built.version = self.version;
+        true
+    }
+
+    /// The tables as the shaders read them: changed in place when something was registered or released since,
+    /// made again when a change does not fit.
     pub fn tables(&mut self) -> Result<&Tables, RegistryError> {
+        if self
+            .built
+            .as_ref()
+            .is_some_and(|t| t.version != self.version)
+            && !self.patch_built()
+        {
+            self.built = None;
+        }
+        self.changes.clear();
         if self
             .built
             .as_ref()
@@ -258,6 +319,7 @@ impl Registry {
                 .iter()
                 .map(|(key, index)| (*key, images::slot(*index, Number::Float)))
                 .collect();
+            self.occupied = [textures.len(), samplers.len()];
             self.built = Some(Tables {
                 textures: images::table(&textures)?,
                 samplers: images::table(&samplers)?,

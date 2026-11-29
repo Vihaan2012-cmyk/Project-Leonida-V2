@@ -32,8 +32,10 @@ struct TableBuffer {
 /// `LEONIDA_WATCH_ADDRESS=<hex>[,<hex>...]` and `LEONIDA_WATCH_SIZE=<w>x<h>[,...]`: notes what descriptors of
 /// these texture addresses, or of images this size, are bound to (addresses move from boot to boot; sizes do
 /// not).
+type Watched = (Vec<u64>, Vec<(u32, u32)>);
+
 fn watched(image: &crate::descriptor::gfx10::Image) -> bool {
-    static WATCHED: std::sync::OnceLock<(Vec<u64>, Vec<(u32, u32)>)> = std::sync::OnceLock::new();
+    static WATCHED: std::sync::OnceLock<Watched> = std::sync::OnceLock::new();
     let (addresses, sizes) = WATCHED.get_or_init(|| {
         let list = |name: &str| std::env::var(name).unwrap_or_default();
         let addresses = list("LEONIDA_WATCH_ADDRESS")

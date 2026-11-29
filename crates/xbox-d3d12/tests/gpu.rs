@@ -613,7 +613,7 @@ fn vertex_and_pixel_stages_each_read_constants_after_their_own_code() {
     assert_ne!(vertex.code_va, pixel.code_va);
     let words = pipeline.push_words(
         &UserData {
-            sgprs: [0; 32],
+            sgprs: [0; xbox_d3d12::root::USER_WORDS],
             spill: Vec::new(),
         },
         0,

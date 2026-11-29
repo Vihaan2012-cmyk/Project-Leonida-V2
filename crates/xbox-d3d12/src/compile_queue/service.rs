@@ -15,6 +15,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use super::seen::{BytecodeStore, Pso, PsoKey, SeenEntry, SeenLog};
+use super::used::UsedLog;
 use super::{BuildError, CompileQueue, Config, DrawPolicy, Poll, Priority, Stats};
 use crate::pipeline::{
     ComputePsoDesc, CreationStats, GraphicsPsoDesc, Pipeline, PipelineEnv, PipelineError,
@@ -273,6 +274,8 @@ struct Inner<B: PipelineBuilder> {
     queue: Arc<CompileQueue<PsoKey, B::Built>>,
     skip: AtomicBool,
     prefetch: bool,
+    /// The pipelines draws waited for, this session and earlier ones (`pipelines-used` beside the seen log).
+    used: Option<UsedLog>,
     seen: Mutex<Option<mpsc::Sender<Created>>>,
     threads: Mutex<Vec<JoinHandle<()>>>,
 }
@@ -354,6 +357,9 @@ impl<B: PipelineBuilder> PipelineHandle<B> {
                 counters.draws_failed.fetch_add(1, Ordering::Relaxed);
             }
             return Self::answer(known);
+        }
+        if let Some(used) = &self.inner.used {
+            used.record(&self.key);
         }
         match policy {
             DrawPolicy::Skip => {
@@ -445,6 +451,14 @@ impl<B: PipelineBuilder> PipelineService<B> {
 
         let (sender, receiver) = mpsc::channel::<Created>();
         let seen = config.seen.is_some().then_some(sender);
+        let used = config.seen.as_ref().map(|(path, _)| {
+            let log = UsedLog::open(&path.with_file_name("pipelines-used"));
+            crate::com::note(format!(
+                "pipelines: {} that earlier sessions drew with are built as soon as the game creates them",
+                log.earlier_count()
+            ));
+            log
+        });
         if let Some((path, bytecode)) = config.seen {
             let shared = shared.clone();
             let queue = queue.clone();
@@ -468,6 +482,7 @@ impl<B: PipelineBuilder> PipelineService<B> {
                 queue,
                 skip: AtomicBool::new(config.draw_policy == DrawPolicy::Skip),
                 prefetch: config.prefetch,
+                used,
                 seen: Mutex::new(seen),
                 threads: Mutex::new(threads),
             }),
@@ -510,7 +525,8 @@ impl<B: PipelineBuilder> PipelineService<B> {
                     .lock()
                     .expect("descriptions")
                     .insert(key, Wanted::Loaded(pso.clone()));
-                if inner.prefetch {
+                let used_before = inner.used.as_ref().is_some_and(|u| u.used_before(&key));
+                if inner.prefetch || used_before {
                     let after = inner.queue.request(&key, Priority::Prefetch);
                     if !after.is_pending() {
                         shared.descs.lock().expect("descriptions").remove(&key);

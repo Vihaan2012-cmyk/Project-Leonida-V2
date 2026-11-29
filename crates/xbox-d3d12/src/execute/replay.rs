@@ -130,7 +130,7 @@ impl Bound {
         }
         if self.plan_ok {
             self.plan
-                .patch(&mut self.block[..32], param, self.args.get(param))?;
+                .patch(&mut self.block[..], param, self.args.get(param))?;
             self.block_changed = true;
         } else {
             self.block_valid = false;

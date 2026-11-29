@@ -3,7 +3,9 @@ use std::collections::BTreeMap;
 use rspirv::dr::Operand;
 use rspirv::spirv::{BuiltIn, Capability, Decoration, StorageClass, Word};
 
-use super::{DepthOutput, EXEC, EmitError, Emitter, PUSH_HEAP, PixelOptions, PixelOutput, ok};
+use super::{
+    DepthOutput, EXEC, EmitError, Emitter, PUSH_HEAP, PixelOptions, PixelOutput, ok, user_word,
+};
 use crate::images::Number;
 
 const PERSP_CENTER: u32 = 1 << 1;
@@ -131,7 +133,7 @@ impl Emitter {
         for (reg, var) in scalars {
             let index = u32::from(reg);
             let value = if index < options.user_sgprs.min(32) {
-                self.push_word(index)?
+                self.push_word(user_word(true, index))?
             } else if reg == EXEC {
                 exec
             } else {

@@ -132,6 +132,44 @@ fn fill(entries: &[([u32; 8], u32)], size: usize) -> Result<Option<Vec<u32>>, Ta
     Ok(Some(words))
 }
 
+/// Puts `key` with `slot` into a table `table` made, in place; false when no entry within `PROBES` of its hash is
+/// free or already holds it, and the table has to be made again.
+pub fn insert(table: &mut [u32], key: &[u32; 8], slot: u32) -> bool {
+    let mask = table[0];
+    let start = hash(key);
+    for probe in 0..PROBES {
+        let base = 1 + (start.wrapping_add(probe) & mask) as usize * ENTRY_WORDS;
+        if table[base + 8] == EMPTY || table[base..base + 8] == key[..] {
+            table[base..base + 8].copy_from_slice(key);
+            table[base + 8] = slot;
+            return true;
+        }
+    }
+    false
+}
+
+/// Makes `key` read as not registered, in place. Its entry stays, with slot word 0, so the probes of the keys
+/// placed after it still reach them; making the table again drops it.
+pub fn remove(table: &mut [u32], key: &[u32; 8]) {
+    let mask = table[0];
+    let start = hash(key);
+    for probe in 0..PROBES {
+        let base = 1 + (start.wrapping_add(probe) & mask) as usize * ENTRY_WORDS;
+        if table[base + 8] == EMPTY {
+            return;
+        }
+        if table[base..base + 8] == key[..] {
+            table[base + 8] = 0;
+            return;
+        }
+    }
+}
+
+/// The entries a table has room for: past this, probes run long and `insert` is refused.
+pub fn capacity(table: &[u32]) -> usize {
+    (table[0] as usize + 1) >> 1
+}
+
 /// What a shader finds for `key`: its slot word, or 0 when the descriptor is not registered.
 pub fn lookup(table: &[u32], key: &[u32; 8]) -> u32 {
     let mask = table[0];
@@ -155,6 +193,25 @@ mod tests {
 
     fn key(seed: u32) -> [u32; 8] {
         std::array::from_fn(|i| seed.wrapping_mul(0x9E37_79B9) ^ i as u32)
+    }
+
+    #[test]
+    fn entries_put_in_and_taken_out_in_place_read_as_a_table_made_again() {
+        let entries: Vec<([u32; 8], u32)> = (0..100)
+            .map(|i| (key(i), slot(i + 1, Number::Float)))
+            .collect();
+        let mut words = table(&entries).unwrap();
+        assert!(insert(&mut words, &key(500), slot(501, Number::Uint)));
+        remove(&mut words, &key(7));
+        remove(&mut words, &key(9999));
+        assert_eq!(lookup(&words, &key(500)), slot(501, Number::Uint));
+        assert_eq!(lookup(&words, &key(7)), 0);
+        for i in (0..100).filter(|&i| i != 7) {
+            assert_eq!(lookup(&words, &key(i)), slot(i + 1, Number::Float));
+        }
+        assert!(insert(&mut words, &key(7), slot(8, Number::Sint)));
+        assert_eq!(lookup(&words, &key(7)), slot(8, Number::Sint));
+        assert!(capacity(&words) >= 100);
     }
 
     #[test]

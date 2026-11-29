@@ -60,9 +60,9 @@ pub struct FloatMode {
     pub preserve_denormals: bool,
 }
 
-/// The push-constant block, in words: s0-s31 (the user data every stage of a pipeline shares), the heap base,
-/// then one code base per stage kind, each a low word and a high word. A stage declares the block only as far
-/// as its own code base, so a stage never reads another kind's words.
+/// The push-constant block, in words: s0-s31 (the user data of every stage but pixel), the heap base, one code
+/// base per stage kind, each a low word and a high word, then a pixel shader's own s8-s31 (`PUSH_USER_PIXEL`). A
+/// stage declares the block only as far as the last word it reads, so a stage never reads another kind's words.
 pub const PUSH_HEAP: u32 = 32;
 /// The code base of compute, vertex, mesh and the first half of a merged vertex-and-geometry shader.
 pub const PUSH_CODE: u32 = 34;
@@ -70,8 +70,22 @@ pub const PUSH_CODE: u32 = 34;
 pub const PUSH_CODE_GEOMETRY: u32 = 36;
 /// The code base of a pixel shader.
 pub const PUSH_CODE_PIXEL: u32 = 38;
-/// The size of the whole block; a pipeline's push range covers this many words.
-pub const PUSH_WORDS: u32 = 40;
+/// Where a pixel shader's s8 is: the console gives each stage user-data registers of its own, and a mesh or
+/// geometry window (from s16) holds other values than a pixel window (from s8) for one signature of more than
+/// eight dwords. A pixel shader reads its s0-s7 (never used, measured in `root`) from the shared words.
+pub const PUSH_USER_PIXEL: u32 = 40;
+/// The size of the whole block; a pipeline's push range covers this many words (256 bytes, the most every
+/// Vulkan device the layer runs on takes).
+pub const PUSH_WORDS: u32 = PUSH_USER_PIXEL + 24;
+
+/// The push word a stage's user SGPR `sgpr` is read from.
+pub fn user_word(pixel: bool, sgpr: u32) -> u32 {
+    if pixel && sgpr >= 8 {
+        PUSH_USER_PIXEL + sgpr - 8
+    } else {
+        sgpr
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct ComputeOptions {
@@ -117,6 +131,13 @@ impl Entry<'_> {
             Entry::Gs(_) => PUSH_CODE_GEOMETRY,
             Entry::Pixel(_) => PUSH_CODE_PIXEL,
             _ => PUSH_CODE,
+        }
+    }
+
+    fn push_words(&self) -> u32 {
+        match self {
+            Entry::Pixel(_) => PUSH_WORDS,
+            _ => self.code_word() + 2,
         }
     }
 }
@@ -533,7 +554,7 @@ fn build(function: &Function, entry: Entry<'_>) -> Result<Vec<u32>, EmitError> {
     let (mut state, mut memory, mut lds_image, mut exports, mut push) = (0, 0, 0, 0, 0);
     let mut storage_block = None;
     if heap_mode {
-        let count = b.constant_bit32(u32_, entry.code_word() + 2);
+        let count = b.constant_bit32(u32_, entry.push_words());
         let array = b.type_array(u32_, count);
         b.decorate(array, Decoration::ArrayStride, [Operand::LiteralBit32(4)]);
         let block = b.type_struct([array]);

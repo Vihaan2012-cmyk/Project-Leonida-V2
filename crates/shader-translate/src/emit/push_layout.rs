@@ -77,7 +77,10 @@ fn code_words(spirv: &[u32]) -> (u32, Vec<u32>) {
     let (length, reads) = push_block(spirv);
     (
         length,
-        reads.into_iter().filter(|&w| w >= PUSH_CODE).collect(),
+        reads
+            .into_iter()
+            .filter(|&w| (PUSH_CODE..PUSH_USER_PIXEL).contains(&w))
+            .collect(),
     )
 }
 
@@ -149,11 +152,16 @@ fn each_stage_kind_reads_the_code_base_words_of_its_own() {
     );
     assert_eq!(
         code_words(&pixel),
-        (
-            PUSH_CODE_PIXEL + 2,
-            vec![PUSH_CODE_PIXEL, PUSH_CODE_PIXEL + 1]
-        )
+        (PUSH_WORDS, vec![PUSH_CODE_PIXEL, PUSH_CODE_PIXEL + 1])
     );
+}
+
+#[test]
+fn a_pixel_shader_reads_its_user_data_from_words_of_its_own() {
+    assert_eq!(user_word(true, 3), 3);
+    assert_eq!(user_word(true, 8), PUSH_USER_PIXEL);
+    assert_eq!(user_word(true, 31), PUSH_WORDS - 1);
+    assert_eq!(user_word(false, 16), 16);
 }
 
 #[test]
@@ -163,5 +171,6 @@ fn the_push_words_do_not_overlap_and_fit_the_block() {
     for pair in bases.windows(2) {
         assert_eq!(pair[1], pair[0] + 2);
     }
-    assert_eq!(PUSH_WORDS, PUSH_CODE_PIXEL + 2);
+    assert_eq!(PUSH_USER_PIXEL, PUSH_CODE_PIXEL + 2);
+    assert_eq!(PUSH_WORDS * 4, 256);
 }

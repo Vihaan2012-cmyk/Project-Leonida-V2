@@ -354,10 +354,27 @@ fn rejects_offline_statistics(memory: &dyn Memory, count: u32, array: u64) -> Ou
     Ok(false)
 }
 
-/// One batched desc: a build into the destination, or a refit of the source into it.
+/// One batched desc: a build into the destination, or a refit of the source into it. A build that fails leaves
+/// an empty structure of its level there, which rays miss: what the destination held before is not a structure,
+/// and shaders that walk it never finish (the GPU is lost).
 fn build_one(memory: &dyn Memory, desc: u64) -> Outcome<()> {
     let destination = u64_at(memory, desc, "a batched desc")?;
     let inputs = read_inputs(memory, desc + 8)?;
+    let built = build_into(memory, desc, destination, &inputs);
+    if built.is_err() && inputs.flags & flags::PERFORM_UPDATE == 0 {
+        let empty = if inputs.top_level {
+            build_tlas(&[], &|_| None, &mut Cpu)
+        } else {
+            build_blas(&[], inputs.flags, &mut Cpu)
+        };
+        if let Ok(empty) = empty {
+            memory.write(destination, &empty);
+        }
+    }
+    built
+}
+
+fn build_into(memory: &dyn Memory, desc: u64, destination: u64, inputs: &Inputs) -> Outcome<()> {
     let source = u64_at(memory, desc + 0x20, "a batched desc")?;
     let post_count = u32_at(memory, desc + 0x30, "a batched desc")?;
     let post_array = u64_at(memory, desc + 0x38, "a batched desc")?;
@@ -371,18 +388,21 @@ fn build_one(memory: &dyn Memory, desc: u64) -> Outcome<()> {
     let result = if inputs.flags & flags::PERFORM_UPDATE != 0 {
         let mut structure = read_structure(memory, source, "the source structure")?;
         if inputs.top_level {
-            refit_tlas(&mut structure, &read_instances(memory, &inputs)?, &lookup)?;
+            refit_tlas(&mut structure, &read_instances(memory, inputs)?, &lookup)?;
         } else {
-            refit_blas(&mut structure, &read_geometries(memory, &inputs)?)?;
+            refit_blas(&mut structure, &read_geometries(memory, inputs)?)?;
         }
         structure
     } else if inputs.top_level {
-        build_tlas(&read_instances(memory, &inputs)?, &lookup, &mut Cpu)?
+        build_tlas(&read_instances(memory, inputs)?, &lookup, &mut Cpu)?
     } else {
-        build_blas(&read_geometries(memory, &inputs)?, inputs.flags, &mut Cpu)?
+        build_blas(&read_geometries(memory, inputs)?, inputs.flags, &mut Cpu)?
     };
     if let Some(failure) = failures.lock().expect("no panic while held").take() {
-        return Err(failure);
+        report(
+            "BuildRaytracingAccelerationStructureBatched2X (the instance is left out)",
+            &failure,
+        );
     }
     if !memory.write(destination, &result) {
         return Err(Failure::Unwritable("the destination structure"));

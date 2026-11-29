@@ -705,12 +705,20 @@ impl Assembly {
         let filter = hooks::content_filter();
         let resources = self.resources();
         self.refresh_placed_textures(&resources, lists);
-        let host_writes = std::mem::take(
+        let mut host_writes = std::mem::take(
             &mut *self
                 .pending_writes
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner),
         );
+        host_writes.sort_unstable();
+        host_writes.dedup_by(|next, kept| {
+            let overlaps = next.0 <= kept.0 + kept.1;
+            if overlaps {
+                kept.1 = kept.1.max(next.0 + next.1 - kept.0);
+            }
+            overlaps
+        });
         {
             let mut space = resources.space();
             space.apply_host_writes();

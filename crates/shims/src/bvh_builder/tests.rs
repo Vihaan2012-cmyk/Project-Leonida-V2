@@ -363,7 +363,8 @@ fn what_is_not_measured_fails_instead_of_guessing() {
         build_batched(&arena, 1, statistics)[..],
         [Failure::Unsupported(_)]
     ));
-    assert!(arena.read(destination, 64).unwrap().iter().all(|b| *b == 0));
+    let empty = build_blas(&[], 0, &mut Cpu).unwrap();
+    assert_eq!(arena.read(destination, empty.len()).unwrap(), empty);
 }
 
 #[test]

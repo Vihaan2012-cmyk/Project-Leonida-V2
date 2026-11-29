@@ -6,7 +6,7 @@ use crate::root::{Place, RootArgument, RootError, StageLayout};
 /// The user-data placements of every root parameter for one pipeline's stages.
 #[derive(Debug, Default)]
 pub struct Plan {
-    /// By parameter: the `(first SGPR, dwords)` of each stage that takes it inline.
+    /// By parameter: the `(first push word, dwords)` of each stage that takes it inline.
     places: Vec<Vec<(u32, u32)>>,
 }
 
@@ -21,12 +21,13 @@ impl Plan {
             return false;
         }
         for layout in layouts {
+            let pixel = layout.stage == crate::root::UserStage::Pixel;
             if self.places.len() < layout.places.len() {
                 self.places.resize_with(layout.places.len(), Vec::new);
             }
             for (param, place) in layout.places.iter().enumerate() {
                 if let Place::Inline { sgpr, dwords } = *place {
-                    self.places[param].push((sgpr, dwords));
+                    self.places[param].push((crate::root::user_word(pixel, sgpr), dwords));
                 }
             }
         }
@@ -136,7 +137,7 @@ mod tests {
         plan.patch(&mut words, 2, args.get(2)).unwrap();
         let packed = pack(&layouts, &args, HeapBases::default()).unwrap();
         assert_eq!(words, packed.sgprs);
-        assert_ne!(words, [0; 32]);
+        assert_ne!(words, [0; crate::root::USER_WORDS]);
     }
 
     #[test]
