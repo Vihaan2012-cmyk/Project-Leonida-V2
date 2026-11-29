@@ -673,6 +673,8 @@ impl Assembly {
 
     /// Under the wait policy, waits for the build of every pipeline the lists draw or dispatch with. It runs before
     /// anything is locked: the builds put shader code in memory the resource store hands out.
+    /// Asks for every pipeline the lists use before waiting for any, so they build side by side: waiting for each
+    /// as it was found built a world's first frames one pipeline at a time.
     fn wait_for_pipelines(&self, lists: &[Arc<CommandStream>]) {
         if self.pipeline_service.draw_policy() != DrawPolicy::Wait {
             return;
@@ -684,10 +686,13 @@ impl Assembly {
                     .iter()
                     .any(|s| std::ptr::addr_eq(Arc::as_ptr(s), Arc::as_ptr(&pipeline)))
                 {
-                    let _ = pipeline.resolve();
+                    pipeline.request();
                     seen.push(pipeline);
                 }
             }
+        }
+        for pipeline in &seen {
+            let _ = pipeline.resolve();
         }
     }
 

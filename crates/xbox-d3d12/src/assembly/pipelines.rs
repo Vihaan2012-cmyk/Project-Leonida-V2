@@ -89,6 +89,8 @@ pub trait PendingPipeline: Send + Sync {
     /// The built pipeline if it is, without waiting whatever the policy; a draw that finds it not ready is counted
     /// as skipped.
     fn poll(&self) -> Resolved<Arc<Pipeline>>;
+    /// Asks for the build now, at a draw's priority, without waiting or counting a draw.
+    fn request(&self) {}
 }
 
 /// A pipeline the title created: its handle and the bind point it is for.
@@ -108,6 +110,10 @@ impl PendingPipeline for Created {
 
     fn poll(&self) -> Resolved<Arc<Pipeline>> {
         self.handle.resolve_with(DrawPolicy::Skip)
+    }
+
+    fn request(&self) {
+        self.handle.request();
     }
 }
 

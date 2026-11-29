@@ -386,6 +386,14 @@ impl<B: PipelineBuilder> PipelineHandle<B> {
         }
     }
 
+    /// Asks for the build at a draw's priority and returns at once.
+    pub fn request(&self) {
+        if let Some(used) = &self.inner.used {
+            used.record(&self.key);
+        }
+        let _ = self.inner.queue.request(&self.key, Priority::Needed);
+    }
+
     /// The pipeline if it is built, without asking for it to be built sooner.
     pub fn ready(&self) -> Option<B::Built> {
         match self.inner.queue.poll(&self.key)? {
