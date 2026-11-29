@@ -73,6 +73,8 @@ pub trait ShaderSource: Send + Sync {
     ) -> Result<Arc<TranslatedStage>, PipelineError>;
 }
 
+static SPIRV_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Translates in this process, remembering what it has translated.
 pub struct DirectTranslation {
     float: FloatMode,
@@ -108,6 +110,16 @@ impl ShaderSource for DirectTranslation {
             return Ok(found.clone());
         }
         let built = Arc::new(translate_stage(bytecode, stage, link, self.float)?);
+        let bytes = built.spirv.len() as u64 * 4;
+        let total = SPIRV_BYTES.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed) + bytes;
+        if (total >> 26) != ((total - bytes) >> 26) || bytes >= 4 << 20 {
+            crate::com::note(format!(
+                "translated shaders: {} MiB of SPIR-V kept so far; this {} shader is {} KiB",
+                total >> 20,
+                stage.short_name(),
+                bytes >> 10
+            ));
+        }
         self.done
             .lock()
             .expect("translation table")

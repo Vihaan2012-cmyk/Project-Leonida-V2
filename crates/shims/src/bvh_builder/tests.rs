@@ -387,7 +387,7 @@ fn an_unreadable_address_is_a_failure_not_a_crash() {
 
 #[cfg(windows)]
 #[test]
-fn the_seven_imports_are_provided_and_rehydration_says_no() {
+fn the_seven_imports_are_provided() {
     let shims = shims();
     assert_eq!(shims.len(), 7);
     assert!(
@@ -395,10 +395,53 @@ fn the_seven_imports_are_provided_and_rehydration_says_no() {
             .iter()
             .all(|s| s.dll == "XboxBvhBuilder.dll" && s.address != 0)
     );
-    assert_eq!(host::rehydrate_batched_2x(1, 2, 1, 0x1000, 0), E_NOTIMPL);
     assert_eq!(host::rehydrate_batched_2x(1, 2, 0, 0, 0), 0);
+    assert_eq!(host::rehydrate_batched_2x(1, 2, 1, 0, 0), E_INVALIDARG);
     let this = 0xABCD0;
     assert_eq!(host::construct(this, 5, 0), this);
     host::set_64_bit_morton(this, 1);
     host::destruct(this);
+}
+
+/// A rehydrate desc: destination, bottom-level inputs and the dehydrated stream's header as the source.
+fn rehydrate_desc(arena: &Arena, destination: u64, geometry: u64, total_nodes: u32) -> u64 {
+    let mut header = le(&[0x8102_0006, total_nodes]);
+    header.resize(64, 0);
+    let source = arena.alloc(&header);
+    let mut desc = quads(&[destination]);
+    desc.extend(inputs(1, 0, 1, 0, geometry));
+    desc.extend(quads(&[source, 0]));
+    assert_eq!(desc.len(), 0x30);
+    arena.alloc(&desc)
+}
+
+#[test]
+fn rehydration_builds_the_source_geometry_and_leaves_too_small_a_destination_empty() {
+    let arena = Arena::new();
+    let mesh = grid(40, 0.0);
+    let geometry = arena.alloc(&geometry_desc(&arena, &mesh, None));
+    let expected = build_blas(
+        &read_geometries(
+            &arena,
+            &read_inputs(&arena, arena.alloc(&inputs(1, 0, 1, 0, geometry))).unwrap(),
+        )
+        .unwrap(),
+        0,
+        &mut Cpu,
+    )
+    .unwrap();
+    let nodes = (expected.len() / 64) as u32 + 4;
+    let destination = arena.zeroed(64 * (nodes as usize + 1));
+    let desc = rehydrate_desc(&arena, destination, geometry, nodes);
+    assert!(rehydrate_batched(&arena, 1, desc).is_empty());
+    assert_eq!(arena.read(destination, expected.len()).unwrap(), expected);
+
+    let small = arena.zeroed(256);
+    let desc = rehydrate_desc(&arena, small, geometry, 1);
+    assert!(matches!(
+        rehydrate_batched(&arena, 1, desc)[..],
+        [Failure::Unsupported(_)]
+    ));
+    let empty = build_blas(&[], 0, &mut Cpu).unwrap();
+    assert_eq!(arena.read(small, empty.len()).unwrap(), empty);
 }

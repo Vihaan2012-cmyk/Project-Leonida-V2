@@ -14,8 +14,9 @@
 //! - `CopyRaytracingAccelerationStructure(list, dest, source, mode)`: clone and compact copy the structure's
 //!   bytes, whose size is in its header.
 //! - `Set64BitMortonCodes(bool)`: remembered; builds always use 30-bit keys, which changes tree quality only.
-//! - `RehydrateRaytracingAccelerationStructureBatched2X`: unmeasured past the packing of bvh.md section 4a;
-//!   noted and answered `E_NOTIMPL`.
+//! - `RehydrateRaytracingAccelerationStructureBatched2X(list, count, descs, sources)`: each 0x30-byte
+//!   `D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC` names a dehydrated offline BLAS as its source and the
+//!   geometry it was baked from as its inputs; the geometry is built into the destination (`rehydrate_one`).
 //!
 //! Commands run when they are recorded, not when the list executes: nothing here sees a command list.
 
@@ -31,7 +32,6 @@ use bvh_build::{
 use crate::Shim;
 use crate::trace::note;
 
-const E_NOTIMPL: i32 = 0x8000_4001_u32 as i32;
 const E_INVALIDARG: i32 = 0x8007_0057_u32 as i32;
 
 const BATCH_STRIDE: u64 = 0x50;
@@ -410,6 +410,43 @@ fn build_into(memory: &dyn Memory, desc: u64, destination: u64, inputs: &Inputs)
     postbuild(memory, post_count, post_array, result.len() as u64)
 }
 
+/// One `RehydrateRaytracingAccelerationStructureBatched2X` desc. The title fills a
+/// `D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC` per structure (rva 0xea6c60): the destination, bottom-level
+/// inputs naming the structure's source geometry, and as its source the dehydrated stream's header (the offline
+/// BLAS of a `*_bvh4.rpf` pack, bvh.md section 3.1). The packed boxes of the stream are not decoded: the geometry is
+/// built into a structure of this layer's own, which its traversal reads like any other. It is written when it fits
+/// the destination, which the title sized from the stream (`64 * (totalSizeIn64BNodes + 1)` bytes); otherwise, and
+/// when the geometry cannot be built, an empty structure is left there, which rays miss.
+fn rehydrate_one(memory: &dyn Memory, desc: u64) -> Outcome<()> {
+    let destination = u64_at(memory, desc, "a rehydrate desc")?;
+    let inputs = read_inputs(memory, desc + 8)?;
+    let source = u64_at(memory, desc + 0x20, "a rehydrate desc")?;
+    let head = bytes(memory, source, 64, "the dehydrated structure")?;
+    let capacity = 64 * (u64::from(words(&head)[1]) + 1);
+    let built = read_geometries(memory, &inputs)
+        .and_then(|geometry| Ok(build_blas(&geometry, inputs.flags, &mut Cpu)?));
+    let (structure, outcome) = match built {
+        Ok(structure) if structure.len() as u64 <= capacity => (structure, Ok(())),
+        Ok(_) => (
+            build_blas(&[], inputs.flags, &mut Cpu)?,
+            Err(Failure::Unsupported(
+                "a rehydrated structure larger than the dehydrated one (it is left empty)",
+            )),
+        ),
+        Err(failure) => (build_blas(&[], inputs.flags, &mut Cpu)?, Err(failure)),
+    };
+    if !memory.write(destination, &structure) {
+        return Err(Failure::Unwritable("the rehydrated structure"));
+    }
+    outcome
+}
+
+pub fn rehydrate_batched(memory: &dyn Memory, count: u32, descs: u64) -> Vec<Failure> {
+    (0..u64::from(count))
+        .filter_map(|i| rehydrate_one(memory, descs + 0x30 * i).err())
+        .collect()
+}
+
 pub fn build_batched(memory: &dyn Memory, count: u32, descs: u64) -> Vec<Failure> {
     (0..u64::from(count))
         .filter_map(|i| build_one(memory, descs + BATCH_STRIDE * i).err())
@@ -486,8 +523,8 @@ mod host {
     };
 
     use super::{
-        BATCH_STRIDE, E_INVALIDARG, E_NOTIMPL, Memory, build_batched, copy, note_once, prebuild,
-        report, stream_note, with_state,
+        BATCH_STRIDE, E_INVALIDARG, Memory, build_batched, copy, note_once, prebuild,
+        rehydrate_batched, report, stream_note, with_state,
     };
     use crate::Shim;
     use std::collections::HashMap;
@@ -623,11 +660,16 @@ mod host {
         if count == 0 {
             return 0;
         }
-        note_once(
-            "XboxBvhBuilder::RehydrateRaytracingAccelerationStructureBatched2X: rehydrating dehydrated packs needs the leaf geometry and the packing of bvh.md section 4a, which is not implemented"
-                .into(),
-        );
-        if descs == 0 { E_INVALIDARG } else { E_NOTIMPL }
+        if descs == 0 {
+            return E_INVALIDARG;
+        }
+        for failure in rehydrate_batched(&Process, count, descs) {
+            report(
+                "RehydrateRaytracingAccelerationStructureBatched2X",
+                &failure,
+            );
+        }
+        0
     }
 
     pub fn shims() -> Vec<Shim> {

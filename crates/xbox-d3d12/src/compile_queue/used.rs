@@ -20,6 +20,18 @@ impl UsedLog {
     /// The keys earlier sessions used, and the file this one appends to. Without a readable file it starts empty;
     /// without a writable one it records nothing.
     pub fn open(path: &Path) -> UsedLog {
+        let log = UsedLog::read(path);
+        if prebuild() {
+            log
+        } else {
+            UsedLog {
+                earlier: HashSet::new(),
+                ..log
+            }
+        }
+    }
+
+    fn read(path: &Path) -> UsedLog {
         let earlier: HashSet<PsoKey> = std::fs::read(path)
             .map(|bytes| {
                 bytes
@@ -56,6 +68,13 @@ impl UsedLog {
     }
 }
 
+/// `LEONIDA_PIPELINE_PREBUILD=1` builds what earlier sessions drew with at start. Off by default: built, a
+/// translated pipeline keeps tens of megabytes of driver memory, and building the 974 of one session at start took
+/// a boot past 26 GB within a minute.
+fn prebuild() -> bool {
+    std::env::var("LEONIDA_PIPELINE_PREBUILD").is_ok_and(|v| v == "1")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -77,7 +96,7 @@ mod tests {
         assert_eq!(bytes.len(), 64);
         bytes.extend_from_slice(&[9; 5]);
         std::fs::write(&path, &bytes).unwrap();
-        let second = UsedLog::open(&path);
+        let second = UsedLog::read(&path);
         assert!(second.used_before(&[1; 32]) && second.used_before(&[2; 32]));
         assert!(!second.used_before(&[3; 32]));
         assert_eq!(second.earlier_count(), 2);
