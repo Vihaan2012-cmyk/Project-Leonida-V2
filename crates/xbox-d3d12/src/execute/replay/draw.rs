@@ -362,6 +362,31 @@ impl Replayer<'_> {
     }
 }
 
+/// The first draws and dispatches whose pipeline reads a root view the list never set: its address is 0, and a
+/// shader that reads through it faults.
+fn note_unset_views(pipeline: &Pipeline, args: &RootArguments) {
+    static NOTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    for (index, parameter) in pipeline.root.parameters.iter().enumerate() {
+        let view = !matches!(
+            parameter.kind,
+            root::ParameterKind::Table(_) | root::ParameterKind::Constants { .. }
+        );
+        if view
+            && args.get(index as u32) == Some(&root::RootArgument::Unset)
+            && NOTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32
+        {
+            let key: String = pipeline.key[..4]
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            crate::com::note(format!(
+                "pipeline {key} runs with root view parameter {index} never set ({:?})",
+                parameter.kind
+            ));
+        }
+    }
+}
+
 /// Packs the root arguments for the pipeline's stages into the push block: the user data, the heap base and the
 /// code base. A spilling signature has its array stored first.
 fn rebuild_block(
@@ -395,6 +420,7 @@ fn rebuild_block(
         user.sgprs[1] = (va >> 32) as u32 & 0xFF;
     }
     crate::assembly::draw_trace::user_data(&pipeline.key, &user.sgprs);
+    note_unset_views(pipeline, &bound.args);
     let words: [u32; PUSH_WORDS] = pipeline.push_words(&user, heap_base);
     bound.block = words;
     bound.block_valid = true;

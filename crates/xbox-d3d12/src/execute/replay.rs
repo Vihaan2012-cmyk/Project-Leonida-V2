@@ -418,7 +418,8 @@ impl<'a> Replayer<'a> {
             Command::SetRootSignature { bind, root } => {
                 let bound = self.bound(*bind);
                 if !bound.root.as_ref().is_some_and(|r| Arc::ptr_eq(r, root)) {
-                    bound.args = RootArguments::new(root);
+                    let old = std::mem::replace(&mut bound.args, RootArguments::new(root));
+                    bound.args.carry_from(&old);
                     bound.root = Some(root.clone());
                     bound.block_valid = false;
                 }

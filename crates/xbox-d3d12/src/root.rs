@@ -753,6 +753,23 @@ impl RootArguments {
         self.args.get(param as usize).map(|(_, a)| a)
     }
 
+    /// Takes every argument of `old` whose parameter has the same kind here (and as many constants): the console's
+    /// root arguments are the user registers it last wrote, which a new root signature does not clear, and the
+    /// title sets a signature again without setting every argument again. The others stay as `new` left them.
+    pub fn carry_from(&mut self, old: &RootArguments) {
+        for ((kind, slot), (old_kind, old_arg)) in self.args.iter_mut().zip(&old.args) {
+            let fits = match (&*slot, old_arg) {
+                (RootArgument::Constants(new), RootArgument::Constants(was)) => {
+                    new.len() == was.len()
+                }
+                _ => kind == old_kind,
+            };
+            if fits && *old_arg != RootArgument::Unset {
+                *slot = old_arg.clone();
+            }
+        }
+    }
+
     fn slot(&mut self, param: u32, kind: ArgKind) -> Result<&mut RootArgument, RootError> {
         match self.args.get_mut(param as usize) {
             None => Err(RootError::NoSuchParameter { param }),
@@ -1077,6 +1094,28 @@ mod tests {
         let mut small = big;
         small.parameters.truncate(3);
         assert_eq!(small.layout(UserStage::Compute).unwrap().end, 8);
+    }
+
+    #[test]
+    fn arguments_carry_over_to_a_signature_with_parameters_of_their_kind() {
+        let sig = |parameters| RootSignature {
+            version: RootVersion::V1_1,
+            parameters,
+            static_samplers: vec![],
+            flags: 0,
+        };
+        let first = sig(vec![table(vec![]), cbv(0), constants(2)]);
+        let mut old = RootArguments::new(&first);
+        old.set_table(0, 0x40).unwrap();
+        old.set_view(1, 0x7900_0000_1000).unwrap();
+        old.set_constants(2, 0, &[5, 6]).unwrap();
+        let second = sig(vec![table(vec![]), constants(1), constants(2), cbv(1)]);
+        let mut new = RootArguments::new(&second);
+        new.carry_from(&old);
+        assert_eq!(new.get(0), Some(&RootArgument::Table(0x40)));
+        assert_eq!(new.get(1), Some(&RootArgument::Constants(vec![0])));
+        assert_eq!(new.get(2), Some(&RootArgument::Constants(vec![5, 6])));
+        assert_eq!(new.get(3), Some(&RootArgument::Unset));
     }
 
     #[test]
