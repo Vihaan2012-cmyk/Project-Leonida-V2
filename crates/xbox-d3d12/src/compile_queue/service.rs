@@ -227,6 +227,19 @@ impl<B: PipelineBuilder> Shared<B> {
             .get(key)
             .cloned()
             .ok_or_else(|| BuildError::from("no description for the pipeline"))?;
+        let code = match &wanted {
+            Wanted::Loaded(pso) => pso.bytecode_len(),
+            Wanted::Seen(entry) => entry.bytecode_len(),
+        };
+        let name: String = key[..8].iter().map(|b| format!("{b:02x}")).collect();
+        wait_for_commit(&name);
+        if u64::from(code) >= BIG_CODE {
+            crate::com::note(format!(
+                "pipeline {name}: building from {} KiB of console code, {} MiB of the process private",
+                code >> 10,
+                private_bytes() >> 20
+            ));
+        }
         let (started, before) = (Instant::now(), private_bytes());
         let built = self.build_from(&env, wanted);
         let (took, grew) = (started.elapsed(), private_bytes().saturating_sub(before));
@@ -660,6 +673,51 @@ const COUNT_EVERY: Duration = Duration::from_secs(30);
 const SLOW_BUILD: Duration = Duration::from_secs(2);
 /// A build while the process grew this much is noted too: the driver's compiler keeps its working memory.
 const HEAVY_BUILD: u64 = 512 << 20;
+
+/// Console code this large is noted before its pipeline is built: translating and compiling one took the process
+/// up by gigabytes for a few seconds, and on a machine near its commit limit that ended the process.
+const BIG_CODE: u64 = 256 << 10;
+
+/// A build waits while the system has less commit than this left, up to `COMMIT_WAIT`: a draw then waits or is
+/// skipped instead of the process running out of memory.
+const COMMIT_FLOOR: u64 = 8 << 30;
+const COMMIT_WAIT: Duration = Duration::from_secs(30);
+
+fn wait_for_commit(name: &str) {
+    let started = Instant::now();
+    let mut noted = false;
+    while commit_left() < COMMIT_FLOOR && started.elapsed() < COMMIT_WAIT {
+        if !noted {
+            crate::com::note(format!(
+                "pipeline {name} waits to build: {} MiB of the system's commit left",
+                commit_left() >> 20
+            ));
+            noted = true;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// What is left of the system's commit limit (RAM and page file).
+#[cfg(windows)]
+fn commit_left() -> u64 {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: a zeroed structure with its length set, which the call fills.
+    unsafe {
+        let mut status: MEMORYSTATUSEX = std::mem::zeroed();
+        status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        if GlobalMemoryStatusEx(&mut status) == 0 {
+            u64::MAX
+        } else {
+            status.ullAvailPageFile
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn commit_left() -> u64 {
+    u64::MAX
+}
 
 /// The process's private (committed) bytes.
 #[cfg(windows)]
