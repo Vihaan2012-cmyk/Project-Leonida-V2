@@ -41,6 +41,49 @@ struct Marker {
 
 static MARKER: OnceLock<Marker> = OnceLock::new();
 
+/// What each target view made shows: its resource, for the report on a lost device.
+static VIEWS: Mutex<Option<std::collections::HashMap<u64, String>>> = Mutex::new(None);
+
+/// Remembers what `view` shows, when checkpoints are on.
+pub fn describe_view(view: vk::ImageView, what: impl FnOnce() -> String) {
+    if !enabled() {
+        return;
+    }
+    use ash::vk::Handle;
+    let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let now = what();
+    let map = views.get_or_insert_with(Default::default);
+    match map.get_mut(&view.as_raw()) {
+        Some(was) if !was.starts_with(&now) => *was = format!("{now}; earlier {was}"),
+        Some(_) => {}
+        None => {
+            map.insert(view.as_raw(), now);
+        }
+    }
+}
+
+/// A label naming target views by what they show.
+pub fn target_label(kind: &str, views: &[(&str, vk::ImageView, vk::Format, [u32; 2])]) -> String {
+    use ash::vk::Handle;
+    let known = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let parts: Vec<String> = views
+        .iter()
+        .map(|(role, view, format, extent)| {
+            let what = known
+                .as_ref()
+                .and_then(|m| m.get(&view.as_raw()))
+                .map_or("unknown resource", String::as_str);
+            format!(
+                "{role} {:#x} {format:?} {}x{} ({what})",
+                view.as_raw(),
+                extent[0],
+                extent[1]
+            )
+        })
+        .collect();
+    format!("{kind}: {}", parts.join(", "))
+}
+
 /// Makes the host-visible words the GPU writes command indices into, for a device made with
 /// `VK_AMD_buffer_marker`. They live as long as the process.
 pub fn install_marker(instance: &ash::Instance, physical: vk::PhysicalDevice, device: &ash::Device) {

@@ -373,6 +373,31 @@ impl<'a> Replayer<'a> {
                 format!("draw {}", key(&self.graphics))
             }
             Command::Dispatch(_) => format!("dispatch {}", key(&self.compute)),
+            Command::ClearDepthStencil { view, .. } | Command::ClearRenderTarget { view, .. } => {
+                let kind = if matches!(command, Command::ClearDepthStencil { .. }) {
+                    "ClearDepthStencil"
+                } else {
+                    "ClearRenderTarget"
+                };
+                let mut views = vec![("cleared", view.view, view.format, view.extent)];
+                for c in &self.colors {
+                    views.push(("bound color", c.view, c.format, c.extent));
+                }
+                if let Some(d) = &self.depth {
+                    views.push(("bound depth", d.view, d.format, d.extent));
+                }
+                super::checkpoints::target_label(kind, &views)
+            }
+            Command::SetRenderTargets { colors, depth } => {
+                let mut views: Vec<_> = colors
+                    .iter()
+                    .map(|c| ("color", c.view, c.format, c.extent))
+                    .collect();
+                if let Some(d) = depth {
+                    views.push(("depth", d.view, d.format, d.extent));
+                }
+                super::checkpoints::target_label("SetRenderTargets", &views)
+            }
             Command::ExecuteIndirect { kind, .. } => format!(
                 "indirect {kind:?} {} {}",
                 key(&self.graphics),

@@ -162,6 +162,19 @@ impl Context<'_> {
             .views
             .get(gpu.image, &info, aspect, identity(), gpu.usage & attachment)
             .ok()?;
+        crate::execute::checkpoints::describe_view(view, || {
+            format!(
+                "resource {} {:?} {}x{}x{} at {:#x}, image {:#x}, {} MiB",
+                resource.id,
+                resource.origin,
+                resource.desc.width,
+                resource.desc.height,
+                resource.desc.depth_or_array_size,
+                resource.address,
+                ash::vk::Handle::as_raw(gpu.image),
+                resource.size >> 20
+            )
+        });
         Some(TargetView {
             view,
             format: info.format,
