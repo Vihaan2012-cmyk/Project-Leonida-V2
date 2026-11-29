@@ -38,6 +38,10 @@ impl PipelineBuilder for DeviceBuilder {
         })
     }
 
+    fn tiered(&self) -> bool {
+        self.0.tiered()
+    }
+
     fn graphics_tier(
         &self,
         desc: &GraphicsPsoDesc,

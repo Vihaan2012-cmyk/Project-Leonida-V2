@@ -27,6 +27,10 @@ pub trait PipelineBuilder: Send + Sync + 'static {
 
     fn graphics(&self, desc: &GraphicsPsoDesc) -> Result<Self::Built, PipelineError>;
     fn compute(&self, desc: &ComputePsoDesc) -> Result<Self::Built, PipelineError>;
+    /// Whether the builder honours [`Tier`]: only then is a pipeline built quick and optimized later.
+    fn tiered(&self) -> bool {
+        false
+    }
     /// As [`graphics`](Self::graphics) at `tier`; a builder without tiers builds as it always does.
     fn graphics_tier(
         &self,
@@ -63,6 +67,10 @@ impl PipelineBuilder for PipelineEnv {
 
     fn compute(&self, desc: &ComputePsoDesc) -> Result<Arc<Pipeline>, PipelineError> {
         self.create_compute(desc)
+    }
+
+    fn tiered(&self) -> bool {
+        true
     }
 
     fn graphics_tier(
@@ -364,20 +372,17 @@ impl<B: PipelineBuilder> Shared<B> {
 
     fn build_from(&self, key: &PsoKey, env: &B, wanted: Wanted) -> Result<B::Built, BuildError> {
         let pso = self.load(&wanted)?;
-        let tier = if self.tiers {
-            Tier::Cached
-        } else {
-            Tier::configured()
-        };
-        match Self::build_tier(env, &pso, tier) {
-            Err(e) if e.compile_required() => {
-                let quick = Self::build_tier(env, &pso, Tier::Quick)
-                    .map_err(|e| BuildError(e.to_string()))?;
-                self.upgrades.push(*key, wanted);
-                Ok(quick)
-            }
-            built => built.map_err(|e| BuildError(e.to_string())),
+        // Every pipeline is built quick first, even one the driver's caches hold optimized: NVIDIA's driver
+        // compiled the whole optimized pipeline for a cache-only build (`Tier::Cached`), 20 s and 5 GB for a large
+        // compute program, where a quick build takes a fraction of a second. The optimizing thread finds cached
+        // pipelines in a moment.
+        if self.tiers && env.tiered() {
+            let quick =
+                Self::build_tier(env, &pso, Tier::Quick).map_err(|e| BuildError(e.to_string()))?;
+            self.upgrades.push(*key, wanted);
+            return Ok(quick);
         }
+        Self::build_tier(env, &pso, Tier::configured()).map_err(|e| BuildError(e.to_string()))
     }
 }
 
