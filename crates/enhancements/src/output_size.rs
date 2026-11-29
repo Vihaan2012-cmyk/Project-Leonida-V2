@@ -12,7 +12,10 @@
 //!   and `+0x658`. The patch jumps from there to a cave that makes the same store, writes the three settings, and
 //!   comes back;
 //! - the UI memory pool is sized by `mov ecx, 0x4000000` at `0x247ad4a` (Series X), with Series S's `0x5200000`
-//!   picked by `cmovne` on the console check; a UI laid out at 4K takes Series S's.
+//!   picked by `cmovne` on the console check. Taking Series S's there alone failed the title's allocator check a few
+//!   seconds in (the stack through `0x247aeb6`), so by default only the output size is set and the UI keeps Series
+//!   X's layout, larger on the smaller output; `LEONIDA_OUTPUT_UI=series-s` asks for the three settings and the
+//!   pool.
 //!
 //! The settings' places follow the notes of a GPL-3.0 project for this build (VIctory-NVIDIA,
 //! `apps/victory/src/native_1440p.rs`); the instructions and bytes here were read from the executable.
@@ -60,12 +63,25 @@ fn store(offset: u32, value: u32) -> Vec<u8> {
     code
 }
 
-/// The cave at `cave`: the copy's own store, the three settings, `vzeroupper`, and the jump back to `back`.
-fn routine(cave: u32, back: u32, (width, height): (u32, u32)) -> Result<Vec<u8>, PatchError> {
+/// Whether `LEONIDA_OUTPUT_UI=series-s` asks for Series S's UI settings and pool as well.
+pub fn series_s_ui() -> bool {
+    std::env::var("LEONIDA_OUTPUT_UI").is_ok_and(|v| v.eq_ignore_ascii_case("series-s"))
+}
+
+/// The cave at `cave`: the copy's own store, the output size (and Series S's UI settings when `ui`), `vzeroupper`,
+/// and the jump back to `back`.
+fn routine(
+    cave: u32,
+    back: u32,
+    (width, height): (u32, u32),
+    ui: bool,
+) -> Result<Vec<u8>, PatchError> {
     let mut code = COPY_BYTES[..8].to_vec();
-    code.extend_from_slice(&[0xc6, 0x86, 0x38, 0x06, 0x00, 0x00, 0x01]);
-    code.extend(store(0x63c, 3840));
-    code.extend(store(0x640, 2160));
+    if ui {
+        code.extend_from_slice(&[0xc6, 0x86, 0x38, 0x06, 0x00, 0x00, 0x01]);
+        code.extend(store(0x63c, 3840));
+        code.extend(store(0x640, 2160));
+    }
     code.extend(store(0x654, width));
     code.extend(store(0x658, height));
     code.extend_from_slice(&COPY_BYTES[8..]);
@@ -86,8 +102,9 @@ fn expect(finder: &Finder, rva: u32, bytes: &[u8]) -> Result<(), PatchError> {
     }
 }
 
-/// The patches for an output of `size`: the cave, the hook into it, and the UI pool. Refused on another build.
-pub fn patches(finder: &Finder, size: (u32, u32)) -> Result<Vec<Patch>, PatchError> {
+/// The patches for an output of `size`: the cave and the hook into it, and with `ui` the UI pool. Refused on
+/// another build.
+pub fn patches(finder: &Finder, size: (u32, u32), ui: bool) -> Result<Vec<Patch>, PatchError> {
     expect(finder, COPY_STORE, &COPY_BYTES)?;
     expect(finder, UI_POOL, &UI_POOL_BYTES)?;
     let (code_start, code_end) = slack(finder, true)?;
@@ -98,7 +115,7 @@ pub fn patches(finder: &Finder, size: (u32, u32)) -> Result<Vec<Patch>, PatchErr
             new: CAVE_LEN as usize,
         });
     }
-    let code = routine(cave, COPY_STORE + COPY_BYTES.len() as u32, size)?;
+    let code = routine(cave, COPY_STORE + COPY_BYTES.len() as u32, size, ui)?;
     if code.len() > CAVE_LEN as usize {
         return Err(PatchError::TooLong {
             old: CAVE_LEN as usize,
@@ -107,13 +124,21 @@ pub fn patches(finder: &Finder, size: (u32, u32)) -> Result<Vec<Patch>, PatchErr
     }
     let mut jump = vec![0xe9];
     jump.extend_from_slice(&rel32(COPY_STORE + 5, cave)?);
-    let mut pool = vec![0xb9];
-    pool.extend_from_slice(&UI_POOL_SERIES_S.to_le_bytes());
-    Ok(vec![
+    let mut built = vec![
         slack_patch(finder, "output size routine", cave, code)?,
         finder.patch_instructions("output size hook", COPY_STORE, COPY_BYTES.len(), &jump)?,
-        finder.patch_instructions("UI pool for a 4K UI", UI_POOL, UI_POOL_BYTES.len(), &pool)?,
-    ])
+    ];
+    if ui {
+        let mut pool = vec![0xb9];
+        pool.extend_from_slice(&UI_POOL_SERIES_S.to_le_bytes());
+        built.push(finder.patch_instructions(
+            "UI pool for a 4K UI",
+            UI_POOL,
+            UI_POOL_BYTES.len(),
+            &pool,
+        )?);
+    }
+    Ok(built)
 }
 
 #[cfg(test)]
@@ -130,7 +155,7 @@ mod tests {
 
     #[test]
     fn the_routine_stores_the_settings_and_jumps_back() {
-        let code = routine(0x1000, 0x2000, (2560, 1440)).unwrap();
+        let code = routine(0x1000, 0x2000, (2560, 1440), true).unwrap();
         assert_eq!(&code[..8], &COPY_BYTES[..8]);
         assert!(code.windows(4).any(|w| w == 2560u32.to_le_bytes()));
         assert!(code.windows(4).any(|w| w == 1440u32.to_le_bytes()));

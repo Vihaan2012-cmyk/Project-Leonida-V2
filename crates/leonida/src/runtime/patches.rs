@@ -147,7 +147,12 @@ pub fn select_all(
             .map_err(|e| e.to_string())
             .and_then(|image| {
                 let finder = Finder::new(&image);
-                enhancements::output_size::patches(&finder, size).map_err(|e| e.to_string())
+                enhancements::output_size::patches(
+                    &finder,
+                    size,
+                    enhancements::output_size::series_s_ui(),
+                )
+                .map_err(|e| e.to_string())
             });
         match built {
             Ok(mut built) => {

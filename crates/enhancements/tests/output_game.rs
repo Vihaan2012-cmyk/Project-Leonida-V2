@@ -23,7 +23,13 @@ fn the_output_size_patch_finds_its_sites_beside_the_mouse_cave() {
     };
     let image = Image::parse(&bytes).unwrap();
     let finder = Finder::new(&image);
-    let built = output_size::patches(&finder, (2560, 1440)).unwrap();
+    let built = output_size::patches(&finder, (2560, 1440), true).unwrap();
+    assert_eq!(
+        output_size::patches(&finder, (2560, 1440), false)
+            .unwrap()
+            .len(),
+        2
+    );
     let [cave, hook, pool] = built.as_slice() else {
         panic!("three patches");
     };
