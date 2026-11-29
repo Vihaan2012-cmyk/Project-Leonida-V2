@@ -295,8 +295,12 @@ fn convert_into(
                 }
             }
             C::Dispatch { x, y, z, .. } => {
-                if !skipped_dispatch(state, r) && pipeline_ready(state, out, true, r) {
-                    out.commands.push(Command::Dispatch([*x, *y, *z]));
+                if !skipped_dispatch(state, r) {
+                    if pipeline_ready(state, out, true, r) {
+                        out.commands.push(Command::Dispatch([*x, *y, *z]));
+                    } else {
+                        compute_dropped();
+                    }
                 }
             }
             C::DispatchMesh { x, y, z } => {
@@ -601,6 +605,13 @@ fn convert_into(
                     continue;
                 }
                 if !pipeline_ready(state, out, compute, r) {
+                    if compute {
+                        compute_dropped();
+                    }
+                    continue;
+                }
+                if kind == IndirectKind::DispatchMesh && compute_dropped_lately() {
+                    r.note("mesh ExecuteIndirects are dropped while compute work they may read from is");
                     continue;
                 }
                 if kind == IndirectKind::DispatchMesh {
@@ -743,6 +754,31 @@ fn set_pipeline(state: &mut State, pending: Arc<dyn PendingPipeline>) {
 /// Gets the pipeline of the draw or dispatch about to be recorded, by the draw policy, and emits `SetPipeline` for
 /// it the first time. False when the draw is dropped because the pipeline is not built or failed to build. With no
 /// pipeline set in the list the draw goes through, as the title recorded it.
+/// When a dispatch was last dropped for want of its pipeline, in milliseconds since the first: a mesh
+/// ExecuteIndirect's records and the data its shaders read are written by compute passes like it, and launched from
+/// the stale or partly written buffers those leave, mesh shaders read and loop past what is there and the device is
+/// lost.
+static COMPUTE_DROPPED_AT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(u64::MAX);
+const COMPUTE_DROP_WINDOW_MS: u64 = 3000;
+
+fn millis() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
+}
+
+fn compute_dropped() {
+    COMPUTE_DROPPED_AT.store(millis(), std::sync::atomic::Ordering::Relaxed);
+}
+
+fn compute_dropped_lately() -> bool {
+    let at = COMPUTE_DROPPED_AT.load(std::sync::atomic::Ordering::Relaxed);
+    at != u64::MAX && millis().saturating_sub(at) < COMPUTE_DROP_WINDOW_MS
+}
+
 fn pipeline_ready(state: &mut State, out: &mut Converted, compute: bool, r: &dyn Resolver) -> bool {
     let slot = if compute {
         &mut state.compute_pipeline

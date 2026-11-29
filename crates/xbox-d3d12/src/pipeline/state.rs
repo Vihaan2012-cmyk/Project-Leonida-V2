@@ -268,7 +268,7 @@ pub fn is_strip(topology: vk::PrimitiveTopology) -> bool {
 }
 
 /// The Vulkan format of a `DXGI_FORMAT`, for the formats render targets, depth buffers and vertex attributes use.
-/// Typeless formats take their unsigned-normalized or float reading.
+/// Typeless formats take their unsigned-normalized or float reading; the rest come from the texture format table.
 pub fn dxgi_to_vk(format: u32) -> Option<vk::Format> {
     use vk::Format as F;
     Some(match format {
@@ -334,7 +334,7 @@ pub fn dxgi_to_vk(format: u32) -> Option<vk::Format> {
         67 => F::E5B9G9R9_UFLOAT_PACK32,
         87..=88 | 90 => F::B8G8R8A8_UNORM,
         91 => F::B8G8R8A8_SRGB,
-        _ => return None,
+        _ => return crate::descriptor::format::format(format).map(|f| f.vulkan),
     })
 }
 
