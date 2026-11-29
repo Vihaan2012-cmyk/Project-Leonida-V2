@@ -290,6 +290,8 @@ pub struct Gpu {
     cache_identity: [u8; 24],
     timestamp_period: f32,
     local_memory: AtomicBool,
+    /// Nanoseconds the last compute pipeline took the driver to build.
+    last_build: std::sync::atomic::AtomicU64,
     pub info: DeviceInfo,
 }
 
@@ -588,6 +590,7 @@ impl Gpu {
                 cache_identity,
                 timestamp_period: properties.limits.timestamp_period,
                 local_memory: AtomicBool::new(false),
+                last_build: std::sync::atomic::AtomicU64::new(0),
                 info,
             })
         }
@@ -705,6 +708,11 @@ impl Gpu {
             subgroup_size,
         };
         self.submit(work, buffers, push, resources, None)
+    }
+
+    /// How long the driver took to build the last compute pipeline.
+    pub fn last_build(&self) -> std::time::Duration {
+        std::time::Duration::from_nanos(self.last_build.load(Ordering::Relaxed))
     }
 
     /// Whether buffers live in host-visible device memory when the GPU has some, so shaders read them at video
@@ -1282,9 +1290,12 @@ impl Gpu {
             let create = vk::ComputePipelineCreateInfo::default()
                 .stage(stage)
                 .layout(scratch.pipeline_layout);
+            let started = std::time::Instant::now();
             scratch.pipeline = device
                 .create_compute_pipelines(self.cache, &[create], None)
                 .map_err(|(_, error)| error)?[0];
+            self.last_build
+                .store(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
         Ok(())
     }

@@ -88,7 +88,43 @@ fn parse() -> Result<Args> {
     Ok(args)
 }
 
+/// `shader-bench compile-time <file.spv>...`: how long the driver takes to build each SPIR-V compute program, with the
+/// bindings it declares; nothing runs (zero groups).
+fn compile_time(files: &[String]) -> Result<()> {
+    let gpu = gpu::Gpu::new()?;
+    for file in files {
+        let bytes = std::fs::read(file).with_context(|| file.clone())?;
+        let spirv: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().expect("4 bytes")))
+            .collect();
+        let mut resources = inputs::resources(&spirv);
+        let push = shader_translate::PUSH_WORDS as usize;
+        let result = gpu.dispatch_resources(
+            &spirv,
+            &mut [],
+            |_| vec![0; push],
+            [0, 0, 0],
+            None,
+            &mut resources,
+        );
+        match result {
+            Ok(()) => println!(
+                "{file}: {} KiB, built in {:.2} s",
+                bytes.len() >> 10,
+                gpu.last_build().as_secs_f64()
+            ),
+            Err(e) => println!("{file}: {e}"),
+        }
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    if raw.first().map(String::as_str) == Some("compile-time") {
+        return compile_time(&raw[1..]);
+    }
     let args = parse()?;
     let Some(game) = args.game.clone() else {
         println!("LEONIDA_GAME_DIR is not set: nothing to do");

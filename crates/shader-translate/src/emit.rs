@@ -303,6 +303,10 @@ struct Emitter {
     varying: Vec<bool>,
     values_hi: Vec<Word>,
     vgpr_hi: BTreeMap<u8, Word>,
+    /// With indexed register access (v_movrels, v_movreld): the lowest base register and, per part, the array
+    /// that holds the registers from it to v255, which the accesses index directly. A switch over every register
+    /// per access made programs the driver took more than a minute to compile.
+    relative: Option<(u8, [Word; 2])>,
     state: Word,
     memory: Word,
     lds_image: Word,
@@ -347,6 +351,19 @@ struct Emitter {
     stage_lds: Option<merged::StageLds>,
     merged: Option<merged::MergedState>,
     active_cache: [Option<(Word, Word)>; 2],
+}
+
+/// The lowest base register of any indexed register access in `function`.
+fn relative_base(function: &Function) -> Option<u8> {
+    function
+        .blocks
+        .iter()
+        .flat_map(|block| &block.stmts)
+        .filter_map(|stmt| match stmt {
+            Stmt::Let(_, Expr::GetRelative(base, _)) | Stmt::SetRelative(base, _, _) => Some(*base),
+            _ => None,
+        })
+        .min()
 }
 
 fn registers(function: &Function) -> (BTreeSet<u8>, BTreeSet<u8>) {
@@ -655,6 +672,11 @@ fn build(function: &Function, entry: Entry<'_>) -> Result<Vec<u32>, EmitError> {
     let main = ok(b.begin_function(void, None, FunctionControl::NONE, function_type))?;
     let entry_label = ok(b.begin_block(None))?;
     let (scalars, vectors) = registers(function);
+    let relative_base = relative_base(function);
+    let vectors: BTreeSet<u8> = match relative_base {
+        Some(base) => vectors.into_iter().filter(|r| *r < base).collect(),
+        None => vectors,
+    };
     let sgpr: BTreeMap<u8, Word> = scalars
         .iter()
         .map(|r| {
@@ -698,6 +720,38 @@ fn build(function: &Function, entry: Entry<'_>) -> Result<Vec<u32>, EmitError> {
         _ => None,
     };
     let emitted = b.variable(t.ptr_function_u32, None, StorageClass::Function, None);
+    let mut vgpr = vgpr;
+    let mut vgpr_hi = vgpr_hi;
+    let relative = match relative_base {
+        Some(base) => {
+            let length = b.constant_bit32(u32_, 256 - u32::from(base));
+            let array = b.type_array(u32_, length);
+            let pointer = b.type_pointer(None, StorageClass::Function, array);
+            let arrays = [
+                b.variable(pointer, None, StorageClass::Function, None),
+                if pair {
+                    b.variable(pointer, None, StorageClass::Function, None)
+                } else {
+                    0
+                },
+            ];
+            for reg in base..=255u8 {
+                let index = b.constant_bit32(u32_, u32::from(reg - base));
+                vgpr.insert(
+                    reg,
+                    ok(b.access_chain(t.ptr_function_u32, None, arrays[0], [index]))?,
+                );
+                if pair {
+                    vgpr_hi.insert(
+                        reg,
+                        ok(b.access_chain(t.ptr_function_u32, None, arrays[1], [index]))?,
+                    );
+                }
+            }
+            Some((base, arrays))
+        }
+        None => None,
+    };
     let local = ok(b.load(u32_, None, lane_input, None, []))?;
     let subgroup = if pixel_mode {
         b.constant_bit32(u32_, 0)
@@ -753,6 +807,7 @@ fn build(function: &Function, entry: Entry<'_>) -> Result<Vec<u32>, EmitError> {
         varying: function.varying(),
         values_hi: vec![0; function.temps as usize],
         vgpr_hi,
+        relative,
         state,
         memory,
         lds_image,
@@ -1992,6 +2047,23 @@ impl Emitter {
         [self.values[tmp as usize], hi]
     }
 
+    /// The element of the indexed register array holding register `at` (v0 to v255), or its first element when
+    /// `at` is out of range, which the caller does not use then.
+    fn relative_element(&mut self, at: Word, inside: Word) -> Result<Word, EmitError> {
+        let u32_ = self.t.u32_;
+        let (base, arrays) = self
+            .relative
+            .expect("an indexed register access has its array");
+        let first = self.u32c(u32::from(base));
+        let offset = ok(self.b.i_sub(u32_, None, at, first))?;
+        let zero = self.u32c(0);
+        let index = ok(self.b.select(u32_, None, inside, offset, zero))?;
+        let array = arrays[usize::from(self.part == 1)];
+        ok(self
+            .b
+            .access_chain(self.t.ptr_function_u32, None, array, [index]))
+    }
+
     pub(super) fn vgpr_var(&self, reg: u8) -> Word {
         if self.part == 1 {
             self.vgpr_hi[&reg]
@@ -2075,28 +2147,18 @@ impl Emitter {
                 self.store(var, value)?;
             }
             Stmt::SetRelative(base, index, value) => {
-                let u32_ = self.t.u32_;
+                let (u32_, bool_) = (self.t.u32_, self.t.bool_);
                 let first = self.u32c(u32::from(*base));
                 let at = ok(self.b.i_add(u32_, None, first, v(self, index)))?;
                 let active = self.active()?;
                 let new = v(self, value);
-                let merge = self.b.id();
-                let labels: Vec<(u8, Word)> = (*base..=255u8).map(|r| (r, self.b.id())).collect();
-                self.selection(merge)?;
-                let targets: Vec<(Operand, Word)> = labels
-                    .iter()
-                    .map(|(r, label)| (Operand::LiteralBit32(u32::from(*r)), *label))
-                    .collect();
-                ok(self.b.switch(at, merge, targets))?;
-                for (reg, label) in labels {
-                    self.begin(label)?;
-                    let var = self.vgpr_var(reg);
-                    let old = self.load(var)?;
-                    let chosen = ok(self.b.select(u32_, None, active, new, old))?;
-                    self.store(var, chosen)?;
-                    ok(self.b.branch(merge))?;
-                }
-                self.begin(merge)?;
+                let limit = self.u32c(256);
+                let inside = ok(self.b.u_less_than(bool_, None, at, limit))?;
+                let write = ok(self.b.logical_and(bool_, None, active, inside))?;
+                let element = self.relative_element(at, inside)?;
+                let old = self.load(element)?;
+                let chosen = ok(self.b.select(u32_, None, write, new, old))?;
+                self.store(element, chosen)?;
             }
             Stmt::WriteLane(reg, lane, value) => {
                 let target = self.masked_shift(v(self, lane), self.lanes - 1)?;
@@ -2329,21 +2391,11 @@ impl Emitter {
                 let at = ok(self.b.i_add(u32_, None, base_value, v(self, index)))?;
                 let limit = self.u32c(256);
                 let inside = ok(self.b.u_less_than(bool_, None, at, limit))?;
-                let zero = self.u32c(0);
-                let at = ok(self.b.select(u32_, None, inside, at, zero))?;
+                let element = self.relative_element(at, inside)?;
+                let indexed = self.load(element)?;
                 let first = self.vgpr_var(0);
-                let mut value = self.load(first)?;
-                for reg in *base..=255u8 {
-                    if reg == 0 {
-                        continue;
-                    }
-                    let candidate = self.vgpr_var(reg);
-                    let candidate = self.load(candidate)?;
-                    let number = self.u32c(u32::from(reg));
-                    let hit = ok(self.b.i_equal(bool_, None, at, number))?;
-                    value = ok(self.b.select(u32_, None, hit, candidate, value))?;
-                }
-                value
+                let zero_register = self.load(first)?;
+                ok(self.b.select(u32_, None, inside, indexed, zero_register))?
             }
             Expr::ReadLane(source, lane) => {
                 let lane = self.masked_shift(v(self, lane), 31)?;

@@ -56,6 +56,12 @@ struct Counts {
     shared: usize,
     translation_failures: BTreeMap<String, (usize, String)>,
     pipeline_failures: BTreeMap<String, (usize, String)>,
+    /// Seconds spent translating and building, summed over the workers.
+    translating: f64,
+    building: f64,
+    /// The slowest translation and build, with the program's name.
+    slowest_translation: (f64, String),
+    slowest_build: (f64, String),
 }
 
 fn note(failures: &mut BTreeMap<String, (usize, String)>, error: String, name: &str) {
@@ -180,7 +186,16 @@ impl Run<'_> {
                 }
                 None => {
                     self.counts.lock().expect("no worker panicked").translated += 1;
+                    let translating = Instant::now();
                     let (record, built, uses) = translate_with_facts(&source, None);
+                    {
+                        let took = translating.elapsed().as_secs_f64();
+                        let mut counts = self.counts.lock().expect("no worker panicked");
+                        counts.translating += took;
+                        if took > counts.slowest_translation.0 {
+                            counts.slowest_translation = (took, shader.name.to_string());
+                        }
+                    }
                     if let Some(uses) = uses {
                         self.code_bases
                             .lock()
@@ -223,11 +238,16 @@ impl Run<'_> {
                     built.spirv().len() / 256,
                     started.elapsed().as_secs_f64(),
                     if shared { ", shared" } else { "" },
-                    &key_hex(&key)[..12]
+                    &key_hex(&key)
                 );
             }
             {
+                let took = started.elapsed().as_secs_f64();
                 let mut counts = self.counts.lock().expect("no worker panicked");
+                counts.building += took;
+                if took > counts.slowest_build.0 {
+                    counts.slowest_build = (took, shader.name.to_string());
+                }
                 counts.pipelines += 1;
                 counts.shared += usize::from(shared);
                 if let Err(error) = &outcome {
@@ -364,6 +384,15 @@ fn run_pass(
     println!(
         "pipelines built: {} ({} identical to an earlier one)",
         counts.pipelines, counts.shared
+    );
+    println!(
+        "translating {:.1} s (slowest {:.1} s, {}), building {:.1} s (slowest {:.1} s, {}), summed over workers",
+        counts.translating,
+        counts.slowest_translation.0,
+        counts.slowest_translation.1,
+        counts.building,
+        counts.slowest_build.0,
+        counts.slowest_build.1
     );
     print_failures("translation failures", &counts.translation_failures);
     print_failures("pipeline failures", &counts.pipeline_failures);
