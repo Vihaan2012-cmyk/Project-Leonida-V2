@@ -142,6 +142,28 @@ pub fn select_all(
                 .push(format!("the mouse camera patch is left out: {reason}")),
         }
     }
+    if let Some(size) = enhancements::output_size::requested() {
+        let built = Image::parse(bytes)
+            .map_err(|e| e.to_string())
+            .and_then(|image| {
+                let finder = Finder::new(&image);
+                enhancements::output_size::patches(&finder, size).map_err(|e| e.to_string())
+            });
+        match built {
+            Ok(mut built) => {
+                if let Some((mine, theirs)) = mouse::overlap(&built, &patches) {
+                    selection.notes.push(format!(
+                        "the output size patch is left out: {mine} overlaps {theirs}"
+                    ));
+                } else {
+                    patches.append(&mut built);
+                }
+            }
+            Err(reason) => selection
+                .notes
+                .push(format!("the output size patch is left out: {reason}")),
+        }
+    }
     selection.patches = patches;
     selection.base = base;
     Ok(selection)

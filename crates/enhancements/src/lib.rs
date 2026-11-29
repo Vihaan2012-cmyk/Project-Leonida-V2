@@ -8,5 +8,6 @@ pub mod diagnostics;
 pub mod frame_timers;
 pub mod framerate;
 pub mod game_limiter;
+pub mod output_size;
 pub mod patch;
 pub mod widescreen;

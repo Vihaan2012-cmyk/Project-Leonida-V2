@@ -143,7 +143,7 @@ pub fn hook_pattern() -> Pattern {
         })
 }
 
-fn rel32(next: u32, target: u32) -> Result<[u8; 4], PatchError> {
+pub(crate) fn rel32(next: u32, target: u32) -> Result<[u8; 4], PatchError> {
     i32::try_from(i64::from(target) - i64::from(next))
         .map(i32::to_le_bytes)
         .map_err(|_| PatchError::Outside { rva: target })
@@ -154,7 +154,7 @@ fn not_found(what: &str) -> PatchError {
 }
 
 /// The zeroed tail of the page after the last executable (or the largest writable) section: start, end.
-fn slack(finder: &Finder, code: bool) -> Result<(u32, u32), PatchError> {
+pub(crate) fn slack(finder: &Finder, code: bool) -> Result<(u32, u32), PatchError> {
     let image = finder.image();
     let section = if code {
         image
@@ -183,7 +183,12 @@ fn slack(finder: &Finder, code: bool) -> Result<(u32, u32), PatchError> {
 }
 
 /// A write into slack: checks that the memory is zero first.
-fn slack_patch(finder: &Finder, name: &str, rva: u32, bytes: Vec<u8>) -> Result<Patch, PatchError> {
+pub(crate) fn slack_patch(
+    finder: &Finder,
+    name: &str,
+    rva: u32,
+    bytes: Vec<u8>,
+) -> Result<Patch, PatchError> {
     let original = vec![0u8; bytes.len()];
     match finder.image().read(rva, bytes.len()) {
         Some(found) if found != original.as_slice() => Err(PatchError::Mismatch {
