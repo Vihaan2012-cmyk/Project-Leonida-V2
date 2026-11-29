@@ -117,6 +117,9 @@ const KEY_END: u64 = 1 << 45;
 /// The first part of the window, under 4 GiB, kept for what must be there (descriptor heaps).
 const LOW_SIZE: u64 = 256 << 20;
 
+/// Host `(address, length)` runs behind each texture, by resource.
+type HostBehind = HashMap<ResourceId, Vec<(u64, u64)>>;
+
 pub struct Resources {
     space: Arc<Mutex<AddressSpace>>,
     low: VaAllocator,
@@ -130,6 +133,10 @@ pub struct Resources {
     next: ResourceId,
     /// Placed textures whose image was made from their memory, by the game address of that memory.
     detiled: Mutex<BTreeSet<(u64, ResourceId)>>,
+    /// The host memory behind each sampled placed texture (`AddressSpace::host_pieces`), as of the binding change
+    /// count it was taken at: asking the address space again for every texture at every submission that wrote
+    /// anything took milliseconds once a game held tens of thousands of textures.
+    host_behind: Mutex<(u64, HostBehind)>,
     images: SharedImages,
 }
 
@@ -158,6 +165,7 @@ impl Resources {
             items: HashMap::new(),
             next: 1,
             detiled: Mutex::new(BTreeSet::new()),
+            host_behind: Mutex::new((u64::MAX, HashMap::new())),
             images: SharedImages::default(),
         }
     }
@@ -830,42 +838,61 @@ impl Resources {
     /// earlier read of it succeeded: a movie's frame texture whose first read came before the title mapped its
     /// memory, or whose range the address space counts as hot, still shows the frames written into it.
     pub fn refresh_written_in(&self, host_written: &[(u64, u64)]) -> usize {
-        let written = self.space().take_cold_writes();
-        let detiled = self.detiled.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut hit: BTreeSet<ResourceId> = detiled
-            .iter()
-            .filter(|(memory, id)| {
-                let size = self.items.get(id).map_or(0, |r| r.size);
-                written
+        let written = merged_ranges(self.space().take_cold_writes());
+        let mut hit = BTreeSet::new();
+        if !written.is_empty() {
+            let detiled = self.detiled.lock().unwrap_or_else(PoisonError::into_inner);
+            hit.extend(
+                detiled
                     .iter()
-                    .any(|&(lo, hi)| *memory < hi && lo < memory + size)
-            })
-            .map(|&(_, id)| id)
-            .collect();
-        drop(detiled);
+                    .filter(|(memory, id)| {
+                        let size = self.items.get(id).map_or(0, |r| r.size);
+                        overlaps(&written, *memory, memory + size)
+                    })
+                    .map(|&(_, id)| id),
+            );
+        }
         if !host_written.is_empty() {
+            let host_written = merged_ranges(host_written.to_vec());
             let sampled = || {
                 self.items.values().filter(|r| {
                     r.origin == Origin::Placed && r.image.is_some() && r.desc.detiles_for_sampling()
                 })
             };
-            let mut from_host = touched(sampled().map(|r| (r.id, r.memory, r.size)), host_written);
+            let mut from_host: BTreeSet<ResourceId> = sampled()
+                .filter(|r| overlaps(&host_written, r.memory, r.memory + r.size))
+                .map(|r| r.id)
+                .collect();
             let space = self.space();
+            let changes = space.binding_changes();
+            let mut behind = self
+                .host_behind
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if behind.0 != changes {
+                *behind = (changes, HashMap::new());
+            }
             for r in sampled() {
-                if !from_host.contains(&r.id)
-                    && space
+                if from_host.contains(&r.id) {
+                    continue;
+                }
+                let pieces = behind.1.entry(r.id).or_insert_with(|| {
+                    space
                         .host_pieces(r.memory, r.size)
-                        .iter()
-                        .any(|&(_, host, len)| {
-                            host_written
-                                .iter()
-                                .any(|&(lo, hi)| host < hi && lo < host + len)
-                        })
+                        .into_iter()
+                        .map(|(_, host, len)| (host, len))
+                        .collect()
+                });
+                if pieces
+                    .iter()
+                    .any(|&(host, len)| overlaps(&host_written, host, host + len))
                 {
                     from_host.insert(r.id);
                 }
             }
+            drop(behind);
             drop(space);
+            let host_written = &host_written[..];
             self.note_host_refresh(host_written, &from_host);
             hit.extend(from_host);
         }
@@ -1094,19 +1121,23 @@ fn note_separate_alias(va: u64, old: &ResourceDesc, new: &ResourceDesc) {
     }
 }
 
-/// The ids of the `(id, memory, size)` candidates whose memory overlaps any of the `(low, high)` ranges.
-fn touched(
-    candidates: impl Iterator<Item = (ResourceId, u64, u64)>,
-    ranges: &[(u64, u64)],
-) -> BTreeSet<ResourceId> {
-    candidates
-        .filter(|&(_, memory, size)| {
-            ranges
-                .iter()
-                .any(|&(lo, hi)| memory < hi && lo < memory + size)
-        })
-        .map(|(id, _, _)| id)
-        .collect()
+/// `ranges` sorted with overlapping and touching ones joined.
+fn merged_ranges(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    ranges.sort_unstable();
+    ranges.dedup_by(|next, kept| {
+        let joins = next.0 <= kept.1;
+        if joins {
+            kept.1 = kept.1.max(next.1);
+        }
+        joins
+    });
+    ranges
+}
+
+/// Whether `lo..hi` overlaps any of `sorted` (from `merged_ranges`).
+fn overlaps(sorted: &[(u64, u64)], lo: u64, hi: u64) -> bool {
+    let at = sorted.partition_point(|&(_, end)| end <= lo);
+    sorted.get(at).is_some_and(|&(start, _)| start < hi)
 }
 
 /// `LEONIDA_UPLOAD_WHOLE=1`: upload-heap buffers are copied to the GPU whole before every submission instead of
@@ -1117,25 +1148,17 @@ fn upload_copied_whole() -> bool {
 }
 
 #[cfg(test)]
-mod touched_tests {
-    use super::touched;
+mod overlap_tests {
+    use super::{merged_ranges, overlaps};
 
     #[test]
-    fn a_range_touches_the_textures_it_overlaps_and_no_others() {
-        let candidates = [
-            (1, 0x1000, 0x1000),
-            (2, 0x2000, 0x1000),
-            (3, 0x8000, 0x1000),
-        ];
-        let ids = |ranges: &[(u64, u64)]| {
-            touched(candidates.iter().copied(), ranges)
-                .into_iter()
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(ids(&[(0x1800, 0x1801)]), [1]);
-        assert_eq!(ids(&[(0x1fff, 0x2001)]), [1, 2]);
-        assert_eq!(ids(&[(0x3000, 0x8000)]), Vec::<u32>::new());
-        assert_eq!(ids(&[(0x0, 0x1000), (0x8fff, 0x9000)]), [3]);
-        assert!(ids(&[]).is_empty());
+    fn a_range_overlaps_the_merged_ranges_it_touches_and_no_others() {
+        let ranges = merged_ranges(vec![(0x8000, 0x9000), (0x1000, 0x2000), (0x1800, 0x3000)]);
+        assert_eq!(ranges, [(0x1000, 0x3000), (0x8000, 0x9000)]);
+        assert!(overlaps(&ranges, 0x2fff, 0x3001));
+        assert!(!overlaps(&ranges, 0x3000, 0x8000));
+        assert!(overlaps(&ranges, 0x0, 0x1001));
+        assert!(!overlaps(&ranges, 0x9000, 0xa000));
+        assert!(!overlaps(&[], 0, 1));
     }
 }

@@ -609,7 +609,7 @@ impl Drop for Queue {
 
 /// Most requests of one batch that run at the same time. The title batches a whole streaming round between one
 /// status entry and the poll that follows it, so the requests in a run have no order among themselves.
-const PARALLEL_REQUESTS: usize = 4;
+const PARALLEL_REQUESTS: usize = 8;
 
 /// Runs the requests collected since the last status, signal or event, side by side. Results are taken in order.
 fn run_group(shared: &Shared, group: &mut Vec<Request>, since_status: &mut i32) {

@@ -724,17 +724,19 @@ impl Assembly {
             }
             overlaps
         });
-        {
+        let queued = {
             let mut space = resources.space();
-            space.apply_host_writes();
+            let queued = space.apply_host_writes();
             for &(va, len) in &host_writes {
                 space.mark_dirty(va, len);
             }
-        }
-        let ranges: Vec<(u64, u64)> = host_writes
+            queued
+        };
+        let mut ranges: Vec<(u64, u64)> = host_writes
             .iter()
             .map(|&(va, len)| (va, va + len))
             .collect();
+        ranges.extend(queued);
         let uploads = std::mem::take(
             &mut *self
                 .pending_uploads

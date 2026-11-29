@@ -663,6 +663,7 @@ impl AddressSpace {
                 }
             }
         }
+        self.extents.1 += 1;
         for (va, _) in &extents {
             self.extents.0.remove(va);
         }

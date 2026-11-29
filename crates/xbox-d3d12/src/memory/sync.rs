@@ -137,10 +137,10 @@ impl AddressSpace {
     /// Tells a mirrored window the CPU wrote `va..va + len`. The CPU's bytes win over the GPU's results there.
     /// Applies the host writes the memory hooks queued (`hooks::queue_host_write`). `plan_uploads` does too, so
     /// nothing is uploaded without them; calling it earlier lets the images made from that memory see them.
-    pub fn apply_host_writes(&mut self) {
+    pub fn apply_host_writes(&mut self) -> Vec<(u64, u64)> {
         let mut writes = super::hooks::take_host_writes();
         if writes.is_empty() {
-            return;
+            return Vec::new();
         }
         writes.sort_unstable();
         let mut merged: Vec<(u64, u64)> = Vec::with_capacity(writes.len());
@@ -150,9 +150,14 @@ impl AddressSpace {
                 _ => merged.push((va, va + len)),
             }
         }
-        for (lo, hi) in merged {
-            self.mark_dirty(lo, hi - lo);
+        let (base, size) = self.window();
+        for &(lo, hi) in &merged {
+            let (lo, hi) = (lo.max(base), hi.min(base + size));
+            if lo < hi {
+                self.mark_dirty(lo, hi - lo);
+            }
         }
+        merged
     }
 
     pub fn mark_dirty(&mut self, va: u64, len: u64) {

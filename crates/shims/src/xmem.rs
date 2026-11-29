@@ -998,11 +998,12 @@ mod imp {
         };
         let mut visible = Vec::new();
         let mut through = None;
+        // Every view is reported: the device refreshes textures the GPU reads at its own addresses and textures
+        // whose tiles are this page's memory (it matches those by host address), and it ignores views outside
+        // its window for anything else.
         for &at in state.by_page.get(&page).into_iter().flatten() {
             through.get_or_insert(at);
-            if covers(&state.gpu_reserved, at, PAGE) {
-                visible.push(at + offset);
-            }
+            visible.push(at + offset);
         }
         match through {
             // SAFETY: a view of this page mapped by `map_one` and kept mapped by the lock held here; the range

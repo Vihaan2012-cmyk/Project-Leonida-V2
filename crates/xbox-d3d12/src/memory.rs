@@ -251,12 +251,13 @@ struct Cut {
     memory: u64,
 }
 
-/// Which memory object backs each bound address range.
+/// Which memory object backs each bound address range, and how many times that changed.
 #[derive(Default)]
-struct Extents(BTreeMap<u64, Extent>);
+struct Extents(BTreeMap<u64, Extent>, u64);
 
 impl Extents {
     fn insert(&mut self, va: u64, extent: Extent) {
+        self.1 += 1;
         self.0.insert(va, extent);
     }
 
@@ -277,6 +278,7 @@ impl Extents {
 
     /// Unbinds `va..va + len`, keeping what lies outside it.
     fn remove(&mut self, va: u64, len: u64) -> Vec<Cut> {
+        self.1 += 1;
         let end = va + len;
         let mut cuts = Vec::new();
         for (s, e, cut_from, cut_to) in self.overlapping(va, end) {
@@ -638,6 +640,11 @@ impl AddressSpace {
     /// Grows by one each time the window is rebuilt, which changes `heap_base` and the buffer.
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// Changes whenever an address range is bound or unbound, so what `host_pieces` answers can be kept until then.
+    pub fn binding_changes(&self) -> u64 {
+        self.extents.1
     }
 
     /// The host memory the GPU sees at `va..va + len`, run by run: `(va, host, len)` for each part bound there, in
