@@ -249,14 +249,19 @@ unsafe extern "win64" fn r_get_desc(this: *mut c_void, buffer: *mut u8) -> *mut 
     buffer
 }
 
+/// Slot 11, `GetGPUVirtualAddress`. A placed texture answers the game memory it was placed at even when its
+/// descriptors name it by a key (another resource holds that address): the title turns the answer into an index of
+/// its own page table (rva 0x4fd2870), and the key, far outside its ranges, read past the table.
 unsafe extern "win64" fn r_gpu_address(this: *mut c_void) -> u64 {
     // SAFETY: a resource of this layer.
     let object = unsafe { state::<ResourceObject>(this) };
-    object
-        .asm
-        .resources()
-        .get(object.id)
-        .map_or(0, |r| r.address)
+    object.asm.resources().get(object.id).map_or(0, |r| {
+        if r.origin == crate::resource::store::Origin::Placed {
+            r.memory
+        } else {
+            r.address
+        }
+    })
 }
 
 unsafe extern "win64" fn r_heap_properties(

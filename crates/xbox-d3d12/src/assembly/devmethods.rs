@@ -95,7 +95,16 @@ fn create_resource(
             new_resource(this, &asm, id, desc, heap, riid, out)
         }
         Err(e) => {
-            com::note(format!("creating a resource failed: {e}"));
+            com::note(format!(
+                "creating a resource failed: {e} ({:?} {}x{}x{}, {} mips, format {}, flags {:#x}, {placement:?})",
+                desc.dimension,
+                desc.width,
+                desc.height,
+                desc.depth_or_array_size,
+                desc.mip_levels,
+                desc.format,
+                desc.flags
+            ));
             match e {
                 crate::resource::ResourceError::Desc(_) => E_INVALIDARG,
                 _ => E_OUTOFMEMORY,

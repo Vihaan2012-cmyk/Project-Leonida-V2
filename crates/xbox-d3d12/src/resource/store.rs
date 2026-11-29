@@ -697,7 +697,10 @@ impl Resources {
                     Vec::with_capacity((f.row_bytes * u64::from(f.rows * f.depth)) as usize);
                 for row in 0..u64::from(f.rows * f.depth) {
                     let at = (f.offset + row * f.row_pitch) as usize;
-                    rows.extend_from_slice(&memory[at..at + f.row_bytes as usize]);
+                    let row = memory
+                        .get(at..at + f.row_bytes as usize)
+                        .ok_or(ResourceError::NoGuestMemory(id))?;
+                    rows.extend_from_slice(row);
                 }
                 image.upload(&handles, mip, slice, &rows)?;
             }
@@ -984,7 +987,9 @@ impl Resources {
                 for row in 0..u64::from(f.rows * f.depth) {
                     let at = (f.offset + row * f.row_pitch) as usize;
                     let from = (row * f.row_bytes) as usize;
-                    memory[at..at + f.row_bytes as usize]
+                    memory
+                        .get_mut(at..at + f.row_bytes as usize)
+                        .ok_or(ResourceError::NoGuestMemory(id))?
                         .copy_from_slice(&rows[from..from + f.row_bytes as usize]);
                 }
             }

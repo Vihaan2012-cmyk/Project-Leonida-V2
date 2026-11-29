@@ -571,6 +571,14 @@ impl Budget {
                 }
             }
         }
+        crate::com::note(format!(
+            "vram: no memory for {} MiB of {:?} (types {:#x}: device-local {:?}, system {:?}): {last}",
+            request.size >> 20,
+            request.class,
+            request.type_bits,
+            local,
+            system
+        ));
         Err(last)
     }
 
