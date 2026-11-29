@@ -1299,7 +1299,11 @@ impl Batch {
         Ok(())
     }
 
-    fn flush(&mut self, image: &GpuImage, handles: &crate::memory::Handles) -> Result<(), ResourceError> {
+    fn flush(
+        &mut self,
+        image: &GpuImage,
+        handles: &crate::memory::Handles,
+    ) -> Result<(), ResourceError> {
         image.upload_all(handles, &self.parts)?;
         self.parts.clear();
         self.bytes = 0;

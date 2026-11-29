@@ -527,7 +527,13 @@ unsafe extern "win64" fn l_dispatch_mesh(this: *mut c_void, x: u32, y: u32, z: u
 }
 
 /// Console slot 62, `CopyMemoryToMemoryX(destination, source, bytes, flags)`: a copy between GPU addresses.
-unsafe extern "win64" fn l_copy_memory(this: *mut c_void, dst: u64, src: u64, bytes: u64, _flags: u32) {
+unsafe extern "win64" fn l_copy_memory(
+    this: *mut c_void,
+    dst: u64,
+    src: u64,
+    bytes: u64,
+    _flags: u32,
+) {
     if bytes != 0 {
         push(this, Command::CopyMemory { dst, src, bytes });
     }
@@ -535,7 +541,13 @@ unsafe extern "win64" fn l_copy_memory(this: *mut c_void, dst: u64, src: u64, by
 
 /// Console slot 72, `Write64BitValueBottomOfPipeX(destination, value, flush, flags)`. The game writes 0 with it, a
 /// reset the GPU's own work reads.
-unsafe extern "win64" fn l_write_value_64(this: *mut c_void, at: u64, value: u64, _flush: u32, _flags: u32) {
+unsafe extern "win64" fn l_write_value_64(
+    this: *mut c_void,
+    at: u64,
+    value: u64,
+    _flush: u32,
+    _flags: u32,
+) {
     if at != 0 {
         push(this, Command::WriteValue64 { at, value });
     }

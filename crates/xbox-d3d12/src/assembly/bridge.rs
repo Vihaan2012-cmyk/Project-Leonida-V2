@@ -307,7 +307,10 @@ fn convert_into(
             C::WriteValue64 { at, value } => {
                 if at % 4 == 0 {
                     out.writes.push((*at, 8));
-                    for (k, word) in [*value as u32, (*value >> 32) as u32].into_iter().enumerate() {
+                    for (k, word) in [*value as u32, (*value >> 32) as u32]
+                        .into_iter()
+                        .enumerate()
+                    {
                         out.commands.push(Command::FillBuffer {
                             va: at + 4 * k as u64,
                             bytes: 4,

@@ -86,7 +86,11 @@ pub fn target_label(kind: &str, views: &[(&str, vk::ImageView, vk::Format, [u32;
 
 /// Makes the host-visible words the GPU writes command indices into, for a device made with
 /// `VK_AMD_buffer_marker`. They live as long as the process.
-pub fn install_marker(instance: &ash::Instance, physical: vk::PhysicalDevice, device: &ash::Device) {
+pub fn install_marker(
+    instance: &ash::Instance,
+    physical: vk::PhysicalDevice,
+    device: &ash::Device,
+) {
     // SAFETY: a buffer and memory of this device, bound and mapped once, never freed.
     let made = unsafe {
         (|| -> Result<Marker, vk::Result> {
@@ -98,11 +102,14 @@ pub fn install_marker(instance: &ash::Instance, physical: vk::PhysicalDevice, de
             )?;
             let needs = device.get_buffer_memory_requirements(buffer);
             let types = instance.get_physical_device_memory_properties(physical);
-            let wanted = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+            let wanted =
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
             let index = (0..types.memory_type_count)
                 .find(|&i| {
                     needs.memory_type_bits & (1 << i) != 0
-                        && types.memory_types[i as usize].property_flags.contains(wanted)
+                        && types.memory_types[i as usize]
+                            .property_flags
+                            .contains(wanted)
                 })
                 .ok_or(vk::Result::ERROR_FEATURE_NOT_PRESENT)?;
             let memory = device.allocate_memory(
@@ -172,10 +179,20 @@ pub fn mark(cb: vk::CommandBuffer, label: impl FnOnce() -> String) {
     if let Some(m) = MARKER.get() {
         // SAFETY: `cb` is recording; the buffer is the marker's own.
         unsafe {
-            m.loader
-                .cmd_write_buffer_marker(cb, vk::PipelineStageFlags::TOP_OF_PIPE, m.buffer, 0, value);
-            m.loader
-                .cmd_write_buffer_marker(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, m.buffer, 4, value);
+            m.loader.cmd_write_buffer_marker(
+                cb,
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                m.buffer,
+                0,
+                value,
+            );
+            m.loader.cmd_write_buffer_marker(
+                cb,
+                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                m.buffer,
+                4,
+                value,
+            );
         }
     }
     if let Some(loader) = LOADER.get() {

@@ -152,7 +152,11 @@ impl Context<'_> {
                     image.address,
                     image.width,
                     image.height,
-                    if depth { "depth buffer" } else { "colour target" }
+                    if depth {
+                        "depth buffer"
+                    } else {
+                        "colour target"
+                    }
                 ));
             }
             return None;

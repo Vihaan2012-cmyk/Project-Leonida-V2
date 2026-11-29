@@ -162,9 +162,9 @@ pub fn start(
     if let Some(workers) = from_env.or(workers) {
         config.workers = workers.max(1);
     } else {
-        config.workers = config.workers.min(workers_for_commit(
-            crate::compile_queue::commit_left(),
-        ));
+        config.workers = config
+            .workers
+            .min(workers_for_commit(crate::compile_queue::commit_left()));
     }
     PipelineService::start(config, move || Ok(DeviceBuilder(builder)))
 }

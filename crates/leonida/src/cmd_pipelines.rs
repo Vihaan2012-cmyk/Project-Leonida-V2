@@ -441,6 +441,7 @@ pub fn pipelines_command(args: &PipelinesArgs) -> Result<ExitCode> {
         .with_overrides(args.overrides.clone());
     let started = Instant::now();
     let mut clean = true;
+    xbox_d3d12::pipeline::shaders::set_disk_cache(args.output.join("translations"));
     let env = GameEnv::open(&cache_path)?;
     println!(
         "pipeline cache: {}",

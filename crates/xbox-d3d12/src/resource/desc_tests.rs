@@ -268,5 +268,8 @@ fn a_typeless_depth_buffer_is_made_in_its_depth_format() {
     desc.format = dxgi::R32_TYPELESS;
     assert_eq!(desc.image_format_info().unwrap().dxgi, dxgi::D32_FLOAT);
     desc.format = dxgi::R8G8B8A8_TYPELESS;
-    assert_eq!(desc.image_format_info().unwrap().dxgi, dxgi::R8G8B8A8_TYPELESS);
+    assert_eq!(
+        desc.image_format_info().unwrap().dxgi,
+        dxgi::R8G8B8A8_TYPELESS
+    );
 }

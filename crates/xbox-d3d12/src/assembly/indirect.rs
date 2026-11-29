@@ -105,7 +105,10 @@ mod console_tests {
 
     #[test]
     fn the_consoles_flagged_dispatch_is_a_dispatch() {
-        assert_eq!(layout_of(12, &[DISPATCH_L2]).kind, Some(IndirectKind::Dispatch));
+        assert_eq!(
+            layout_of(12, &[DISPATCH_L2]).kind,
+            Some(IndirectKind::Dispatch)
+        );
         assert_eq!(layout_of(0, &[DISPATCH_L2]).stride, 12);
         assert_eq!(layout_of(24, &[5, DISPATCH_L2]).kind, None);
     }

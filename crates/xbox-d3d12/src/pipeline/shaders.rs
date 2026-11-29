@@ -120,6 +120,43 @@ impl TranslatedStage {
     }
 }
 
+/// Where translations are kept between runs, when set (`set_disk_cache`).
+static DISK_CACHE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// Keeps every translation as a file in `dir`, named by the program, how it is linked and the translator's sources,
+/// so a later run reads it instead of translating again: large programs took seconds and gigabytes each.
+pub fn set_disk_cache(dir: std::path::PathBuf) {
+    if std::fs::create_dir_all(&dir).is_ok() {
+        let _ = DISK_CACHE.set(dir);
+    }
+}
+
+fn disk_cache() -> Option<&'static std::path::Path> {
+    DISK_CACHE.get().map(|p| p.as_path())
+}
+
+const KEPT_MAGIC: &[u8; 4] = b"LTR1";
+
+/// A kept translation: the magic, whether the program reads its own address, then its SPIR-V deflated.
+fn read_kept(file: &std::path::Path) -> Option<(Vec<u32>, bool)> {
+    let bytes = std::fs::read(file).ok()?;
+    if bytes.len() < 5 || &bytes[..4] != KEPT_MAGIC {
+        return None;
+    }
+    let spirv = unpack(&bytes[5..])?;
+    (!spirv.is_empty()).then_some((spirv, bytes[4] != 0))
+}
+
+fn write_kept(file: &std::path::Path, stage: &TranslatedStage) {
+    let mut bytes = KEPT_MAGIC.to_vec();
+    bytes.push(u8::from(stage.uses_code_base));
+    bytes.extend(pack(&stage.spirv));
+    let partial = file.with_extension("part");
+    if std::fs::write(&partial, bytes).is_ok() {
+        let _ = std::fs::rename(&partial, file);
+    }
+}
+
 fn pack(words: &[u32]) -> Vec<u8> {
     use std::io::Write;
     let mut out = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
@@ -176,7 +213,21 @@ impl ShaderSource for DirectTranslation {
                 ..kept.stage.clone_shallow()
             }));
         }
-        let built = Arc::new(translate_stage(bytecode, stage, link, self.float)?);
+        let file = disk_cache().map(|dir| {
+            let mut name = Sha256::new();
+            name.update(key);
+            name.update(format!("{:?}", self.float).as_bytes());
+            name.update(env!("LEONIDA_TRANSLATION_HASH").as_bytes());
+            let name: [u8; 32] = name.finalize().into();
+            let hex: String = name[..16].iter().map(|b| format!("{b:02x}")).collect();
+            dir.join(format!("{hex}.tr"))
+        });
+        let cached = file.as_deref().and_then(read_kept);
+        let from_disk = cached.is_some();
+        let built = Arc::new(translate_stage(bytecode, stage, link, self.float, cached)?);
+        if let (Some(file), false) = (&file, from_disk) {
+            write_kept(file, &built);
+        }
         let bytes = built.spirv.len() as u64 * 4;
         let total = SPIRV_BYTES.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed) + bytes;
         if (total >> 26) != ((total - bytes) >> 26) || bytes >= 4 << 20 {
@@ -337,11 +388,49 @@ fn emit(result: Result<Vec<u32>, shader_translate::EmitError>) -> Result<Vec<u32
     result.map_err(|e| PipelineError::Translate(e.to_string()))
 }
 
+/// The program a translation emits from: lifted from its code, or the SPIR-V a disk cache kept for it with whether
+/// it reads its own address (the only thing besides the SPIR-V that the lifted program decides).
+enum Body {
+    Lifted(shader_ir::Function),
+    Cached(Vec<u32>, bool),
+}
+
+impl Body {
+    fn new(
+        code: &[u8],
+        wave64: bool,
+        cached: Option<(Vec<u32>, bool)>,
+    ) -> Result<Body, PipelineError> {
+        Ok(match cached {
+            Some((spirv, own)) => Body::Cached(spirv, own),
+            None => Body::Lifted(lift(code, wave64)?),
+        })
+    }
+
+    fn uses_code_base(&self) -> bool {
+        match self {
+            Body::Lifted(function) => reads_own_address(function),
+            Body::Cached(_, own) => *own,
+        }
+    }
+
+    fn spirv(
+        &mut self,
+        make: impl FnOnce(&shader_ir::Function) -> Result<Vec<u32>, shader_translate::EmitError>,
+    ) -> Result<Vec<u32>, PipelineError> {
+        match self {
+            Body::Lifted(function) => emit(make(function)),
+            Body::Cached(spirv, _) => Ok(std::mem::take(spirv)),
+        }
+    }
+}
+
 fn translate_stage(
     bytecode: &[u8],
     stage: Stage,
     link: &Link,
     float: FloatMode,
+    cached: Option<(Vec<u32>, bool)>,
 ) -> Result<TranslatedStage, PipelineError> {
     match open(bytecode, stage, link.first_half)? {
         Program::Fspx { code, state } => {
@@ -351,9 +440,11 @@ fn translate_stage(
                     found: "an FSPX compute program".into(),
                 });
             }
-            translate_fspx(code, &state, float)
+            translate_fspx(code, &state, float, cached)
         }
-        Program::Fssm { blob, interface } => translate_fssm(blob, interface, stage, link, float),
+        Program::Fssm { blob, interface } => {
+            translate_fssm(blob, interface, stage, link, float, cached)
+        }
     }
 }
 
@@ -362,6 +453,7 @@ fn translate_fspx(
     code: Vec<u8>,
     state: &[u8],
     float: FloatMode,
+    cached: Option<(Vec<u32>, bool)>,
 ) -> Result<TranslatedStage, PipelineError> {
     let word = |n: usize| {
         state
@@ -382,9 +474,9 @@ fn translate_fspx(
             "an FSPX program with no code".into(),
         ));
     }
-    let function = lift(&code[FSPX_PROLOGUE..end], wave64)?;
+    let mut body = Body::new(&code[FSPX_PROLOGUE..end], wave64, cached)?;
     let options = ComputeOptions::from_rsrc2(rsrc2, threads, float);
-    let spirv = emit(shader_translate::compute(&function, &options))?;
+    let spirv = body.spirv(|f| shader_translate::compute(f, &options))?;
     Ok(TranslatedStage {
         stage: Stage::Compute,
         first_half: false,
@@ -399,7 +491,7 @@ fn translate_fspx(
         outputs: Vec::new(),
         writes_depth: false,
         mesh: None,
-        uses_code_base: reads_own_address(&function),
+        uses_code_base: body.uses_code_base(),
         hash: digest(&code),
         code,
         code_start: FSPX_PROLOGUE as u32,
@@ -412,6 +504,7 @@ fn translate_fssm(
     stage: Stage,
     link: &Link,
     float: FloatMode,
+    cached: Option<(Vec<u32>, bool)>,
 ) -> Result<TranslatedStage, PipelineError> {
     let fssm = Fssm::parse(&blob).map_err(|e| PipelineError::Bytecode(e.to_string()))?;
     let CodeRange::Header { start, end } = fssm.code_range() else {
@@ -423,7 +516,7 @@ fn translate_fssm(
     let code = blob
         .get(start..end)
         .ok_or_else(|| PipelineError::Bytecode("code past the end of the blob".into()))?;
-    let function = lift(code, wave64)?;
+    let mut body = Body::new(code, wave64, cached)?;
     let mut out = TranslatedStage {
         stage,
         first_half: link.first_half,
@@ -438,7 +531,7 @@ fn translate_fssm(
         outputs: Vec::new(),
         writes_depth: false,
         mesh: None,
-        uses_code_base: reads_own_address(&function),
+        uses_code_base: body.uses_code_base(),
         hash: digest(&blob),
         code: Vec::new(),
         code_start: start as u32,
@@ -465,7 +558,7 @@ fn translate_fssm(
             let options = ComputeOptions::from_rsrc2(rsrc2, group, float);
             out.user_sgprs = options.user_sgprs;
             out.threads = Some(group);
-            out.spirv = emit(shader_translate::compute(&function, &options))?;
+            out.spirv = body.spirv(|f| shader_translate::compute(f, &options))?;
         }
         Stage::Vertex if link.first_half => {
             out.vertex_inputs = inputs(&found);
@@ -475,7 +568,7 @@ fn translate_fssm(
                 item_bytes: item_bytes(found.as_ref().map_or(&[], |f| &f.outputs)),
                 float,
             };
-            out.spirv = emit(shader_translate::es(&function, &options))?;
+            out.spirv = body.spirv(|f| shader_translate::es(f, &options))?;
         }
         Stage::Vertex => {
             out.vertex_inputs = inputs(&found);
@@ -485,7 +578,7 @@ fn translate_fssm(
                 inputs: out.vertex_inputs.clone(),
                 float,
             };
-            out.spirv = emit(shader_translate::vertex(&function, &options))?;
+            out.spirv = body.spirv(|f| shader_translate::vertex(f, &options))?;
         }
         Stage::Pixel => {
             let setup = fssm
@@ -527,7 +620,7 @@ fn translate_fssm(
                 attribute_locations,
                 float,
             };
-            out.spirv = emit(shader_translate::pixel(&function, &options))?;
+            out.spirv = body.spirv(|f| shader_translate::pixel(f, &options))?;
         }
         Stage::Geometry => {
             let found = found
@@ -580,7 +673,7 @@ fn translate_fssm(
                     .map(|e| e.register as u8),
                 float,
             };
-            out.spirv = emit(shader_translate::gs(&function, &options))?;
+            out.spirv = body.spirv(|f| shader_translate::gs(f, &options))?;
         }
         Stage::Mesh => {
             let pipeline = found
@@ -604,7 +697,7 @@ fn translate_fssm(
                 lds_bytes: mesh.shared_bytes,
                 float,
             };
-            out.spirv = emit(shader_translate::mesh(&function, &options))?;
+            out.spirv = body.spirv(|f| shader_translate::mesh(f, &options))?;
         }
         _ => {
             return Err(PipelineError::Unsupported(
@@ -650,6 +743,47 @@ mod tests {
         assert_eq!(stage.spirv[0], 0x0723_0203);
         let again = translate(&bytes, Stage::Compute).unwrap();
         assert_eq!(again.hash, stage.hash);
+    }
+
+    #[test]
+    fn a_kept_translation_reads_back_as_the_one_made_fresh() {
+        let code = rdna::assemble(
+            "s_mov_b32 s20, 1
+s_endpgm",
+            true,
+        )
+        .unwrap();
+        let bytes = container(5, &[fssm_compute(&code)]);
+        let fresh = translate_stage(
+            &bytes,
+            Stage::Compute,
+            &Link::default(),
+            FloatMode::default(),
+            None,
+        )
+        .unwrap();
+        let dir = std::env::temp_dir().join(format!("leonida-kept-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("one.tr");
+        write_kept(&file, &fresh);
+        let kept = read_kept(&file).unwrap();
+        assert_eq!(kept, (fresh.spirv.clone(), fresh.uses_code_base));
+        let again = translate_stage(
+            &bytes,
+            Stage::Compute,
+            &Link::default(),
+            FloatMode::default(),
+            Some(kept),
+        )
+        .unwrap();
+        assert_eq!(again.spirv, fresh.spirv);
+        assert_eq!(
+            (again.threads, again.user_sgprs, again.code_start),
+            (fresh.threads, fresh.user_sgprs, fresh.code_start)
+        );
+        std::fs::write(&file, b"LTR1").unwrap();
+        assert!(read_kept(&file).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -752,8 +886,8 @@ mod tests {
 #[cfg(test)]
 mod dump {
     use super::*;
-    use crate::compile_queue::{DirBytecode, read_entries};
     use crate::compile_queue::Pso;
+    use crate::compile_queue::{DirBytecode, read_entries};
 
     #[test]
     #[ignore]
@@ -773,16 +907,22 @@ mod dump {
             let Ok(Pso::Graphics(desc)) = entry.load(&store) else {
                 continue;
             };
-            out.push_str(&format!("== {hex} root
+            out.push_str(&format!(
+                "== {hex} root
 {:#?}
-", desc.root.parameters));
+",
+                desc.root.parameters
+            ));
             for user in [
                 crate::root::UserStage::Mesh,
                 crate::root::UserStage::Pixel,
                 crate::root::UserStage::Vertex,
             ] {
-                out.push_str(&format!("{user:?} layout: {:?}
-", desc.root.layout(user)));
+                out.push_str(&format!(
+                    "{user:?} layout: {:?}
+",
+                    desc.root.layout(user)
+                ));
             }
             for (name, stage, bytes) in [
                 ("vs", Stage::Vertex, &desc.vs),

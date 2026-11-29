@@ -78,6 +78,7 @@ pub fn assembly_config() -> AssemblyConfig {
         PipelineNotReady::Skip => DrawPolicy::Skip,
     };
     let output = crate::loader::output_dir();
+    xbox_d3d12::pipeline::shaders::set_disk_cache(output.join("translations"));
     config
         .pipeline_cache
         .get_or_insert_with(|| output.join("game-pipelines.cache"));
