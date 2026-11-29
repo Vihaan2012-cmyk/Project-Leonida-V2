@@ -238,7 +238,7 @@ impl Run<'_> {
                     built.spirv().len() / 256,
                     started.elapsed().as_secs_f64(),
                     if shared { ", shared" } else { "" },
-                    &key_hex(&key)
+                    key_hex(&key)
                 );
             }
             {
