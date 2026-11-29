@@ -329,6 +329,15 @@ impl Assembly {
             && !resources.image_is_shared(id)
         {
             self.views.forget(image);
+            // Bindless slots written from the title's descriptors keep naming the texture after the title lets it go;
+            // on the console a stale descriptor reads whatever memory is there, here it read the destroyed image
+            // (READ_INVALID in a mesh shader) and the device was lost. They hold the fallbacks until written again.
+            let slots = self
+                .bindless
+                .slots_of(&std::collections::HashSet::from([id]));
+            if !slots.is_empty() {
+                self.bindless.evict_slots(&slots);
+            }
         }
         let _ = resources.destroy(id);
     }
