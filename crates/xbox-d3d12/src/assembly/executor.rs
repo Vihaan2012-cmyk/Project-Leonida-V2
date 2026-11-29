@@ -656,11 +656,17 @@ impl Assembly {
         let slots = self.bindless.slots_of(&idle);
         self.bindless.evict_slots(&slots);
         let mut freed = 0;
+        let mut handles = Vec::new();
         for id in idle {
             if let Some(image) = resources.evict(id) {
                 self.views.forget(image);
                 freed += 1;
+                use ash::vk::Handle;
+                handles.push(format!("{:#x}", image.as_raw()));
             }
+        }
+        if crate::execute::checkpoints::enabled() && !handles.is_empty() {
+            com::note(format!("textures let go: {}", handles.join(" ")));
         }
         com::note(format!(
             "textures: {freed} images no program used for {IDLE} submissions were let go ({} slots)",

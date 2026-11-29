@@ -398,6 +398,23 @@ impl<'a> Replayer<'a> {
                 }
                 super::checkpoints::target_label("SetRenderTargets", &views)
             }
+            Command::CopyImage(copy) => {
+                let image = |i: &super::command::ImageRef| {
+                    use ash::vk::Handle;
+                    format!(
+                        "{:#x} {}x{} {:?}",
+                        i.image.as_raw(),
+                        i.extent[0],
+                        i.extent[1],
+                        i.format
+                    )
+                };
+                format!(
+                    "CopyImage to {} from {}",
+                    image(&copy.dst),
+                    image(&copy.src)
+                )
+            }
             Command::ExecuteIndirect { kind, .. } => format!(
                 "indirect {kind:?} {} {}",
                 key(&self.graphics),
