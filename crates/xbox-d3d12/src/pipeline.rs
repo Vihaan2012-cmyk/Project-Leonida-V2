@@ -540,6 +540,15 @@ impl PipelineEnv {
     }
 
     pub fn create_graphics(&self, desc: &GraphicsPsoDesc) -> Result<Arc<Pipeline>, PipelineError> {
+        self.create_graphics_tier(desc, Tier::configured())
+    }
+
+    pub fn create_graphics_tier(
+        &self,
+        desc: &GraphicsPsoDesc,
+        tier: Tier,
+    ) -> Result<Arc<Pipeline>, PipelineError> {
+        self.check_tier(tier)?;
         desc.check()?;
         let mesh = !desc.ms.is_empty();
         let has_geometry = !desc.gs.is_empty();
@@ -568,13 +577,14 @@ impl PipelineEnv {
             };
             Some(source.translate(&desc.ps.0, Stage::Pixel, &link)?)
         };
-        self.create_graphics_from(
+        self.create_graphics_from_tier(
             desc,
             GraphicsStages {
                 first,
                 geometry,
                 pixel,
             },
+            tier,
         )
     }
 
@@ -585,6 +595,16 @@ impl PipelineEnv {
         desc: &GraphicsPsoDesc,
         translated: GraphicsStages,
     ) -> Result<Arc<Pipeline>, PipelineError> {
+        self.create_graphics_from_tier(desc, translated, Tier::configured())
+    }
+
+    pub fn create_graphics_from_tier(
+        &self,
+        desc: &GraphicsPsoDesc,
+        translated: GraphicsStages,
+        tier: Tier,
+    ) -> Result<Arc<Pipeline>, PipelineError> {
+        self.check_tier(tier)?;
         let GraphicsStages {
             first,
             geometry,
@@ -725,6 +745,7 @@ impl PipelineEnv {
             depth_format,
             &attributes,
             &bindings,
+            tier,
         )?;
         let threads = stages.iter().find_map(|s| {
             (s.user == UserStage::Mesh)
@@ -859,6 +880,7 @@ impl PipelineEnv {
         depth_format: vk::Format,
         attributes: &[vk::VertexInputAttributeDescription],
         bindings: &[vk::VertexInputBindingDescription],
+        tier: Tier,
     ) -> Result<vk::Pipeline, PipelineError> {
         let features = &self.ctx.features;
         let mut modules = Vec::new();
@@ -1009,7 +1031,7 @@ impl PipelineEnv {
                 .pipeline_creation_feedback(&mut whole)
                 .pipeline_stage_creation_feedbacks(&mut each);
             let mut create = vk::GraphicsPipelineCreateInfo::default()
-                .flags(fast_flags())
+                .flags(tier.flags())
                 .stages(&infos)
                 .viewport_state(&viewport)
                 .rasterization_state(&raster)
@@ -1032,6 +1054,7 @@ impl PipelineEnv {
                     .partition(|(s, _)| s.vk_stage != vk::ShaderStageFlags::FRAGMENT);
                 let mut pre_key = Sha256::new();
                 pre_key.update(b"pre-rasterization 1");
+                pre_key.update([u8::from(tier == Tier::Quick)]);
                 for (stage, _) in &pre {
                     pre_key.update(stage.vk_stage.as_raw().to_le_bytes());
                     pre_key.update(bytemuck_words(&stage.translated.spirv));
@@ -1044,6 +1067,7 @@ impl PipelineEnv {
                 ));
                 let mut fragment_key = Sha256::new();
                 fragment_key.update(b"fragment shader 1");
+                fragment_key.update([u8::from(tier == Tier::Quick)]);
                 for (stage, _) in &fragment {
                     fragment_key.update(bytemuck_words(&stage.translated.spirv));
                 }
@@ -1069,7 +1093,7 @@ impl PipelineEnv {
                             vk::GraphicsPipelineLibraryCreateInfoEXT::default().flags(part);
                         let mut view = vk::PipelineRenderingCreateInfo::default();
                         let create = create
-                            .flags(vk::PipelineCreateFlags::LIBRARY_KHR | fast_flags())
+                            .flags(vk::PipelineCreateFlags::LIBRARY_KHR | tier.flags())
                             .layout(self.layout)
                             .push_next(&mut view)
                             .push_next(&mut kind);
@@ -1129,7 +1153,7 @@ impl PipelineEnv {
                         // A mesh pipeline has no vertex input, but NVIDIA's driver reads the input assembly
                         // state of every linked pipeline (a null one stopped it), so it gets an empty one.
                         let create = vk::GraphicsPipelineCreateInfo::default()
-                            .flags(fast_flags())
+                            .flags(tier.flags())
                             .vertex_input_state(&input)
                             .input_assembly_state(&assembly)
                             .multisample_state(&multisample)
@@ -1153,9 +1177,11 @@ impl PipelineEnv {
                             )),
                         }
                     }
-                    (Err(e), _) | (_, Err(e)) => self.note(&format!(
-                        "a shader library failed to build ({e}); its pipeline is built whole"
-                    )),
+                    (Err(e), _) | (_, Err(e)) if e != vk::Result::PIPELINE_COMPILE_REQUIRED => self
+                        .note(&format!(
+                            "a shader library failed to build ({e}); its pipeline is built whole"
+                        )),
+                    _ => {}
                 }
             }
             // SAFETY: every borrowed state lives until the call returns.
@@ -1178,7 +1204,24 @@ impl PipelineEnv {
         result
     }
 
+    /// A [`Tier::Cached`] build on a GPU that cannot be asked for one fails at once, as a cache miss.
+    fn check_tier(&self, tier: Tier) -> Result<(), PipelineError> {
+        if tier == Tier::Cached && !self.ctx.features.cache_control {
+            return Err(PipelineError::Vulkan(vk::Result::PIPELINE_COMPILE_REQUIRED));
+        }
+        Ok(())
+    }
+
     pub fn create_compute(&self, desc: &ComputePsoDesc) -> Result<Arc<Pipeline>, PipelineError> {
+        self.create_compute_tier(desc, Tier::configured())
+    }
+
+    pub fn create_compute_tier(
+        &self,
+        desc: &ComputePsoDesc,
+        tier: Tier,
+    ) -> Result<Arc<Pipeline>, PipelineError> {
+        self.check_tier(tier)?;
         let translated = self
             .source
             .translate(&desc.cs.0, Stage::Compute, &Link::default())?;
@@ -1226,7 +1269,7 @@ impl PipelineEnv {
             .pipeline_creation_feedback(&mut whole)
             .pipeline_stage_creation_feedbacks(&mut each);
         let create = vk::ComputePipelineCreateInfo::default()
-            .flags(fast_flags())
+            .flags(tier.flags())
             .stage(info)
             .layout(self.layout)
             .push_next(&mut feedback);
@@ -1288,14 +1331,45 @@ impl Drop for PipelineEnv {
     }
 }
 
-/// `LEONIDA_PIPELINE_FAST=1`: pipelines are built with the driver's optimizer off, which a translated program of
-/// tens of megabytes of SPIR-V takes seconds less to build and runs slower.
-fn fast_flags() -> vk::PipelineCreateFlags {
-    static FAST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *FAST.get_or_init(|| std::env::var("LEONIDA_PIPELINE_FAST").is_ok_and(|v| v == "1")) {
-        vk::PipelineCreateFlags::DISABLE_OPTIMIZATION
-    } else {
-        vk::PipelineCreateFlags::empty()
+/// How much the driver does for a pipeline. Its optimizer is nearly all of a build's time: a translated compute
+/// program that took it 84 s builds in 0.04 s without it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tier {
+    Optimized,
+    /// Optimized, but only from the driver's caches: a pipeline they lack fails at once with
+    /// `PIPELINE_COMPILE_REQUIRED`.
+    Cached,
+    /// The optimizer off; the pipeline runs slower.
+    Quick,
+}
+
+impl Tier {
+    /// `LEONIDA_PIPELINE_FAST=1` makes every pipeline quick.
+    pub fn configured() -> Tier {
+        static FAST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *FAST.get_or_init(|| std::env::var("LEONIDA_PIPELINE_FAST").is_ok_and(|v| v == "1")) {
+            Tier::Quick
+        } else {
+            Tier::Optimized
+        }
+    }
+
+    fn flags(self) -> vk::PipelineCreateFlags {
+        match self {
+            Tier::Optimized => vk::PipelineCreateFlags::empty(),
+            Tier::Cached => vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED,
+            Tier::Quick => vk::PipelineCreateFlags::DISABLE_OPTIMIZATION,
+        }
+    }
+}
+
+impl PipelineError {
+    /// A [`Tier::Cached`] build the driver's caches could not answer.
+    pub fn compile_required(&self) -> bool {
+        matches!(
+            self,
+            PipelineError::Vulkan(vk::Result::PIPELINE_COMPILE_REQUIRED)
+        )
     }
 }
 

@@ -517,6 +517,15 @@ where
         Poll::Pending
     }
 
+    /// Puts `pipeline` in the place of the one built for `key` and returns that one; `None`, and nothing changed,
+    /// when `key` has none.
+    pub fn replace(&self, key: &K, pipeline: P) -> Option<Arc<P>> {
+        match self.shared.lock().slots.get_mut(key) {
+            Some(Slot::Ready(old)) => Some(std::mem::replace(old, Arc::new(pipeline))),
+            _ => None,
+        }
+    }
+
     /// What is known about `key`, without queuing anything. `None` for a key nobody has asked for.
     pub fn poll(&self, key: &K) -> Option<Poll<P>> {
         match self.shared.lock().slots.get(key)? {

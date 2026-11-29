@@ -31,6 +31,8 @@ pub struct Features {
     /// `VK_EXT_graphics_pipeline_library`: graphics pipelines are linked from shader libraries built once per
     /// shader and state, which pipelines that share a pixel or vertex shader reuse (`pipeline::library`).
     pub pipeline_library: bool,
+    /// `pipelineCreationCacheControl`: a build can be asked to come only from the driver's caches.
+    pub cache_control: bool,
 }
 
 pub struct VkContext {
@@ -228,6 +230,7 @@ impl VkContext {
                 max_subgroup_size: v13.max_subgroup_size,
                 rect_lists,
                 pipeline_library: false,
+                cache_control: f13.pipeline_creation_cache_control == vk::TRUE,
             };
             let indexing = f12.runtime_descriptor_array == vk::TRUE
                 && f12.shader_sampled_image_array_non_uniform_indexing == vk::TRUE;
@@ -241,6 +244,7 @@ impl VkContext {
             let mut e13 = vk::PhysicalDeviceVulkan13Features::default()
                 .dynamic_rendering(f13.dynamic_rendering == vk::TRUE)
                 .synchronization2(true)
+                .pipeline_creation_cache_control(f13.pipeline_creation_cache_control == vk::TRUE)
                 .subgroup_size_control(f13.subgroup_size_control == vk::TRUE)
                 .compute_full_subgroups(f13.compute_full_subgroups == vk::TRUE);
             let mut e12 = vk::PhysicalDeviceVulkan12Features::default()

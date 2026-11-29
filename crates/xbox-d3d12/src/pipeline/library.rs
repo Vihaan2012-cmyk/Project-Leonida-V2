@@ -35,7 +35,14 @@ impl Libraries {
             .entry(key)
             .or_default()
             .clone();
-        *slot.get_or_init(build)
+        let built = *slot.get_or_init(build);
+        if built.is_err() {
+            let mut by_key = self.by_key.lock().unwrap_or_else(|e| e.into_inner());
+            if by_key.get(&key).is_some_and(|s| Arc::ptr_eq(s, &slot)) {
+                by_key.remove(&key);
+            }
+        }
+        built
     }
 
     pub fn len(&self) -> usize {
@@ -82,6 +89,8 @@ mod tests {
         assert_eq!(builds, 1);
         let failed = libraries.get_or_build([2; 32], || Err(vk::Result::ERROR_UNKNOWN));
         assert_eq!(failed, Err(vk::Result::ERROR_UNKNOWN));
-        assert_eq!(libraries.len(), 2);
+        assert_eq!(libraries.len(), 1, "a failure is not kept");
+        let again = libraries.get_or_build([2; 32], || Ok(vk::Pipeline::from_raw(9)));
+        assert_eq!(again, Ok(vk::Pipeline::from_raw(9)));
     }
 }

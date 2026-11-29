@@ -10,7 +10,7 @@ use xbox_d3d12::compile_queue::{
     Resolved, SeenError, SeenLog, ServiceConfig,
 };
 use xbox_d3d12::pipeline::state::InputElement;
-use xbox_d3d12::pipeline::{Bytecode, ComputePsoDesc, GraphicsPsoDesc, PipelineError};
+use xbox_d3d12::pipeline::{Bytecode, ComputePsoDesc, GraphicsPsoDesc, PipelineError, Tier};
 use xbox_d3d12::root::{ParameterKind, RootParameter, RootSignature, RootVersion, Visibility};
 
 const LONG: Duration = Duration::from_secs(20);
@@ -440,4 +440,57 @@ fn a_pipeline_the_game_creates_while_the_replay_has_it_queued_is_built_once() {
     assert_eq!(handle.resolve().ready(), Some(3));
     assert!(service.wait_idle(LONG));
     assert_eq!(fake.built(), vec![1, 3, 2]);
+}
+
+/// Answers a cached build only for seeds below 10; the rest are built quick, then optimized.
+struct Tiered;
+
+impl PipelineBuilder for Tiered {
+    type Built = (u8, bool);
+
+    fn graphics(&self, desc: &GraphicsPsoDesc) -> Result<(u8, bool), PipelineError> {
+        Ok((desc.vs.0[0], true))
+    }
+
+    fn compute(&self, desc: &ComputePsoDesc) -> Result<(u8, bool), PipelineError> {
+        self.compute_tier(desc, Tier::Optimized)
+    }
+
+    fn compute_tier(&self, desc: &ComputePsoDesc, tier: Tier) -> Result<(u8, bool), PipelineError> {
+        let seed = desc.cs.0[0];
+        match tier {
+            Tier::Cached if seed >= 10 => Err(PipelineError::Vulkan(
+                ash::vk::Result::PIPELINE_COMPILE_REQUIRED,
+            )),
+            Tier::Quick => Ok((seed, false)),
+            _ => Ok((seed, true)),
+        }
+    }
+
+    fn cached_blob(&self, key: &PsoKey) -> Vec<u8> {
+        key.to_vec()
+    }
+
+    fn save_cache(&self) -> Result<(), PipelineError> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_pipeline_the_caches_lack_is_built_quick_then_swapped_for_an_optimized_build() {
+    let lazy = ServiceConfig {
+        prefetch: false,
+        replay: false,
+        ..config(1, None)
+    };
+    let service = PipelineService::start(lazy, || Ok(Tiered));
+    let cached = service.create(compute(3));
+    assert_eq!(cached.resolve().ready(), Some((3, true)));
+    let missing = service.create(compute(12));
+    let first = missing.resolve().ready().unwrap();
+    assert_eq!(first.0, 12);
+    wait_for("the optimized build", || {
+        missing.ready() == Some((12, true))
+    });
+    assert_eq!(service.stats().upgraded, 1);
 }

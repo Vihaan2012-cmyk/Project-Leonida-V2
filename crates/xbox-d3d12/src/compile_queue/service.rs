@@ -6,7 +6,7 @@
 //! starts it also loads the device's pipeline environment (the pipeline cache file among it) on a thread of its
 //! own, and replays the pipelines earlier sessions created from the [`SeenLog`], so the game finds them built.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -18,7 +18,7 @@ use super::seen::{BytecodeStore, Pso, PsoKey, SeenEntry, SeenLog};
 use super::used::UsedLog;
 use super::{BuildError, CompileQueue, Config, DrawPolicy, Poll, Priority, Stats};
 use crate::pipeline::{
-    ComputePsoDesc, CreationStats, GraphicsPsoDesc, Pipeline, PipelineEnv, PipelineError,
+    ComputePsoDesc, CreationStats, GraphicsPsoDesc, Pipeline, PipelineEnv, PipelineError, Tier,
 };
 
 /// What the service builds pipelines with: the device's pipeline environment, or a stand-in in tests.
@@ -27,6 +27,23 @@ pub trait PipelineBuilder: Send + Sync + 'static {
 
     fn graphics(&self, desc: &GraphicsPsoDesc) -> Result<Self::Built, PipelineError>;
     fn compute(&self, desc: &ComputePsoDesc) -> Result<Self::Built, PipelineError>;
+    /// As [`graphics`](Self::graphics) at `tier`; a builder without tiers builds as it always does.
+    fn graphics_tier(
+        &self,
+        desc: &GraphicsPsoDesc,
+        tier: Tier,
+    ) -> Result<Self::Built, PipelineError> {
+        let _ = tier;
+        self.graphics(desc)
+    }
+    fn compute_tier(
+        &self,
+        desc: &ComputePsoDesc,
+        tier: Tier,
+    ) -> Result<Self::Built, PipelineError> {
+        let _ = tier;
+        self.compute(desc)
+    }
     /// The blob `GetCachedBlob` returns for the pipeline of the description `key`.
     fn cached_blob(&self, key: &PsoKey) -> Vec<u8>;
     /// Writes the driver's pipeline cache to its file.
@@ -46,6 +63,22 @@ impl PipelineBuilder for PipelineEnv {
 
     fn compute(&self, desc: &ComputePsoDesc) -> Result<Arc<Pipeline>, PipelineError> {
         self.create_compute(desc)
+    }
+
+    fn graphics_tier(
+        &self,
+        desc: &GraphicsPsoDesc,
+        tier: Tier,
+    ) -> Result<Arc<Pipeline>, PipelineError> {
+        self.create_graphics_tier(desc, tier)
+    }
+
+    fn compute_tier(
+        &self,
+        desc: &ComputePsoDesc,
+        tier: Tier,
+    ) -> Result<Arc<Pipeline>, PipelineError> {
+        self.create_compute_tier(desc, tier)
     }
 
     fn cached_blob(&self, key: &PsoKey) -> Vec<u8> {
@@ -87,6 +120,11 @@ pub struct ServiceConfig {
     /// quick to build when a draw first uses it, and building them all at once kept every one of them in the
     /// driver's memory: a boot took 10 GB more within seconds while the replay ran.
     pub replay: bool,
+    /// Threads that build optimized the pipelines first built quick. A pipeline the driver's caches hold is taken
+    /// from them optimized; one they lack is built with the optimizer off, which takes a fraction of a second where
+    /// optimizing a large translated program took up to minutes, and these threads build it again optimized, when
+    /// no build a draw waits for is queued, and swap it in. With none, every pipeline is built optimized at once.
+    pub upgrade_workers: usize,
 }
 
 impl Default for ServiceConfig {
@@ -102,6 +140,7 @@ impl Default for ServiceConfig {
             save_every: Duration::from_secs(30),
             prefetch: false,
             replay: false,
+            upgrade_workers: 2,
         }
     }
 }
@@ -123,6 +162,9 @@ pub struct ServiceStats {
     pub cache_saves: u64,
     /// Pipelines the log named at start.
     pub replayed: usize,
+    /// Quick pipelines replaced by optimized builds, and optimized builds that failed.
+    pub upgraded: u64,
+    pub upgrade_failures: u64,
 }
 
 #[derive(Default)]
@@ -137,6 +179,40 @@ struct Counters {
     record_errors: AtomicU64,
     cache_saves: AtomicU64,
     replayed: AtomicU64,
+    upgraded: AtomicU64,
+    upgrade_failures: AtomicU64,
+}
+
+#[derive(Default)]
+struct Upgrades {
+    state: Mutex<UpgradeState>,
+    ready: Condvar,
+}
+
+#[derive(Default)]
+struct UpgradeState {
+    waiting: VecDeque<(PsoKey, Wanted)>,
+    stop: bool,
+}
+
+impl Upgrades {
+    fn push(&self, key: PsoKey, wanted: Wanted) {
+        self.state
+            .lock()
+            .expect("upgrades")
+            .waiting
+            .push_back((key, wanted));
+        self.ready.notify_one();
+    }
+
+    fn stopped(&self) -> bool {
+        self.state.lock().expect("upgrades").stop
+    }
+
+    fn stop(&self) {
+        self.state.lock().expect("upgrades").stop = true;
+        self.ready.notify_all();
+    }
 }
 
 #[derive(Clone)]
@@ -183,6 +259,9 @@ struct Shared<B: PipelineBuilder> {
     counters: Counters,
     base_weight: u64,
     weight_per_byte: u64,
+    /// Builds try the driver's caches first and fall back to quick builds that `upgrades` makes optimized later.
+    tiers: bool,
+    upgrades: Upgrades,
 }
 
 impl<B: PipelineBuilder> Shared<B> {
@@ -241,7 +320,7 @@ impl<B: PipelineBuilder> Shared<B> {
             ));
         }
         let (started, before) = (Instant::now(), private_bytes());
-        let built = self.build_from(&env, wanted);
+        let built = self.build_from(key, &env, wanted);
         let (took, grew) = (started.elapsed(), private_bytes().saturating_sub(before));
         if took >= SLOW_BUILD || grew >= HEAVY_BUILD {
             crate::com::note(format!(
@@ -259,26 +338,46 @@ impl<B: PipelineBuilder> Shared<B> {
         built
     }
 
-    fn build_from(&self, env: &B, wanted: Wanted) -> Result<B::Built, BuildError> {
-        let pso = match wanted {
-            Wanted::Loaded(pso) => pso,
+    fn load(&self, wanted: &Wanted) -> Result<Arc<Pso>, BuildError> {
+        match wanted {
+            Wanted::Loaded(pso) => Ok(pso.clone()),
             Wanted::Seen(entry) => {
                 let log = self
                     .log
                     .get()
                     .ok_or_else(|| BuildError::from("no log to read the pipeline from"))?;
-                Arc::new(
+                Ok(Arc::new(
                     entry
                         .load(&**log.bytecode())
                         .map_err(|e| BuildError(e.to_string()))?,
-                )
+                ))
             }
-        };
-        match &*pso {
-            Pso::Graphics(desc) => env.graphics(desc),
-            Pso::Compute(desc) => env.compute(desc),
         }
-        .map_err(|e| BuildError(e.to_string()))
+    }
+
+    fn build_tier(env: &B, pso: &Pso, tier: Tier) -> Result<B::Built, PipelineError> {
+        match pso {
+            Pso::Graphics(desc) => env.graphics_tier(desc, tier),
+            Pso::Compute(desc) => env.compute_tier(desc, tier),
+        }
+    }
+
+    fn build_from(&self, key: &PsoKey, env: &B, wanted: Wanted) -> Result<B::Built, BuildError> {
+        let pso = self.load(&wanted)?;
+        let tier = if self.tiers {
+            Tier::Cached
+        } else {
+            Tier::configured()
+        };
+        match Self::build_tier(env, &pso, tier) {
+            Err(e) if e.compile_required() => {
+                let quick = Self::build_tier(env, &pso, Tier::Quick)
+                    .map_err(|e| BuildError(e.to_string()))?;
+                self.upgrades.push(*key, wanted);
+                Ok(quick)
+            }
+            built => built.map_err(|e| BuildError(e.to_string())),
+        }
     }
 }
 
@@ -304,6 +403,7 @@ impl<B: PipelineBuilder> Inner<B> {
 
     fn stop_threads(&self) {
         self.seen.lock().expect("seen channel").take();
+        self.shared.upgrades.stop();
         for thread in self.threads.lock().expect("threads").drain(..) {
             let _ = thread.join();
         }
@@ -457,6 +557,8 @@ impl<B: PipelineBuilder> PipelineService<B> {
             counters: Counters::default(),
             base_weight: config.base_weight,
             weight_per_byte: config.weight_per_byte,
+            tiers: config.upgrade_workers > 0 && Tier::configured() == Tier::Optimized,
+            upgrades: Upgrades::default(),
         });
         let weighing = shared.clone();
         let building = shared.clone();
@@ -482,6 +584,18 @@ impl<B: PipelineBuilder> PipelineService<B> {
                 })
                 .expect("spawning the environment thread"),
         );
+
+        if shared.tiers {
+            for n in 0..config.upgrade_workers {
+                let (shared, queue) = (shared.clone(), queue.clone());
+                threads.push(
+                    std::thread::Builder::new()
+                        .name(format!("leonida-pipeline-optimize-{n}"))
+                        .spawn(move || upgrade_thread(&shared, &queue))
+                        .expect("spawning an optimizing thread"),
+                );
+            }
+        }
 
         let (sender, receiver) = mpsc::channel::<Created>();
         let seen = config.seen.is_some().then_some(sender);
@@ -593,6 +707,8 @@ impl<B: PipelineBuilder> PipelineService<B> {
             record_errors: load(&c.record_errors),
             cache_saves: load(&c.cache_saves),
             replayed: load(&c.replayed) as usize,
+            upgraded: load(&c.upgraded),
+            upgrade_failures: load(&c.upgrade_failures),
         }
     }
 
@@ -838,7 +954,8 @@ fn seen_thread<B: PipelineBuilder>(
         .replayed
         .store(warm.len() as u64, Ordering::Relaxed);
 
-    let mut saved_at = (Instant::now(), queue.stats().built);
+    let progress = || queue.stats().built + shared.counters.upgraded.load(Ordering::Relaxed);
+    let mut saved_at = (Instant::now(), progress());
     let mut swept_at = 0;
     let mut counted_at = Instant::now();
     loop {
@@ -889,7 +1006,7 @@ fn seen_thread<B: PipelineBuilder>(
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
-        let built = queue.stats().built;
+        let built = progress();
         if built != swept_at {
             swept_at = built;
             shared.sweep(queue);
@@ -904,11 +1021,113 @@ fn seen_thread<B: PipelineBuilder>(
         }
     }
     let _ = log.flush();
-    if queue.stats().built != saved_at.1
+    if progress() != saved_at.1
         && let Some(env) = shared.env.get()
         && env.save_cache().is_ok()
     {
         shared.counters.cache_saves.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// How long a pipeline an optimized build replaced is kept: a submission that bound it may still be running.
+const RETIRE_AFTER: Duration = Duration::from_secs(10);
+const UPGRADE_NOTE_EVERY: u64 = 100;
+
+#[cfg(windows)]
+fn lower_priority() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_LOWEST,
+    };
+    // SAFETY: the pseudo handle names the calling thread.
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST) };
+}
+
+#[cfg(not(windows))]
+fn lower_priority() {}
+
+/// Builds optimized the pipelines that were built quick, one at a time, while no build a draw waits for is queued,
+/// and swaps each in.
+fn upgrade_thread<B: PipelineBuilder>(shared: &Shared<B>, queue: &CompileQueue<PsoKey, B::Built>) {
+    lower_priority();
+    let mut retired: VecDeque<(Instant, Arc<B::Built>)> = VecDeque::new();
+    loop {
+        while retired
+            .front()
+            .is_some_and(|(at, _)| at.elapsed() >= RETIRE_AFTER)
+        {
+            retired.pop_front();
+        }
+        let (key, wanted) = {
+            let mut state = shared.upgrades.state.lock().expect("upgrades");
+            if state.stop {
+                return;
+            }
+            match state.waiting.pop_front() {
+                Some(next) => next,
+                None => {
+                    let _ = shared
+                        .upgrades
+                        .ready
+                        .wait_timeout(state, RETIRE_AFTER)
+                        .expect("upgrades");
+                    continue;
+                }
+            }
+        };
+        loop {
+            if shared.upgrades.stopped() {
+                return;
+            }
+            let s = queue.stats();
+            if s.queued == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let Ok(env) = shared.env.wait() else {
+            return;
+        };
+        let name: String = key[..8].iter().map(|b| format!("{b:02x}")).collect();
+        let _slot = wait_for_commit(&name);
+        let started = Instant::now();
+        let built = shared.load(&wanted).and_then(|pso| {
+            Shared::<B>::build_tier(&env, &pso, Tier::Optimized)
+                .map_err(|e| BuildError(e.to_string()))
+        });
+        let counters = &shared.counters;
+        match built {
+            Ok(pipeline) => {
+                if let Some(old) = queue.replace(&key, pipeline) {
+                    retired.push_back((Instant::now(), old));
+                }
+                let done = counters.upgraded.fetch_add(1, Ordering::Relaxed) + 1;
+                if done.is_multiple_of(UPGRADE_NOTE_EVERY) {
+                    let waiting = shared
+                        .upgrades
+                        .state
+                        .lock()
+                        .expect("upgrades")
+                        .waiting
+                        .len();
+                    crate::com::note(format!(
+                        "pipelines: {done} optimized builds swapped in, {waiting} waiting"
+                    ));
+                }
+            }
+            Err(e) => {
+                counters.upgrade_failures.fetch_add(1, Ordering::Relaxed);
+                crate::com::note(format!(
+                    "pipeline {name}: the optimized build failed ({}); the quick one stays",
+                    e.0
+                ));
+            }
+        }
+        if started.elapsed() >= SLOW_BUILD {
+            crate::com::note(format!(
+                "pipeline {name}: optimized in {:.1} s",
+                started.elapsed().as_secs_f64()
+            ));
+        }
     }
 }
 

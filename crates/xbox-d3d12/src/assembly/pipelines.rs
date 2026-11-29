@@ -12,7 +12,9 @@ use crate::compile_queue::{
     BytecodeStore, DirBytecode, DrawPolicy, PipelineBuilder, PipelineHandle, PipelineService,
     PsoKey, Resolved,
 };
-use crate::pipeline::{ComputePsoDesc, CreationStats, GraphicsPsoDesc, Pipeline, PipelineError};
+use crate::pipeline::{
+    ComputePsoDesc, CreationStats, GraphicsPsoDesc, Pipeline, PipelineError, Tier,
+};
 
 /// What the service builds with: the device's `PipelineEnv`, or something that wraps it.
 pub type SharedBuilder = Arc<dyn PipelineBuilder<Built = Arc<Pipeline>>>;
@@ -33,6 +35,30 @@ impl PipelineBuilder for DeviceBuilder {
     fn compute(&self, desc: &ComputePsoDesc) -> Result<Arc<Pipeline>, PipelineError> {
         self.0.compute(desc).inspect_err(|e| {
             com::note(format!("a compute pipeline failed: {e}"));
+        })
+    }
+
+    fn graphics_tier(
+        &self,
+        desc: &GraphicsPsoDesc,
+        tier: Tier,
+    ) -> Result<Arc<Pipeline>, PipelineError> {
+        self.0.graphics_tier(desc, tier).inspect_err(|e| {
+            if !e.compile_required() {
+                com::note(format!("a graphics pipeline failed: {e}"));
+            }
+        })
+    }
+
+    fn compute_tier(
+        &self,
+        desc: &ComputePsoDesc,
+        tier: Tier,
+    ) -> Result<Arc<Pipeline>, PipelineError> {
+        self.0.compute_tier(desc, tier).inspect_err(|e| {
+            if !e.compile_required() {
+                com::note(format!("a compute pipeline failed: {e}"));
+            }
         })
     }
 
@@ -147,6 +173,12 @@ pub fn start(
         .and_then(|v| v.parse::<usize>().ok());
     if let Some(workers) = from_env.or(workers) {
         config.workers = workers.max(1);
+    }
+    if let Some(upgrades) = std::env::var("LEONIDA_PIPELINE_OPTIMIZE_WORKERS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+    {
+        config.upgrade_workers = upgrades;
     }
     PipelineService::start(config, move || Ok(DeviceBuilder(builder)))
 }

@@ -371,6 +371,7 @@ impl Gpu {
                 max_subgroup_size: v13.max_subgroup_size,
                 rect_lists,
                 pipeline_library,
+                cache_control: f13.pipeline_creation_cache_control == vk::TRUE,
             };
             let indexing = f12.runtime_descriptor_array == vk::TRUE
                 && f12.shader_sampled_image_array_non_uniform_indexing == vk::TRUE
@@ -388,6 +389,7 @@ impl Gpu {
             let mut e13 = vk::PhysicalDeviceVulkan13Features::default()
                 .dynamic_rendering(true)
                 .synchronization2(true)
+                .pipeline_creation_cache_control(f13.pipeline_creation_cache_control == vk::TRUE)
                 .subgroup_size_control(f13.subgroup_size_control == vk::TRUE)
                 .compute_full_subgroups(f13.compute_full_subgroups == vk::TRUE);
             let mut e12 = vk::PhysicalDeviceVulkan12Features::default()

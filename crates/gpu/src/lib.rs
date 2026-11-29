@@ -1287,9 +1287,12 @@ impl Gpu {
                     stage = stage.flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS);
                 }
             }
-            let create = vk::ComputePipelineCreateInfo::default()
+            let mut create = vk::ComputePipelineCreateInfo::default()
                 .stage(stage)
                 .layout(scratch.pipeline_layout);
+            if std::env::var_os("GPU_DISABLE_OPTIMIZATION").is_some() {
+                create = create.flags(vk::PipelineCreateFlags::DISABLE_OPTIMIZATION);
+            }
             let started = std::time::Instant::now();
             scratch.pipeline = device
                 .create_compute_pipelines(self.cache, &[create], None)
