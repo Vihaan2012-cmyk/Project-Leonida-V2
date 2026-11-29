@@ -140,7 +140,7 @@ impl Default for ServiceConfig {
             save_every: Duration::from_secs(30),
             prefetch: false,
             replay: false,
-            upgrade_workers: 2,
+            upgrade_workers: 1,
         }
     }
 }
