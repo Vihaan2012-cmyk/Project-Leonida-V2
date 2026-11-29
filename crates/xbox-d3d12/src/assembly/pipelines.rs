@@ -126,6 +126,20 @@ impl PendingPipeline for Created {
     }
 }
 
+/// The most build workers the system's free commit at start allows. NVIDIA's compiler keeps 1 to 2 GiB on every
+/// thread it has compiled on, and three workers took the process up by 11 GiB as the world loaded, past the commit
+/// limit of a machine with 64 GB and a small page file.
+fn workers_for_commit(left: u64) -> usize {
+    const GIB: u64 = 1 << 30;
+    if left < 48 * GIB {
+        1
+    } else if left < 64 * GIB {
+        2
+    } else {
+        3
+    }
+}
+
 /// How the device starts its service.
 pub fn start(
     seen: Option<&PipelinesSeen>,
@@ -147,6 +161,10 @@ pub fn start(
         .and_then(|v| v.parse::<usize>().ok());
     if let Some(workers) = from_env.or(workers) {
         config.workers = workers.max(1);
+    } else {
+        config.workers = config.workers.min(workers_for_commit(
+            crate::compile_queue::commit_left(),
+        ));
     }
     PipelineService::start(config, move || Ok(DeviceBuilder(builder)))
 }

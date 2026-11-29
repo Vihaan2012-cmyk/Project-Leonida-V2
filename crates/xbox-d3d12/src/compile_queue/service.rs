@@ -700,7 +700,7 @@ fn wait_for_commit(name: &str) {
 
 /// What is left of the system's commit limit (RAM and page file).
 #[cfg(windows)]
-fn commit_left() -> u64 {
+pub(crate) fn commit_left() -> u64 {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: a zeroed structure with its length set, which the call fills.
     unsafe {
@@ -715,7 +715,7 @@ fn commit_left() -> u64 {
 }
 
 #[cfg(not(windows))]
-fn commit_left() -> u64 {
+pub(crate) fn commit_left() -> u64 {
     u64::MAX
 }
 
