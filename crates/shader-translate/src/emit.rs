@@ -160,7 +160,7 @@ pub struct VertexOptions {
 /// vertex's outputs: `item_bytes` (16 per output-signature register) at output locations 0 up, as raw words.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EsOptions {
-    /// User SGPRs start at s8, as for the second half.
+    /// User SGPRs start at s8, as for the second half; s*n* reads push word *n*, as the root layout places it.
     pub user_sgprs: u32,
     pub inputs: Vec<VertexInput>,
     pub item_bytes: u32,
@@ -212,7 +212,8 @@ pub struct GsOptions {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MeshOptions {
-    /// User SGPRs start at s8; s0-s7 hold the hardware's values.
+    /// User SGPRs start at s8 (s*n* reads push word *n*, as the root layout places it); s0-s7 hold the hardware's
+    /// values.
     pub user_sgprs: u32,
     pub group_size: u32,
     pub max_vertices: u32,

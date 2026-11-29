@@ -245,7 +245,10 @@ fn mesh_shaders_export_vertices_and_primitives() {
             spirv: &spirv,
             groups: [1, 1, 1],
         };
-        draw(&gpu, first, &pixel, &[f(7.0)], "mesh");
+        // A mesh shader's user data starts at s8, which reads push word 8.
+        let mut user = [0; 9];
+        user[8] = f(7.0);
+        draw(&gpu, first, &pixel, &user, "mesh");
     }
 }
 
@@ -381,6 +384,8 @@ fn merged_vertex_and_geometry_halves_draw_through_lds() {
             buffer: None,
             geometry: Some(&gs),
         };
-        draw(&gpu, first, &pixel, &[f(7.0)], "merged halves");
+        let mut user = [0; 9];
+        user[8] = f(7.0);
+        draw(&gpu, first, &pixel, &user, "merged halves");
     }
 }

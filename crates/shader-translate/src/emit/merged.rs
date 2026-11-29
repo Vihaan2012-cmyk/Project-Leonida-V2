@@ -138,8 +138,8 @@ impl Emitter {
         let scalars: Vec<(u8, Word)> = self.sgpr.iter().map(|(r, v)| (*r, *v)).collect();
         for (reg, var) in scalars {
             let index = u32::from(reg);
-            let value = if (8..8 + user_sgprs.min(32)).contains(&index) {
-                self.push_word(index - 8)?
+            let value = if (8..(8 + user_sgprs).min(32)).contains(&index) {
+                self.push_word(index)?
             } else if reg == 3 {
                 wave_info
             } else if reg == EXEC {
