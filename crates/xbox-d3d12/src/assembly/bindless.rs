@@ -264,6 +264,16 @@ impl Bindless {
         }
     }
 
+    /// Texture slots whose descriptors were released: nothing they held is kept for them, and a later registration
+    /// makes them again.
+    pub fn forget_textures(&self, slots: &[u32]) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        for slot in slots {
+            state.owners.remove(slot);
+            state.evicted.remove(slot);
+        }
+    }
+
     /// The resources whose images `slots` hold.
     pub fn owners_of(&self, slots: &[u32]) -> Vec<ResourceId> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());

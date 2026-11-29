@@ -110,6 +110,11 @@ pub struct Registry {
     changes: Vec<(bool, [u32; 8], u32)>,
     /// Entries the built tables hold, released ones included: they stay until the tables are made again.
     occupied: [usize; 2],
+    /// The T# each scanned heap slot held when last looked at, by its address, and how many slots hold each T#: a
+    /// texture no slot holds any longer is released, as the title streams the world in and writes new descriptors
+    /// over old ones, and its bindless slot is used again. Without this the world outgrew the bindless arrays.
+    held: FastMap<u64, ImageWords>,
+    holders: FastMap<ImageWords, u32>,
 }
 
 impl Registry {
@@ -217,6 +222,46 @@ impl Registry {
                 && let Ok(registration) = self.register_texture(&words)
             {
                 each(slot, registration);
+            }
+        }
+    }
+
+    /// `scan_textures_with` for heap memory at console address `base`, which also releases the textures its slots
+    /// no longer hold, handing each released index to `released`.
+    pub fn track_textures_with(
+        &mut self,
+        base: u64,
+        heap: &[u32],
+        stride: usize,
+        mut each: impl FnMut(Registration),
+        mut released: impl FnMut(u32),
+    ) {
+        let stride = stride.max(8);
+        for (slot, chunk) in heap.chunks_exact(stride).enumerate() {
+            let address = base + (slot * stride * 4) as u64;
+            let words: ImageWords = chunk[..8].try_into().expect("eight words");
+            if self.held.get(&address) == Some(&words) {
+                continue;
+            }
+            if let Some(old) = self.held.remove(&address)
+                && let Some(count) = self.holders.get_mut(&old)
+            {
+                *count -= 1;
+                if *count == 0 {
+                    self.holders.remove(&old);
+                    if let Some(&index) = self.textures.by_key.get(&old)
+                        && self.release_texture(&old)
+                    {
+                        released(index);
+                    }
+                }
+            }
+            if gfx10::is_image(&words)
+                && let Ok(registration) = self.register_texture(&words)
+            {
+                self.held.insert(address, words);
+                *self.holders.entry(words).or_insert(0) += 1;
+                each(registration);
             }
         }
     }

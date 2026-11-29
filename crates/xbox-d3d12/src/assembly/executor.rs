@@ -246,11 +246,21 @@ impl Context<'_> {
                 }
             });
         } else {
-            descriptors.scan_textures_with(words, 8, |_, registration| {
-                if registration.new {
-                    self.asm.bindless.note_texture(registration.index);
-                }
-            });
+            let mut released = Vec::new();
+            descriptors.track_textures_with(
+                start,
+                words,
+                8,
+                |registration| {
+                    if registration.new {
+                        self.asm.bindless.note_texture(registration.index);
+                    }
+                },
+                |index| released.push(index),
+            );
+            if !released.is_empty() {
+                self.asm.bindless.forget_textures(&released);
+            }
         }
     }
 }

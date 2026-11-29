@@ -151,6 +151,18 @@ impl Descriptors {
         self.registry.scan_textures_with(heap, stride, each);
     }
 
+    pub fn track_textures_with(
+        &mut self,
+        base: u64,
+        heap: &[u32],
+        stride: usize,
+        each: impl FnMut(Registration),
+        released: impl FnMut(u32),
+    ) {
+        self.registry
+            .track_textures_with(base, heap, stride, each, released);
+    }
+
     pub fn scan_samplers_with(
         &mut self,
         heap: &[u32],

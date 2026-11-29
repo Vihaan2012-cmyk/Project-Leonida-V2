@@ -171,3 +171,26 @@ fn a_heap_the_game_wrote_itself_is_scanned() {
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].0, 1);
 }
+
+#[test]
+fn a_texture_no_heap_slot_holds_any_longer_is_released() {
+    let mut registry = Registry::new();
+    let a = texture(56, 0x1_0000_0000);
+    let b = texture(56, 0x1_0000_1000);
+    let mut heap = vec![0u32; 24];
+    heap[0..8].copy_from_slice(&a);
+    heap[8..16].copy_from_slice(&a);
+    let mut released = Vec::new();
+    registry.track_textures_with(0x5000, &heap, 8, |_| {}, |i| released.push(i));
+    let index = registry.texture_slot(&a) & images::SLOT_MASK;
+    heap[0..8].copy_from_slice(&b);
+    registry.track_textures_with(0x5000, &heap, 8, |_| {}, |i| released.push(i));
+    assert!(released.is_empty());
+    assert_ne!(registry.texture_slot(&a), 0);
+    heap[8..16].fill(0);
+    registry.track_textures_with(0x5000, &heap, 8, |_| {}, |i| released.push(i));
+    assert_eq!(released, vec![index]);
+    assert_eq!(registry.texture_slot(&a), 0);
+    assert_ne!(registry.texture_slot(&b), 0);
+    assert_eq!(registry.texture_count(), 1);
+}
