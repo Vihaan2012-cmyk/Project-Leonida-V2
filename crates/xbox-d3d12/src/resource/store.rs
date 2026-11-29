@@ -724,6 +724,40 @@ impl Resources {
             _ => self.inside_at(image.address).or(found)?,
         };
         let r = self.items.get(&id)?;
+        Self::view_of(r, image)
+    }
+
+    /// The target a render target or depth view names. Placed targets alias: the title places a depth buffer, a
+    /// colour target and textures over the same memory, and the resource the address finds first may be another
+    /// kind than the view, which bound a colour image as a depth attachment and the GPU faulted writing it. Then
+    /// the live resource of the view's kind and size placed over that memory is taken; `None` when there is none.
+    pub fn target_for(&self, image: &gfx10::Image, depth: bool) -> Option<(&Resource, ViewInfo)> {
+        let fits = |r: &Resource| {
+            r.image
+                .as_ref()
+                .is_some_and(|i| i.aspect.contains(ash::vk::ImageAspectFlags::DEPTH) == depth)
+                && r.desc.width >= u64::from(image.width)
+                && r.desc.height >= image.height
+        };
+        if let Some(found) = self.view_for(image)
+            && fits(found.0)
+        {
+            return Some(found);
+        }
+        let r = self
+            .items
+            .values()
+            .filter(|r| r.memory == image.address && fits(r))
+            .max_by_key(|r| {
+                (
+                    r.desc.width == u64::from(image.width) && r.desc.height == image.height,
+                    r.id,
+                )
+            })?;
+        Self::view_of(r, image)
+    }
+
+    fn view_of<'a>(r: &'a Resource, image: &gfx10::Image) -> Option<(&'a Resource, ViewInfo)> {
         let gpu = r.image.as_ref()?;
         let format = r.desc.format_info().ok()?;
         let mut info = view_info(image, format)?;

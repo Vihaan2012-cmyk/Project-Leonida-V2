@@ -193,7 +193,7 @@ impl GpuImage {
         extra: vk::ImageUsageFlags,
     ) -> Result<GpuImage, ImageError> {
         desc.validate()?;
-        let info = desc.format_info()?;
+        let info = desc.image_format_info()?;
         let usage = usage_for(desc, info) | extra;
         let format = storage_format(h, info, usage);
         let layers = desc.array_size();

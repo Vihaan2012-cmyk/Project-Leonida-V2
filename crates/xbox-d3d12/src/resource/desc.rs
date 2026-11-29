@@ -168,6 +168,22 @@ impl ResourceDesc {
         format::format(self.format).ok_or(DescError::Format(self.format))
     }
 
+    /// The format the GPU image is made in: `format_info`, except that a depth buffer named by a typeless or plain
+    /// 16- or 32-bit format (a depth-stencil view gives it its meaning) is made as the depth format of that size.
+    /// Made as the colour format, the image could not be a depth attachment, and clearing it as one faulted.
+    pub fn image_format_info(&self) -> Result<&'static Format, DescError> {
+        let info = self.format_info()?;
+        if !self.has_flag(ALLOW_DEPTH_STENCIL) || info.kind != format::Kind::Color {
+            return Ok(info);
+        }
+        let depth = match self.format {
+            format::dxgi::R16_TYPELESS | format::dxgi::R16_UNORM => format::dxgi::D16_UNORM,
+            format::dxgi::R32_TYPELESS | format::dxgi::R32_FLOAT => format::dxgi::D32_FLOAT,
+            _ => return Ok(info),
+        };
+        format::format(depth).ok_or(DescError::Format(depth))
+    }
+
     pub fn has_flag(&self, flag: u32) -> bool {
         self.flags & flag != 0
     }

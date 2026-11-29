@@ -140,11 +140,23 @@ impl Context<'_> {
         // SAFETY: a CPU descriptor handle of a heap this layer made is 32 readable bytes.
         let words = unsafe { descriptor::read_slot(handle) };
         let image = gfx10::decode_image(&words)?;
-        let found = self.resources.view_for(&image);
+        let found = self.resources.target_for(&image, depth);
         if super::draw_trace::enabled() {
             super::draw_trace::target(&image, found.as_ref().map(|(r, _)| *r));
         }
-        let (resource, info) = found?;
+        let Some((resource, info)) = found else {
+            if self.resources.view_for(&image).is_some() {
+                com::note_once(format!(
+                    "a {} view at {:#x} ({}x{}) names memory where no {} of that size is placed: not bound",
+                    if depth { "depth" } else { "render target" },
+                    image.address,
+                    image.width,
+                    image.height,
+                    if depth { "depth buffer" } else { "colour target" }
+                ));
+            }
+            return None;
+        };
         let gpu = resource.image.as_ref()?;
         let info = ViewInfo { mips: 1, ..info };
         let aspect = if depth {

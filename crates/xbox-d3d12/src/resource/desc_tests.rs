@@ -258,3 +258,15 @@ fn a_tiled_volume_takes_whole_thick_tiles() {
     desc.depth_or_array_size = 8;
     assert_eq!(desc.allocation_info().unwrap().size, 128 * 1024);
 }
+
+#[test]
+fn a_typeless_depth_buffer_is_made_in_its_depth_format() {
+    let mut desc = ResourceDesc::texture_2d(dxgi::R16_TYPELESS, 32, 8, 1);
+    assert_eq!(desc.image_format_info().unwrap().dxgi, dxgi::R16_TYPELESS);
+    desc.flags |= ALLOW_DEPTH_STENCIL;
+    assert_eq!(desc.image_format_info().unwrap().dxgi, dxgi::D16_UNORM);
+    desc.format = dxgi::R32_TYPELESS;
+    assert_eq!(desc.image_format_info().unwrap().dxgi, dxgi::D32_FLOAT);
+    desc.format = dxgi::R8G8B8A8_TYPELESS;
+    assert_eq!(desc.image_format_info().unwrap().dxgi, dxgi::R8G8B8A8_TYPELESS);
+}
