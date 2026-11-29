@@ -35,7 +35,11 @@ const EXEC: u8 = 126;
 const VCC: u8 = 106;
 const M0: u8 = 124;
 const END: u32 = u32::MAX;
-const ITERATION_LIMIT: u32 = 1 << 20;
+/// The most times a structured loop runs, and the most blocks the dispatcher steps through, per invocation. A loop
+/// whose bounds come from memory the address guard read as zero spun up to 2^20 times per wave inside a mesh
+/// shader, past Windows' two-second GPU timeout, and the device was lost.
+const ITERATION_LIMIT: u32 = 1 << 16;
+const DISPATCH_LIMIT: u32 = 1 << 18;
 /// Heap addresses at or above this read as address 0 (`guarded`): 512 GiB, the end of the console's GPU range
 /// (0x7a00000000 and up) and the largest window an RTX 4060 takes. The window must cover at least this much.
 pub const WINDOW_LIMIT: u64 = 1 << 39;
@@ -1301,7 +1305,7 @@ impl Emitter {
         let one = self.u32c(1);
         let count = ok(self.b.i_add(u32_, None, count, one))?;
         self.store(iterations, count)?;
-        let limit = self.u32c(ITERATION_LIMIT);
+        let limit = self.u32c(DISPATCH_LIMIT);
         let exhausted = ok(self.b.u_greater_than_equal(bool_, None, count, limit))?;
         let next = self.load(current)?;
         let finished = ok(self.b.i_equal(bool_, None, next, end))?;
