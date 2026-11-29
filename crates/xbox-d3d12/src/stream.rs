@@ -197,6 +197,23 @@ pub enum Command {
         z: u32,
         extra: Option<u32>,
     },
+    /// `DispatchMesh` (console slot 129): a mesh draw of this many groups.
+    DispatchMesh {
+        x: u32,
+        y: u32,
+        z: u32,
+    },
+    /// `Write64BitValueBottomOfPipeX` (slot 72): `value` written at GPU address `at` once earlier work is done.
+    WriteValue64 {
+        at: u64,
+        value: u64,
+    },
+    /// `CopyMemoryToMemoryX` (slot 62): `bytes` from GPU address `src` to `dst`.
+    CopyMemory {
+        dst: u64,
+        src: u64,
+        bytes: u64,
+    },
     CopyBufferRegion {
         dst: ComPtr,
         dst_offset: u64,

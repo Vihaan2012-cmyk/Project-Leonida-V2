@@ -299,6 +299,31 @@ fn convert_into(
                     out.commands.push(Command::Dispatch([*x, *y, *z]));
                 }
             }
+            C::DispatchMesh { x, y, z } => {
+                if !skipped(state, r) && pipeline_ready(state, out, false, r) && !left_out(state) {
+                    out.commands.push(Command::DispatchMesh([*x, *y, *z]));
+                }
+            }
+            C::WriteValue64 { at, value } => {
+                if at % 4 == 0 {
+                    out.writes.push((*at, 8));
+                    for (k, word) in [*value as u32, (*value >> 32) as u32].into_iter().enumerate() {
+                        out.commands.push(Command::FillBuffer {
+                            va: at + 4 * k as u64,
+                            bytes: 4,
+                            value: word,
+                        });
+                    }
+                }
+            }
+            C::CopyMemory { dst, src, bytes } => {
+                out.writes.push((*dst, *bytes));
+                out.commands.push(Command::CopyBuffer {
+                    dst: *dst,
+                    src: *src,
+                    bytes: *bytes,
+                });
+            }
             C::CopyBufferRegion {
                 dst,
                 dst_offset,
@@ -660,7 +685,7 @@ fn collect_used(
                     set(current, p);
                 }
             }
-            C::DrawInstanced { .. } | C::DrawIndexedInstanced { .. } => {
+            C::DrawInstanced { .. } | C::DrawIndexedInstanced { .. } | C::DispatchMesh { .. } => {
                 note_use(current, used, false)
             }
             C::Dispatch { .. } => note_use(current, used, true),

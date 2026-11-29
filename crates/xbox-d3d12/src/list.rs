@@ -521,6 +521,41 @@ unsafe extern "win64" fn l_dispatch_x(this: *mut c_void, x: u32, y: u32, z: u32,
     );
 }
 
+/// Console slot 129, `DispatchMesh(x, y, z)` of `ID3D12GraphicsCommandList6`.
+unsafe extern "win64" fn l_dispatch_mesh(this: *mut c_void, x: u32, y: u32, z: u32) {
+    push(this, Command::DispatchMesh { x, y, z });
+}
+
+/// Console slot 62, `CopyMemoryToMemoryX(destination, source, bytes, flags)`: a copy between GPU addresses.
+unsafe extern "win64" fn l_copy_memory(this: *mut c_void, dst: u64, src: u64, bytes: u64, _flags: u32) {
+    if bytes != 0 {
+        push(this, Command::CopyMemory { dst, src, bytes });
+    }
+}
+
+/// Console slot 72, `Write64BitValueBottomOfPipeX(destination, value, flush, flags)`. The game writes 0 with it, a
+/// reset the GPU's own work reads.
+unsafe extern "win64" fn l_write_value_64(this: *mut c_void, at: u64, value: u64, _flush: u32, _flags: u32) {
+    if at != 0 {
+        push(this, Command::WriteValue64 { at, value });
+    }
+}
+
+/// Console slot 86, `CopyResourceX(destination, source, flags)`: `CopyResource` with copy flags. The game calls it
+/// with one resource as both (flags 0x10), an operation in place that has nothing to copy here.
+unsafe extern "win64" fn l_copy_resource_x(
+    this: *mut c_void,
+    dst: *mut c_void,
+    src: *mut c_void,
+    _flags: u32,
+) {
+    if dst == src {
+        return;
+    }
+    // SAFETY: the title's resources, as `CopyResource` takes them.
+    unsafe { l_copy_resource(this, dst, src) };
+}
+
 unsafe extern "win64" fn l_copy_buffer_region(
     this: *mut c_void,
     dst: *mut c_void,
@@ -1306,16 +1341,12 @@ macro_rules! ignored_slot {
 }
 
 ignored_slot!(l_ignored_28, 28);
-ignored_slot!(l_ignored_62, 62);
-ignored_slot!(l_ignored_72, 72);
 ignored_slot!(l_ignored_74, 74);
 ignored_slot!(l_ignored_75, 75);
-ignored_slot!(l_ignored_86, 86);
 ignored_slot!(l_ignored_101, 101);
 ignored_slot!(l_ignored_126, 126);
 ignored_slot!(l_ignored_127, 127);
 ignored_slot!(l_ignored_128, 128);
-ignored_slot!(l_ignored_129, 129);
 ignored_slot!(l_ignored_142, 142);
 
 fn list_vtable(core: &DeviceCore) -> *const usize {
@@ -1376,21 +1407,21 @@ fn list_vtable(core: &DeviceCore) -> *const usize {
         (55, f!(l_discard_resource)),
         (59, f!(l_gpu_event)),
         (61, f!(l_execute_indirect)),
-        (62, f!(l_ignored_62)),
+        (62, f!(l_copy_memory)),
         (70, f!(l_set_depth_bounds)),
         (71, f!(l_write_value)),
-        (72, f!(l_ignored_72)),
+        (72, f!(l_write_value_64)),
         (73, f!(l_wait_value)),
         (74, f!(l_ignored_74)),
         (75, f!(l_ignored_75)),
         (80, f!(l_dispatch_x)),
         (85, f!(l_copy_texture_region)),
-        (86, f!(l_ignored_86)),
+        (86, f!(l_copy_resource_x)),
         (101, f!(l_ignored_101)),
         (126, f!(l_ignored_126)),
         (127, f!(l_ignored_127)),
         (128, f!(l_ignored_128)),
-        (129, f!(l_ignored_129)),
+        (129, f!(l_dispatch_mesh)),
         (131, f!(l_unmeasured_131)),
         (132, f!(l_unmeasured_132)),
         (141, f!(l_set_scratch_buffer)),
