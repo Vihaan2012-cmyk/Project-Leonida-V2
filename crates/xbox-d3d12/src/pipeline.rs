@@ -7,6 +7,7 @@
 
 pub mod cache;
 pub mod feedback;
+pub mod library;
 pub mod shaders;
 pub mod state;
 
@@ -424,6 +425,8 @@ pub struct PipelineEnv {
     pub note: Arc<dyn Fn(&str) + Send + Sync>,
     /// What the driver's creation feedback said about every pipeline built here.
     pub creation: CreationCounters,
+    /// Shader libraries graphics pipelines are linked from, when the device has them.
+    libraries: library::Libraries,
 }
 
 impl PipelineEnv {
@@ -462,6 +465,7 @@ impl PipelineEnv {
             code,
             note: Arc::new(|_| {}),
             creation: CreationCounters::default(),
+            libraries: library::Libraries::default(),
         })
     }
 
@@ -942,25 +946,32 @@ impl PipelineEnv {
                 .logic_op_enable(logic)
                 .logic_op(state::vk_logic_op(t0.logic_op))
                 .attachments(&blends);
-            let mut dynamic = vec![
+            let mut pre_dynamic = vec![
                 vk::DynamicState::VIEWPORT_WITH_COUNT,
                 vk::DynamicState::SCISSOR_WITH_COUNT,
-                vk::DynamicState::BLEND_CONSTANTS,
-                vk::DynamicState::STENCIL_REFERENCE,
             ];
-            if depth_bounds {
-                dynamic.push(vk::DynamicState::DEPTH_BOUNDS);
-            }
             if dynamic_polygon_mode {
-                dynamic.push(vk::DynamicState::POLYGON_MODE_EXT);
+                pre_dynamic.push(vk::DynamicState::POLYGON_MODE_EXT);
             }
+            let mut fragment_dynamic = vec![vk::DynamicState::STENCIL_REFERENCE];
+            if depth_bounds {
+                fragment_dynamic.push(vk::DynamicState::DEPTH_BOUNDS);
+            }
+            let mut outer_dynamic = vec![vk::DynamicState::BLEND_CONSTANTS];
             if !mesh {
-                dynamic.push(vk::DynamicState::PRIMITIVE_TOPOLOGY);
+                outer_dynamic.push(vk::DynamicState::PRIMITIVE_TOPOLOGY);
                 if !bindings.is_empty() {
-                    dynamic.push(vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE);
+                    outer_dynamic.push(vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE);
                 }
             }
-            let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic);
+            let all_dynamic: Vec<_> = pre_dynamic
+                .iter()
+                .chain(&fragment_dynamic)
+                .chain(&outer_dynamic)
+                .copied()
+                .collect();
+            let dynamic =
+                vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&all_dynamic);
             let mut rendering = vk::PipelineRenderingCreateInfo::default()
                 .color_attachment_formats(formats)
                 .depth_attachment_format(if state::is_depth_format(depth_format) {
@@ -993,6 +1004,138 @@ impl PipelineEnv {
                 create = create
                     .vertex_input_state(&input)
                     .input_assembly_state(&assembly);
+            }
+            if features.pipeline_library {
+                let (pre, fragment): (Vec<_>, Vec<_>) = stages
+                    .iter()
+                    .zip(&infos)
+                    .partition(|(s, _)| s.vk_stage != vk::ShaderStageFlags::FRAGMENT);
+                let mut pre_key = Sha256::new();
+                pre_key.update(b"pre-rasterization 1");
+                for (stage, _) in &pre {
+                    pre_key.update(stage.vk_stage.as_raw().to_le_bytes());
+                    pre_key.update(bytemuck_words(&stage.translated.spirv));
+                }
+                pre_key.update(format!(
+                    "{:?} {mesh} {has_geometry} {line} {dynamic_polygon_mode} {} {}",
+                    desc.raster,
+                    topology.as_raw(),
+                    !r.depth_clip && features.depth_clamp
+                ));
+                let mut fragment_key = Sha256::new();
+                fragment_key.update(b"fragment shader 1");
+                for (stage, _) in &fragment {
+                    fragment_key.update(bytemuck_words(&stage.translated.spirv));
+                }
+                fragment_key.update(format!(
+                    "{:?} {depth_bounds} {} {} {}",
+                    desc.depth_stencil,
+                    samples.as_raw(),
+                    desc.sample_mask,
+                    desc.blend.alpha_to_coverage
+                ));
+                let pre_infos: Vec<_> = pre.iter().map(|(_, i)| **i).collect();
+                let fragment_infos: Vec<_> = fragment.iter().map(|(_, i)| **i).collect();
+                let pre_dynamic_info =
+                    vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&pre_dynamic);
+                let fragment_dynamic_info =
+                    vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&fragment_dynamic);
+                let outer_dynamic_info =
+                    vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&outer_dynamic);
+                let library =
+                    |create: vk::GraphicsPipelineCreateInfo<'_>,
+                     part: vk::GraphicsPipelineLibraryFlagsEXT| {
+                        let mut kind =
+                            vk::GraphicsPipelineLibraryCreateInfoEXT::default().flags(part);
+                        let mut view = vk::PipelineRenderingCreateInfo::default();
+                        let create = create
+                            .flags(vk::PipelineCreateFlags::LIBRARY_KHR)
+                            .layout(self.layout)
+                            .push_next(&mut view)
+                            .push_next(&mut kind);
+                        // SAFETY: every borrowed state lives until the call returns.
+                        unsafe {
+                            self.ctx
+                                .device
+                                .create_graphics_pipelines(self.cache.handle(), &[create], None)
+                                .map(|p| p[0])
+                                .map_err(|(_, e)| e)
+                        }
+                    };
+                let pre_library = self.libraries.get_or_build(pre_key.finalize().into(), || {
+                    library(
+                        vk::GraphicsPipelineCreateInfo::default()
+                            .stages(&pre_infos)
+                            .viewport_state(&viewport)
+                            .rasterization_state(&raster)
+                            .dynamic_state(&pre_dynamic_info),
+                        vk::GraphicsPipelineLibraryFlagsEXT::PRE_RASTERIZATION_SHADERS,
+                    )
+                });
+                let fragment_library =
+                    self.libraries
+                        .get_or_build(fragment_key.finalize().into(), || {
+                            library(
+                                vk::GraphicsPipelineCreateInfo::default()
+                                    .stages(&fragment_infos)
+                                    .multisample_state(&multisample)
+                                    .depth_stencil_state(&depth_state)
+                                    .dynamic_state(&fragment_dynamic_info),
+                                vk::GraphicsPipelineLibraryFlagsEXT::FRAGMENT_SHADER,
+                            )
+                        });
+                match (pre_library, fragment_library) {
+                    (Ok(pre_library), Ok(fragment_library)) => {
+                        let libraries = [pre_library, fragment_library];
+                        let mut linked =
+                            vk::PipelineLibraryCreateInfoKHR::default().libraries(&libraries);
+                        let mut outputs = vk::PipelineRenderingCreateInfo::default()
+                            .color_attachment_formats(formats)
+                            .depth_attachment_format(if state::is_depth_format(depth_format) {
+                                depth_format
+                            } else {
+                                vk::Format::UNDEFINED
+                            })
+                            .stencil_attachment_format(if state::has_stencil(depth_format) {
+                                depth_format
+                            } else {
+                                vk::Format::UNDEFINED
+                            });
+                        let mut kind = vk::GraphicsPipelineLibraryCreateInfoEXT::default().flags(
+                            vk::GraphicsPipelineLibraryFlagsEXT::VERTEX_INPUT_INTERFACE
+                                | vk::GraphicsPipelineLibraryFlagsEXT::FRAGMENT_OUTPUT_INTERFACE,
+                        );
+                        let mut create = vk::GraphicsPipelineCreateInfo::default()
+                            .multisample_state(&multisample)
+                            .color_blend_state(&blend)
+                            .dynamic_state(&outer_dynamic_info)
+                            .layout(self.layout)
+                            .push_next(&mut outputs)
+                            .push_next(&mut kind)
+                            .push_next(&mut linked);
+                        if !mesh {
+                            create = create
+                                .vertex_input_state(&input)
+                                .input_assembly_state(&assembly);
+                        }
+                        // SAFETY: every borrowed state lives until the call returns.
+                        let made = unsafe {
+                            self.ctx
+                                .device
+                                .create_graphics_pipelines(self.cache.handle(), &[create], None)
+                                .map(|p| p[0])
+                        };
+                        match made {
+                            Ok(pipeline) => return Ok(pipeline),
+                            Err((_, e)) => self.note(&format!(
+                                "linking a pipeline from its libraries failed ({e}); it is built whole"
+                            )),
+                        }
+                    }
+                    (Err(e), _) | (_, Err(e)) => self.note(&format!(
+                        "a shader library failed to build ({e}); its pipeline is built whole"
+                    )),
+                }
             }
             // SAFETY: every borrowed state lives until the call returns.
             let built = unsafe {
@@ -1112,14 +1255,19 @@ impl PipelineEnv {
 
 impl Drop for PipelineEnv {
     fn drop(&mut self) {
-        // SAFETY: nothing builds pipelines from the layouts once the environment is gone.
+        // SAFETY: nothing builds pipelines from the layouts or links the libraries once the environment is gone.
         unsafe {
+            self.libraries.destroy(&self.ctx.device);
             self.ctx.device.destroy_pipeline_layout(self.layout, None);
             self.ctx
                 .device
                 .destroy_descriptor_set_layout(self.empty_set, None);
         }
     }
+}
+
+fn bytemuck_words(words: &[u32]) -> Vec<u8> {
+    words.iter().flat_map(|w| w.to_le_bytes()).collect()
 }
 
 fn sample_flags(count: u32) -> vk::SampleCountFlags {

@@ -301,6 +301,9 @@ impl Gpu {
             let mut interlock = vk::PhysicalDeviceFragmentShaderInterlockFeaturesEXT::default();
             let mut atomics64 = vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT::default();
             let mut state3 = vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT::default();
+            let mut gpl = vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT::default();
+            let has_gpl = has(&extensions, ash::ext::graphics_pipeline_library::NAME)
+                && has(&extensions, ash::khr::pipeline_library::NAME);
             let (has_bary, has_mesh, has_interlock, has_atomics) = (
                 has(&extensions, ash::khr::fragment_shader_barycentric::NAME),
                 has(&extensions, ash::ext::mesh_shader::NAME),
@@ -328,10 +331,16 @@ impl Gpu {
             if has_rect_lists {
                 query = query.push_next(&mut state3);
             }
+            if has_gpl {
+                query = query.push_next(&mut gpl);
+            }
             instance.get_physical_device_features2(physical, &mut query);
             let base = query.features;
             let rect_lists =
                 has_rect_lists && state3.extended_dynamic_state3_polygon_mode == vk::TRUE;
+            let pipeline_library = has_gpl
+                && gpl.graphics_pipeline_library == vk::TRUE
+                && std::env::var("LEONIDA_PIPELINE_LIBRARY").map_or(true, |v| v != "0");
             let mut v13 = vk::PhysicalDeviceVulkan13Properties::default();
             let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut v13);
             instance.get_physical_device_properties2(physical, &mut props2);
@@ -361,6 +370,7 @@ impl Gpu {
                 min_subgroup_size: v13.min_subgroup_size,
                 max_subgroup_size: v13.max_subgroup_size,
                 rect_lists,
+                pipeline_library,
             };
             let indexing = f12.runtime_descriptor_array == vk::TRUE
                 && f12.shader_sampled_image_array_non_uniform_indexing == vk::TRUE
@@ -420,6 +430,8 @@ impl Gpu {
                 .shader_image_int64_atomics(true);
             let mut e_state3 = vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT::default()
                 .extended_dynamic_state3_polygon_mode(true);
+            let mut e_gpl = vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT::default()
+                .graphics_pipeline_library(true);
             let memory_extensions = memory::MemoryExtensions::available(&instance, physical);
             let mut e_priority =
                 vk::PhysicalDeviceMemoryPriorityFeaturesEXT::default().memory_priority(true);
@@ -498,6 +510,11 @@ impl Gpu {
                 chain = chain.push_next(&mut e_state3);
                 add(ash::nv::fill_rectangle::NAME);
                 add(ash::ext::extended_dynamic_state3::NAME);
+            }
+            if pipeline_library {
+                chain = chain.push_next(&mut e_gpl);
+                add(ash::khr::pipeline_library::NAME);
+                add(ash::ext::graphics_pipeline_library::NAME);
             }
             let device = instance.create_device(
                 physical,

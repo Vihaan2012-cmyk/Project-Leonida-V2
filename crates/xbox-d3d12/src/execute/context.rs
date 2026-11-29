@@ -28,6 +28,9 @@ pub struct Features {
     /// `VK_NV_fill_rectangle` with the polygon mode dynamic (`VK_EXT_extended_dynamic_state3`): the console's rect
     /// lists are drawn as the rectangles they describe rather than as one of their halves.
     pub rect_lists: bool,
+    /// `VK_EXT_graphics_pipeline_library`: graphics pipelines are linked from shader libraries built once per
+    /// shader and state, which pipelines that share a pixel or vertex shader reuse (`pipeline::library`).
+    pub pipeline_library: bool,
 }
 
 pub struct VkContext {
@@ -224,6 +227,7 @@ impl VkContext {
                 min_subgroup_size: v13.min_subgroup_size,
                 max_subgroup_size: v13.max_subgroup_size,
                 rect_lists,
+                pipeline_library: false,
             };
             let indexing = f12.runtime_descriptor_array == vk::TRUE
                 && f12.shader_sampled_image_array_non_uniform_indexing == vk::TRUE;

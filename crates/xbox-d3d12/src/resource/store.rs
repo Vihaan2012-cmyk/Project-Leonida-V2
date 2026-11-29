@@ -367,7 +367,14 @@ impl Resources {
                 while end < last && !self.space().is_bound(end) {
                     end += PAGE;
                 }
-                self.space().map_host(at, end - at, SyncPolicy::Always)?;
+                // Out of memory to back it, the buffer is still made: the title cannot take the failure (it read
+                // through the missing resource and stopped), and its pages are bound when memory is found for them
+                // (`map_host` again on a later placement).
+                if let Err(e) = self.space().map_host(at, end - at, SyncPolicy::Always) {
+                    crate::com::note_once(format!(
+                        "a placed buffer's pages could not be backed ({e}); it is made over unbound pages"
+                    ));
+                }
                 at = end;
             }
             self.space().mark_hot(va, size);

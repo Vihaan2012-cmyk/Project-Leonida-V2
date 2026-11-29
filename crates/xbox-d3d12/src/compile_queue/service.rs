@@ -275,7 +275,7 @@ struct Inner<B: PipelineBuilder> {
     skip: AtomicBool,
     prefetch: bool,
     /// The pipelines draws waited for, this session and earlier ones (`pipelines-used` beside the seen log).
-    used: Option<UsedLog>,
+    used: Option<Arc<UsedLog>>,
     seen: Mutex<Option<mpsc::Sender<Created>>>,
     threads: Mutex<Vec<JoinHandle<()>>>,
 }
@@ -462,10 +462,10 @@ impl<B: PipelineBuilder> PipelineService<B> {
         let used = config.seen.as_ref().map(|(path, _)| {
             let log = UsedLog::open(&path.with_file_name("pipelines-used"));
             crate::com::note(format!(
-                "pipelines: {} that earlier sessions drew with are built as soon as the game creates them",
+                "pipelines: {} that earlier sessions drew with are built from the log at start",
                 log.earlier_count()
             ));
-            log
+            Arc::new(log)
         });
         if let Some((path, bytecode)) = config.seen {
             let shared = shared.clone();
@@ -474,6 +474,7 @@ impl<B: PipelineBuilder> PipelineService<B> {
                 keep: config.keep_sessions,
                 save_every: config.save_every,
                 replay: config.replay,
+                used: used.clone(),
             };
             threads.push(
                 std::thread::Builder::new()
@@ -677,11 +678,12 @@ fn private_bytes() -> u64 {
 }
 
 /// What the log thread keeps, how often it saves the cache, and whether it builds what earlier sessions created.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct LogSettings {
     keep: u64,
     save_every: Duration,
     replay: bool,
+    used: Option<Arc<UsedLog>>,
 }
 
 /// Opens the log, queues what earlier sessions created, then writes what this session creates and saves the
@@ -698,6 +700,7 @@ fn seen_thread<B: PipelineBuilder>(
         keep,
         save_every,
         replay,
+        used,
     } = settings;
     let log = match SeenLog::open(path, bytecode, keep) {
         Ok(log) => Arc::new(log),
@@ -711,11 +714,19 @@ fn seen_thread<B: PipelineBuilder>(
         }
     };
     let _ = shared.log.set(log.clone());
-    let warm = if replay {
-        log.warm_list()
-    } else {
-        Default::default()
+    // Without the whole replay, the pipelines earlier sessions drew with are built from the log at once, before
+    // the game gets to create them.
+    let warm: Vec<SeenEntry> = match (replay, &used) {
+        (true, _) => log.warm_list().to_vec(),
+        (false, Some(used)) => log
+            .warm_list()
+            .iter()
+            .filter(|entry| used.used_before(&entry.key))
+            .cloned()
+            .collect(),
+        (false, None) => Vec::new(),
     };
+    let warm = &warm[..];
     {
         let mut descs = shared.descs.lock().expect("descriptions");
         for entry in warm {
