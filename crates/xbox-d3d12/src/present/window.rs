@@ -214,6 +214,8 @@ struct App {
     modifiers: ModifiersState,
     capture: Capture,
     motion: MotionAccumulator,
+    /// Kept above other windows; F9 switches it.
+    on_top: bool,
 }
 
 fn native_of(window: &Window) -> Result<NativeWindow, String> {
@@ -346,9 +348,11 @@ impl ApplicationHandler<Command> for App {
                 }
                 attributes = attributes.with_active(false);
                 // A test window left running never takes the mouse from whoever is using the computer, and stays
-                // in sight above their other windows (`LEONIDA_WINDOW_ON_TOP=0` lets it go behind them).
+                // in sight when another window is clicked; F9 lets other windows go over it (and back), and
+                // `LEONIDA_WINDOW_ON_TOP=0` starts it that way.
                 self.options.capture_cursor = false;
-                if std::env::var("LEONIDA_WINDOW_ON_TOP").map_or(true, |v| v != "0") {
+                self.on_top = std::env::var("LEONIDA_WINDOW_ON_TOP").map_or(true, |v| v != "0");
+                if self.on_top {
                     attributes = attributes.with_window_level(WindowLevel::AlwaysOnTop);
                 }
             }
@@ -490,6 +494,16 @@ impl ApplicationHandler<Command> for App {
                 if alt_enter || event.logical_key == Key::Named(NamedKey::F11) {
                     self.toggle();
                 }
+                if event.logical_key == Key::Named(NamedKey::F9)
+                    && let Some(w) = &self.window
+                {
+                    self.on_top = !self.on_top;
+                    w.set_window_level(if self.on_top {
+                        WindowLevel::AlwaysOnTop
+                    } else {
+                        WindowLevel::Normal
+                    });
+                }
             }
             _ => {}
         }
@@ -540,6 +554,7 @@ impl WindowHost {
                     modifiers: ModifiersState::default(),
                     capture: Capture::new(release_on_escape),
                     motion: MotionAccumulator::default(),
+                    on_top: false,
                 };
                 let _ = event_loop.run_app(&mut app);
             })

@@ -160,7 +160,16 @@ enum Heat {
     Hot(u16),
     /// Reset last time it was looked at: the next query says how densely it is written now.
     Probing,
+    /// Found unwritten by this many queries in a row; past `QUIET_AFTER` it is queried only every `QUIET_EVERY`
+    /// scans (`Scanner::quiet`).
+    Idle(u8),
 }
+
+/// Queries in a row that find a tile unwritten before it is queried less often.
+const QUIET_AFTER: u8 = 16;
+/// How often a quiet tile is queried, in scans: its writes are found that many submissions late at most. What the
+/// GPU reads as buffers is asked about at every submission all the same (`AddressSpace::verify_reads`).
+const QUIET_EVERY: u32 = 8;
 
 /// How hot each tile of a memory object is.
 #[derive(Default)]
@@ -184,6 +193,11 @@ impl Tiles {
 #[derive(Default)]
 pub(super) struct Scanner {
     counts: Vec<u32>,
+    /// Quiet tiles are queried only every `QUIET_EVERY` scans: the system walks every page it is asked about, so
+    /// asking about all the game's memory at every submission costs milliseconds.
+    pub(super) quiet: bool,
+    /// Scans so far, which spreads the quiet tiles' queries over the rounds.
+    pub(super) round: u32,
 }
 
 impl Scanner {
@@ -214,16 +228,23 @@ impl Scanner {
         self.counts.clear();
         self.counts.resize((last - first + 1) as usize, 0);
         let mark = out.len();
+        let (quiet, round) = (self.quiet, self.round);
+        let resting = |tile: u64, heat: Heat| {
+            quiet
+                && matches!(heat, Heat::Idle(n) if n >= QUIET_AFTER)
+                && (round.wrapping_add(tile as u32)) % QUIET_EVERY != 0
+        };
+        let skipped = |tile: u64, heat: Heat| {
+            matches!(heat, Heat::Hot(age) if age < PROBE_AFTER) || resting(tile, heat)
+        };
         let mut tile = first;
         while tile <= last {
-            if matches!(tiles.heat[tile as usize], Heat::Hot(age) if age < PROBE_AFTER) {
+            if skipped(tile, tiles.heat[tile as usize]) {
                 tile += 1;
                 continue;
             }
             let mut end = tile;
-            while end < last
-                && !matches!(tiles.heat[end as usize + 1], Heat::Hot(age) if age < PROBE_AFTER)
-            {
+            while end < last && !skipped(end + 1, tiles.heat[end as usize + 1]) {
                 end += 1;
             }
             let (lo, _) = span(tile);
@@ -237,6 +258,9 @@ impl Scanner {
         }
         for tile in first..=last {
             let count = self.counts[(tile - first) as usize];
+            if resting(tile, tiles.heat[tile as usize]) {
+                continue;
+            }
             let heat = &mut tiles.heat[tile as usize];
             let (lo, hi) = span(tile);
             let whole = match *heat {
@@ -256,7 +280,11 @@ impl Scanner {
                     *heat = Heat::Cold(0);
                     false
                 }
-                Heat::Cold(streak) if count >= DENSE_PAGES => {
+                Heat::Cold(_) | Heat::Idle(_) if count >= DENSE_PAGES => {
+                    let streak = match *heat {
+                        Heat::Cold(streak) => streak,
+                        _ => 0,
+                    };
                     *heat = if streak + 1 >= DENSE_STREAK {
                         Heat::Hot(0)
                     } else {
@@ -264,8 +292,16 @@ impl Scanner {
                     };
                     false
                 }
-                Heat::Cold(_) => {
+                Heat::Cold(_) | Heat::Idle(_) if count > 0 => {
                     *heat = Heat::Cold(0);
+                    false
+                }
+                Heat::Cold(_) => {
+                    *heat = Heat::Idle(1);
+                    false
+                }
+                Heat::Idle(n) => {
+                    *heat = Heat::Idle(n.saturating_add(1));
                     false
                 }
             };

@@ -562,10 +562,11 @@ impl Gpu {
                 vulkan,
                 handles,
                 separate_bind_queue,
+                // The story's world registers more than 25000 texture descriptors as it streams in.
                 image_array: (per_stage_images / 9)
                     .min(per_stage_storage / 15)
-                    .clamp(0, 16384),
-                sampler_array: (per_stage_samplers / 2).clamp(0, 16384),
+                    .clamp(0, 65536),
+                sampler_array: (per_stage_samplers / 2).clamp(0, 65536),
                 partially_bound: indexing,
                 sampler_min_max: min_max,
                 optional,

@@ -1,5 +1,6 @@
 use super::desc::*;
 use crate::descriptor::format::dxgi;
+use crate::resource::tiling::swizzle;
 
 #[test]
 fn a_buffer_is_rounded_to_64_kib() {
@@ -230,4 +231,25 @@ fn each_swizzle_mode_detiles_what_the_tiling_formula_places() {
         }
         assert_eq!(layout.detile(0, 0, &memory).unwrap(), rows, "{mode:?}");
     }
+}
+
+#[test]
+fn a_tiled_volume_takes_whole_thick_tiles() {
+    let mut desc = ResourceDesc::texture_2d(dxgi::R16_FLOAT, 256, 32, 1);
+    desc.dimension = Dimension::Texture3D;
+    desc.depth_or_array_size = 8;
+    desc.layout = Layout::Swizzle(swizzle::SW_4KB_S);
+    desc.alignment = SMALL_ALIGNMENT;
+    assert_eq!(desc.allocation_info().unwrap().size, 256 * 1024);
+    desc.format = dxgi::R16G16B16A16_FLOAT;
+    desc.width = 32;
+    desc.height = 64;
+    desc.depth_or_array_size = 32;
+    assert_eq!(desc.allocation_info().unwrap().size, 512 * 1024);
+    desc.layout = Layout::RowMajor;
+    desc.format = dxgi::R16_FLOAT;
+    desc.width = 256;
+    desc.height = 32;
+    desc.depth_or_array_size = 8;
+    assert_eq!(desc.allocation_info().unwrap().size, 128 * 1024);
 }

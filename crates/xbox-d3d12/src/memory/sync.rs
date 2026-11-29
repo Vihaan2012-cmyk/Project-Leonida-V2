@@ -28,7 +28,7 @@
 
 use ash::vk;
 
-use super::dirty::{RangeSet, Scanner, coalesce, intersect, subtract};
+use super::dirty::{RangeSet, Scanner, WATCH_PAGE, coalesce, intersect, subtract};
 use super::transfer::Copies;
 use super::*;
 
@@ -80,6 +80,13 @@ const UNSEEN: u64 = u64::MAX;
 /// every 32 submissions.
 const SCAN_BUDGET: u64 = 8 << 20;
 
+/// `LEONIDA_SCAN_EVERY=1`: every write-watched tile is asked about at every submission, as before quiet tiles
+/// were asked about less often.
+fn scan_every() -> bool {
+    static EVERY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *EVERY.get_or_init(|| std::env::var("LEONIDA_SCAN_EVERY").is_ok_and(|v| v == "1"))
+}
+
 /// `LEONIDA_SCAN=whole`: scanned memory is copied whole at every submission again, as before scanning, for
 /// telling a fault scanning brings from others.
 fn scan_whole() -> bool {
@@ -128,6 +135,26 @@ impl SyncState {
 
 impl AddressSpace {
     /// Tells a mirrored window the CPU wrote `va..va + len`. The CPU's bytes win over the GPU's results there.
+    /// Applies the host writes the memory hooks queued (`hooks::queue_host_write`). `plan_uploads` does too, so
+    /// nothing is uploaded without them; calling it earlier lets the images made from that memory see them.
+    pub fn apply_host_writes(&mut self) {
+        let mut writes = super::hooks::take_host_writes();
+        if writes.is_empty() {
+            return;
+        }
+        writes.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(writes.len());
+        for (va, len) in writes {
+            match merged.last_mut() {
+                Some((_, hi)) if va <= *hi => *hi = (*hi).max(va + len),
+                _ => merged.push((va, va + len)),
+            }
+        }
+        for (lo, hi) in merged {
+            self.mark_dirty(lo, hi - lo);
+        }
+    }
+
     pub fn mark_dirty(&mut self, va: u64, len: u64) {
         if self.backing == Backing::Mirrored {
             let state = &mut self.sync;
@@ -171,11 +198,12 @@ impl AddressSpace {
 
     /// Everything the CPU wrote since the last call, as sorted ranges of game addresses, without what the GPU
     /// wrote and the CPU has not seen.
-    /// Hashes the parts of `SyncPolicy::Scanned` memory in `ranges` (`(va, len)`, what the GPU reads as buffers
-    /// in this submission: vertex, index and constant buffers, root views, indirect arguments) and has every
-    /// piece that changed copied with this submission, so what a draw reads is never older than the CPU's last
-    /// write, wherever the round of `scan_changed` is.
-    pub fn verify_scanned(&mut self, ranges: &[(u64, u64)]) {
+    /// Makes sure what the GPU reads as buffers in this submission (`ranges`, `(va, len)`: vertex, index and
+    /// constant buffers, root views, indirect arguments) is copied if the CPU wrote it, whatever the rounds of
+    /// the scans say: write-watched memory is asked about for exactly those pages (quiet tiles may not be in
+    /// this submission's scan), and mirrored `SyncPolicy::Scanned` memory is hashed. A buffer read late (indirect
+    /// arguments, addresses) can lose the device.
+    pub fn verify_reads(&mut self, ranges: &[(u64, u64)]) {
         if self.backing != Backing::Mirrored || ranges.is_empty() {
             return;
         }
@@ -188,7 +216,25 @@ impl AddressSpace {
                 let Some(memory) = self.memories.get(&extent.memory) else {
                     continue;
                 };
-                if memory.policy != SyncPolicy::Scanned || memory.mirror.is_none() {
+                if memory.mirror.is_none() {
+                    continue;
+                }
+                if memory.policy == SyncPolicy::WriteWatch && self.sync.scanner.quiet {
+                    // Asks the write watch about exactly what is read: its quiet tile may not be asked about in
+                    // this submission's scan. The pages found are reset, so the scan does not report them again.
+                    let host = memory.host + extent.memory_offset;
+                    let a = (host + (from - start)) / WATCH_PAGE * WATCH_PAGE;
+                    let b = (host + (to - start)).div_ceil(WATCH_PAGE) * WATCH_PAGE;
+                    let (a, b) = (a.max(host), b.min(host + extent.len));
+                    if let Some(pages) = super::dirty::fetch(a, b) {
+                        changed.extend(pages.iter().map(|&p| {
+                            let at = start + (p as u64 - host);
+                            (at, (at + WATCH_PAGE).min(start + extent.len))
+                        }));
+                    }
+                    continue;
+                }
+                if memory.policy != SyncPolicy::Scanned || self.spill {
                     continue;
                 }
                 let host = memory.host + extent.memory_offset;
@@ -229,7 +275,8 @@ impl AddressSpace {
     /// Hashes the next part of the memory mapped with `SyncPolicy::Scanned` and returns the window ranges whose
     /// bytes changed since they were last hashed, or were never hashed.
     fn scan_changed(&mut self) -> Vec<(u64, u64)> {
-        if scan_whole() {
+        // With spilling, scanned memory is all read in place from system memory (`import`).
+        if scan_whole() || self.spill {
             return Vec::new();
         }
         let scanned: Vec<(u64, u64, u64, u64, u64)> = self
@@ -299,6 +346,8 @@ impl AddressSpace {
 
     fn collect_dirty(&mut self) -> Vec<(u64, u64)> {
         let state = &mut self.sync;
+        state.scanner.quiet = !scan_every();
+        state.scanner.round = state.scanner.round.wrapping_add(1);
         let mut explicit = state.dirty.take();
         let mut implicit = Vec::new();
         let mut host_runs = Vec::new();
@@ -355,6 +404,7 @@ impl AddressSpace {
         if self.sync.plan.is_some() {
             return;
         }
+        self.apply_host_writes();
         let runs = self.collect_dirty();
         let state = &mut self.sync;
         let touched = intersect(&runs, &state.gpu_ever);

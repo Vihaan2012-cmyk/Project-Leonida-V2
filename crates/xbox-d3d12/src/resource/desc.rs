@@ -307,6 +307,48 @@ impl ResourceDesc {
         )?)
     }
 
+    /// A volume's bytes in the console's thick tiles, which its packs hold: every mip padded to whole tiles of the
+    /// GFX10 thick block (addrlib's `Block1K_3d`, doubled in height and depth for 4 KiB and quadrupled for 64 KiB).
+    /// Measured on the package's three volumes (one mip each, 4 KiB tiles): R16 256x32x8 takes 256 KiB and
+    /// RGBA16F 32x32x32 and 32x64x32 their texels; the title reads the whole of one, and a smaller answer stopped it
+    /// on its check of compressed block bounds. `D` modes (thin) and 256-byte tiles are left to the row-major sum.
+    fn thick_volume_bytes(&self, info: &Format) -> Option<u64> {
+        if self.dimension != Dimension::Texture3D || info.block[0] != info.block[1] {
+            return None;
+        }
+        let Layout::Swizzle(number) = self.layout else {
+            return None;
+        };
+        let scale: [u32; 3] = match number {
+            4 | 5 | 7 | 20 | 21 | 23 => [0, 1, 1],
+            8 | 9 | 11 | 16 | 17 | 19 | 24 | 25 | 27 => [2, 2, 2],
+            _ => return None,
+        };
+        const BLOCK_1K: [[u32; 3]; 5] = [[16, 8, 8], [8, 8, 8], [8, 8, 4], [8, 4, 4], [4, 4, 4]];
+        if !info.bytes.is_power_of_two() || info.bytes > 16 {
+            return None;
+        }
+        let base = BLOCK_1K[info.bytes.trailing_zeros() as usize];
+        let tile = [0, 1, 2].map(|i| base[i] << scale[i]);
+        let tile_bytes = u64::from(tile[0] * tile[1] * tile[2] * info.bytes);
+        let extent = [
+            (self.width as u32).div_ceil(info.block[0]),
+            self.height.div_ceil(info.block[1]),
+            self.depth(),
+        ];
+        Some(
+            (0..self.mips())
+                .map(|mip| {
+                    [0, 1, 2]
+                        .map(|i| u64::from((extent[i] >> mip).max(1).div_ceil(tile[i])))
+                        .iter()
+                        .product::<u64>()
+                        * tile_bytes
+                })
+                .sum(),
+        )
+    }
+
     /// Bytes and alignment of the memory it needs.
     pub fn allocation_info(&self) -> Result<AllocationInfo, DescError> {
         self.validate()?;
@@ -330,7 +372,9 @@ impl ResourceDesc {
         } else {
             self.alignment.max(BUFFER_ALIGNMENT)
         };
-        let bytes = if self.storage() != Storage::RowMajor
+        let bytes = if let Some(bytes) = self.thick_volume_bytes(info) {
+            bytes
+        } else if self.storage() != Storage::RowMajor
             && info.block[0] == info.block[1]
             && info.bytes.is_power_of_two()
             && info.bytes <= 16

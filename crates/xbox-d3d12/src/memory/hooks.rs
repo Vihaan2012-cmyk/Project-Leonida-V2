@@ -56,6 +56,22 @@ pub trait GpuMemoryHooks: Send + Sync {
 
 static HOOKS: RwLock<Option<Arc<dyn GpuMemoryHooks>>> = RwLock::new(None);
 
+/// Host writes reported through the hooks and not applied to the address space yet.
+static HOST_WRITES: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+
+pub(super) fn queue_host_write(va: u64, len: u64) {
+    if len > 0 {
+        HOST_WRITES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((va, len));
+    }
+}
+
+pub(super) fn take_host_writes() -> Vec<(u64, u64)> {
+    std::mem::take(&mut *HOST_WRITES.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
 /// Makes `hooks` what the shims call, replacing any earlier ones.
 pub fn install(hooks: Arc<dyn GpuMemoryHooks>) {
     *HOOKS.write().unwrap_or_else(PoisonError::into_inner) = Some(hooks);
@@ -133,8 +149,11 @@ impl GpuMemoryHooks for AddressSpaceHooks {
         result.and(ended)
     }
 
+    /// Queued rather than applied: the host writes asset pages from its loading threads while a submission
+    /// holds the address space through its recording and GPU wait, and a load must not wait for that. The next
+    /// submission applies the queue (`AddressSpace::apply_host_writes`) before anything reads the bytes.
     fn host_written(&self, va: u64, len: u64) {
-        self.space().mark_dirty(va, len);
+        queue_host_write(va, len);
     }
 
     fn window(&self) -> (u64, u64) {

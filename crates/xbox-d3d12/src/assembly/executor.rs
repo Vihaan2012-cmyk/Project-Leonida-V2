@@ -711,8 +711,9 @@ impl Assembly {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner),
         );
-        if !host_writes.is_empty() {
+        {
             let mut space = resources.space();
+            space.apply_host_writes();
             for &(va, len) in &host_writes {
                 space.mark_dirty(va, len);
             }
@@ -797,7 +798,7 @@ impl Assembly {
         for &(start, len) in writes.iter().chain(&hot) {
             space.mark_hot(start, len);
         }
-        space.verify_scanned(&buffer_reads(&converted, &hot));
+        space.verify_reads(&buffer_reads(&converted, &hot));
         let backing = space.backing();
         let layout = self.pipelines.layout;
         let set = self.bindless.set;
