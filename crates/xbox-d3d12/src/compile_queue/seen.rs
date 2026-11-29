@@ -29,6 +29,10 @@ const VERSION: u32 = 2;
 const HEADER: usize = 8;
 const SESSION: u8 = 1;
 const PIPELINE: u8 = 2;
+/// A pipeline an earlier session recorded, created again: its key alone, which moves it to this session. Writing
+/// every description again each session wrote over a hundred megabytes at every start and grew the file to half a
+/// gigabyte, which the next start read back whole.
+const TOUCH: u8 = 3;
 const GRAPHICS: u8 = 1;
 const COMPUTE: u8 = 2;
 
@@ -528,6 +532,8 @@ struct Appender {
     pending: Vec<u8>,
     recorded: HashSet<PsoKey>,
     stored: HashSet<PsoKey>,
+    /// The pipelines the file describes already: this session touches them instead of describing them again.
+    known: HashSet<PsoKey>,
 }
 
 impl Appender {
@@ -592,6 +598,14 @@ impl SeenLog {
                     latest.insert(key, (session, position, payload[32..].into()));
                     position += 1;
                 }
+                TOUCH if payload.len() == 32 => {
+                    let key: PsoKey = payload.try_into().expect("32 bytes");
+                    if let Some(entry) = latest.get_mut(&key) {
+                        entry.0 = session;
+                        entry.1 = position;
+                        position += 1;
+                    }
+                }
                 _ => {}
             }
         }
@@ -641,6 +655,7 @@ impl SeenLog {
         file.write_all(&frame(SESSION, &now.to_le_bytes()))
             .map_err(io)?;
 
+        let known: HashSet<PsoKey> = ordered.iter().map(|(key, _)| *key).collect();
         ordered.sort_by_key(|(_, (session, position, _))| (std::cmp::Reverse(*session), *position));
         let warm = ordered
             .into_iter()
@@ -656,6 +671,7 @@ impl SeenLog {
                 pending: Vec::new(),
                 recorded: HashSet::new(),
                 stored: HashSet::new(),
+                known,
             }),
         })
     }
@@ -688,6 +704,13 @@ impl SeenLog {
         let mut appender = self.appender.lock().expect("seen log");
         if !appender.recorded.insert(key) {
             return Ok(false);
+        }
+        if appender.known.contains(&key) {
+            appender.pending.extend(frame(TOUCH, &key));
+            if appender.pending.len() >= WRITE_BATCH {
+                appender.write_pending().map_err(|e| self.io_error(e))?;
+            }
+            return Ok(true);
         }
         for code in pso.bytecodes().into_iter().filter(|c| !c.is_empty()) {
             let hash: PsoKey = Sha256::digest(&code.0).into();
@@ -759,5 +782,36 @@ mod tests {
     #[test]
     fn the_bounds_flag_changes_the_pipeline_key() {
         assert_ne!(roundtrip(true).key(), roundtrip(false).key());
+    }
+
+    #[test]
+    fn a_pipeline_created_again_is_touched_not_described_again() {
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-tmp/seen-touch");
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("pipelines-seen");
+        let _ = std::fs::remove_file(&path);
+        let store: Arc<dyn BytecodeStore> = Arc::new(MemoryBytecode::default());
+        let root = Arc::new(RootSignature {
+            version: RootVersion::V1_0,
+            parameters: Vec::new(),
+            static_samplers: Vec::new(),
+            flags: 0,
+        });
+        let pso = Pso::Graphics(Box::new(GraphicsPsoDesc::new(root)));
+        let first = SeenLog::open(&path, store.clone(), 8).unwrap();
+        assert!(first.record(&pso).unwrap());
+        first.flush().unwrap();
+        drop(first);
+        let described = std::fs::metadata(&path).unwrap().len();
+        let second = SeenLog::open(&path, store.clone(), 8).unwrap();
+        assert!(second.record(&pso).unwrap());
+        second.flush().unwrap();
+        drop(second);
+        let grew = std::fs::metadata(&path).unwrap().len() - described;
+        assert!(grew < 64, "a second session wrote {grew} bytes");
+        let third = SeenLog::open(&path, store, 8).unwrap();
+        assert_eq!(third.warm_list().len(), 1);
+        assert_eq!(third.warm_list()[0].session, 2);
+        assert_eq!(read_entries(&path).len(), 1);
     }
 }

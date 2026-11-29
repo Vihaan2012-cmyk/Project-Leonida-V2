@@ -217,6 +217,10 @@ impl BcPackError {
 pub struct DecodeOptions {
     /// Use built-in history entries upstream marks provisional (fitted, not verified). Off in `Default`.
     pub allow_provisional: bool,
+    /// Predict from the mid-range default where a block needs a built-in history entry nobody has recovered,
+    /// instead of failing the chunk: those blocks come out approximate, the rest of the texture exact. Off in
+    /// `Default`; the runtime turns it on, since a failed chunk leaves the whole read failed.
+    pub approximate_unknown: bool,
 }
 
 impl DecodeOptions {
@@ -228,6 +232,8 @@ impl DecodeOptions {
             .get_or_init(|| std::env::var("LEONIDA_BCPACK_PROVISIONAL").map_or(true, |v| v != "0"));
         DecodeOptions {
             allow_provisional: allow,
+            approximate_unknown: std::env::var("LEONIDA_BCPACK_APPROXIMATE")
+                .map_or(true, |v| v != "0"),
         }
     }
 }

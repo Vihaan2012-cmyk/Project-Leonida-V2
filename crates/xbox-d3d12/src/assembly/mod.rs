@@ -26,6 +26,7 @@ pub mod bridge;
 mod devmethods;
 pub(crate) mod draw_trace;
 mod executor;
+mod fallback;
 pub mod frames;
 pub mod gpu;
 pub mod hooks;

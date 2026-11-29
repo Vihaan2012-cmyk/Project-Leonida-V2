@@ -398,6 +398,7 @@ impl Gpu {
                 .shader_sampled_image_array_non_uniform_indexing(indexing)
                 .shader_storage_image_array_non_uniform_indexing(storage)
                 .sampler_filter_minmax(min_max)
+                .scalar_block_layout(f12.scalar_block_layout == vk::TRUE)
                 .draw_indirect_count(f12.draw_indirect_count == vk::TRUE);
             let mut e11 = vk::PhysicalDeviceVulkan11Features::default()
                 .shader_draw_parameters(f11.shader_draw_parameters == vk::TRUE);

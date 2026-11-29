@@ -270,6 +270,7 @@ struct Types {
     ptr_storage_u32: Word,
     ptr_workgroup_u32: Word,
     ptr_heap_u32: Word,
+    ptr_heap_uvec4: Word,
     ptr_push_u32: Word,
     ptr_private_u32: Word,
 }
@@ -279,6 +280,11 @@ struct Emitter {
     glsl: Word,
     t: Types,
     constants: HashMap<(u8, u64), Word>,
+    /// The value of each 64-bit constant made, by its id.
+    const64: HashMap<Word, u64>,
+    /// 64-bit sums of a value and constants: `(base, offset)` by the sum's id, so loads from one base at
+    /// consecutive offsets are made as one vector load.
+    offsets: HashMap<Word, (Word, u64)>,
     sgpr: BTreeMap<u8, Word>,
     vgpr: BTreeMap<u8, Word>,
     scc: Word,
@@ -625,6 +631,11 @@ fn build(function: &Function, entry: Entry<'_>) -> Result<Vec<u32>, EmitError> {
         } else {
             0
         },
+        ptr_heap_uvec4: if heap_mode {
+            b.type_pointer(None, StorageClass::PhysicalStorageBuffer, uvec4)
+        } else {
+            0
+        },
         ptr_push_u32: if heap_mode {
             b.type_pointer(None, StorageClass::PushConstant, u32_)
         } else {
@@ -725,6 +736,8 @@ fn build(function: &Function, entry: Entry<'_>) -> Result<Vec<u32>, EmitError> {
         glsl,
         t,
         constants: HashMap::new(),
+        const64: HashMap::new(),
+        offsets: HashMap::new(),
         sgpr,
         vgpr,
         scc,
@@ -958,10 +971,17 @@ impl Emitter {
 
     fn u64c(&mut self, value: u64) -> Word {
         let ty = self.t.u64_;
-        *self
+        let id = *self
             .constants
             .entry((1, value))
-            .or_insert_with(|| self.b.constant_bit64(ty, value))
+            .or_insert_with(|| self.b.constant_bit64(ty, value));
+        self.const64.insert(id, value);
+        id
+    }
+
+    /// `value` as a base and a constant offset, as far as its 64-bit sums are known.
+    fn base_offset(&self, value: Word) -> (Word, u64) {
+        self.offsets.get(&value).copied().unwrap_or((value, 0))
     }
 
     fn f32c(&mut self, value: f32) -> Word {
@@ -1380,6 +1400,55 @@ impl Emitter {
         ))
     }
 
+    /// The words at `addresses`, four at a time where four of them are one base at consecutive offsets: a scalar
+    /// load of eight dwords was eight address sums, pointers and loads, and the largest programs ran to tens of
+    /// megabytes of SPIR-V that the driver took seconds to compile.
+    fn wide_loads(&mut self, addresses: &[Word]) -> Result<Vec<Word>, EmitError> {
+        let mut loaded = Vec::with_capacity(addresses.len());
+        let mut at = 0;
+        while at < addresses.len() {
+            let (base, first) = self.base_offset(addresses[at]);
+            let run = addresses[at..]
+                .iter()
+                .take(4)
+                .enumerate()
+                .take_while(|(k, a)| self.base_offset(**a) == (base, first + 4 * *k as u64))
+                .count();
+            if run == 4 && first % 4 == 0 {
+                let u64_ = self.t.u64_;
+                let address = if first == 0 {
+                    base
+                } else {
+                    let offset = self.u64c(first);
+                    ok(self.b.i_add(u64_, None, base, offset))?
+                };
+                let heap = self.heap.expect("heap mode");
+                let sum = ok(self.b.i_add(u64_, None, heap, address))?;
+                let pointer = ok(self.b.convert_u_to_ptr(self.t.ptr_heap_uvec4, None, sum))?;
+                let vector = ok(self.b.load(
+                    self.t.uvec4,
+                    None,
+                    pointer,
+                    Some(rspirv::spirv::MemoryAccess::ALIGNED),
+                    [Operand::LiteralBit32(4)],
+                ))?;
+                for k in 0..4 {
+                    loaded.push(ok(self.b.composite_extract(
+                        self.t.u32_,
+                        None,
+                        vector,
+                        [k],
+                    ))?);
+                }
+                at += 4;
+            } else {
+                loaded.push(self.heap_load(addresses[at])?);
+                at += 1;
+            }
+        }
+        Ok(loaded)
+    }
+
     fn heap_store(&mut self, address: Word, value: Word) -> Result<(), EmitError> {
         let ptr = self.heap_pointer(address)?;
         ok(self.b.store(
@@ -1401,10 +1470,7 @@ impl Emitter {
         self.selection(merge)?;
         ok(self.b.branch_conditional(condition, then, merge, []))?;
         self.begin(then)?;
-        let mut loaded = Vec::new();
-        for address in addresses {
-            loaded.push(self.heap_load(*address)?);
-        }
+        let loaded = self.wide_loads(addresses)?;
         let end = self.label;
         ok(self.b.branch(merge))?;
         self.begin(merge)?;
@@ -2570,7 +2636,18 @@ impl Emitter {
             Bin::FAdd | Bin::FSub | Bin::FMul | Bin::FMin | Bin::FMax => {
                 self.float_binary(op, a, b)?
             }
-            Bin::Add64 => ok(self.b.i_add(u64_, None, a, b))?,
+            Bin::Add64 => {
+                let sum = ok(self.b.i_add(u64_, None, a, b))?;
+                let (base, constant) = match (self.const64.get(&a), self.const64.get(&b)) {
+                    (_, Some(&c)) => (a, c),
+                    (Some(&c), None) => (b, c),
+                    (None, None) => return Ok(sum),
+                };
+                let (root, offset) = self.base_offset(base);
+                self.offsets
+                    .insert(sum, (root, offset.wrapping_add(constant)));
+                sum
+            }
             Bin::DAdd => {
                 self.b.capability(Capability::Float64);
                 let f64_ = self.b.type_float(64, None);

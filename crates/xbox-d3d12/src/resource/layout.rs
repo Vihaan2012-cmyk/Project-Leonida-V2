@@ -95,7 +95,11 @@ pub fn compact_layout(
         });
     }
     let tile = mode.tile_bytes();
-    let half_bits = if mode == TileMode::Sw4kS { 6 } else { 8 };
+    let half_bits = match mode {
+        TileMode::Sw4kS => 6,
+        TileMode::Sw64kD => 8,
+        TileMode::Sw256S | TileMode::Sw256D => 4,
+    };
     let max_tail = mode.max_tail_mips();
     let (micro_w, micro_h) = (
         1u32 << (half_bits - log / 2),

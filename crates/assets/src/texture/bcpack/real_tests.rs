@@ -216,6 +216,7 @@ fn mip_zero_downsamples_to_mip_one_on_real_pools() {
         for (label, allow) in [("strict", false), ("provisional", true)] {
             let opts = DecodeOptions {
                 allow_provisional: allow,
+                approximate_unknown: false,
             };
             let mut stats = survey(&file, opts, 400, &["BC1", "BC3", "BC4", "BC5"]);
             report(&format!("{rel} [{label}]"), &mut stats);
@@ -243,6 +244,7 @@ fn decode_speed_on_real_chunks() {
         let pool = Pool::parse(&file).unwrap();
         let opts = DecodeOptions {
             allow_provisional: true,
+            approximate_unknown: false,
         };
         let mut per: BTreeMap<u8, (usize, usize, f64)> = BTreeMap::new();
         for c in pool.chunks().iter().filter(|c| (1..=5).contains(&c.codec)) {
@@ -313,6 +315,7 @@ fn bc7_mip_chains(file: &[u8], per_pool: usize) -> ChainStats {
         .unwrap()
         .with_bcpack_options(DecodeOptions {
             allow_provisional: true,
+            approximate_unknown: false,
         });
     let mut st = ChainStats::default();
     let mut cache = ChunkCache::new();
@@ -397,10 +400,12 @@ fn bc7_history_chunks_and_mip_agreement_on_real_pools() {
             let size = c.size as usize;
             let strict = DecodeOptions {
                 allow_provisional: false,
+                approximate_unknown: false,
             };
             s_ok += usize::from(super::decode_with(BcPackCodec::Bc7, raw, size, &strict).is_ok());
             let loose = DecodeOptions {
                 allow_provisional: true,
+                approximate_unknown: false,
             };
             match super::decode_with(BcPackCodec::Bc7, raw, size, &loose) {
                 Ok(_) => p_ok += 1,

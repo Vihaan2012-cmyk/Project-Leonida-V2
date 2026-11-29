@@ -332,6 +332,7 @@ fn unknown_and_provisional_history_follow_the_options() {
     );
     let loose = DecodeOptions {
         allow_provisional: true,
+        approximate_unknown: false,
     };
     assert_eq!(rebuild(&syms, &mut out, &hist, &loose, None), Ok(2));
     assert_eq!(out, expected(&specs));
@@ -413,6 +414,7 @@ fn the_public_entry_uses_the_fitted_history() {
     );
     let loose = DecodeOptions {
         allow_provisional: true,
+        approximate_unknown: false,
     };
     let got = decode_with(BcPackCodec::Bc6h, &packed, 48, &loose).unwrap();
     assert_eq!(got.data, expected(&specs));

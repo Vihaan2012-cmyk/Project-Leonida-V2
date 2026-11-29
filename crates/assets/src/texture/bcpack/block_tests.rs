@@ -198,6 +198,7 @@ fn a_provisional_history_entry_is_refused_unless_allowed_and_counted() {
     );
     let opts = DecodeOptions {
         allow_provisional: true,
+        approximate_unknown: false,
     };
     let d = decode_with(BcPackCodec::Bc1, &packed, n * 8, &opts).unwrap();
     assert_eq!(d.data, blocks);
@@ -215,6 +216,7 @@ fn an_unrecovered_history_entry_is_refused_even_when_provisional_is_allowed() {
     let packed = pack(BcPackCodec::Bc4, &lanes, 1);
     let opts = DecodeOptions {
         allow_provisional: true,
+        approximate_unknown: false,
     };
     assert_eq!(
         decode_with(BcPackCodec::Bc4, &packed, 8, &opts),
@@ -465,6 +467,7 @@ fn bc3_history_entries_are_provisional_only() {
     ));
     let opts = DecodeOptions {
         allow_provisional: true,
+        approximate_unknown: false,
     };
     let d = decode_with(BcPackCodec::Bc3, &packed, 16, &opts).unwrap();
     assert_eq!(d.provisional_blocks, 1);

@@ -136,8 +136,13 @@ fn the_swizzle_values_the_title_writes_choose_how_texels_are_read() {
         with_layout(Layout::Swizzle(10)).storage(),
         Storage::Tiled(TileMode::Sw64kD)
     );
-    // The 1D unordered-access texture, and what a render or depth target is suggested.
-    for mode in [2, 24, 27] {
+    // The 1D unordered-access texture takes the 256-byte display tile.
+    assert_eq!(
+        with_layout(Layout::Swizzle(2)).storage(),
+        Storage::Tiled(TileMode::Sw256D)
+    );
+    // What a render or depth target is suggested.
+    for mode in [24, 27] {
         assert_eq!(
             with_layout(Layout::Swizzle(mode)).storage(),
             Storage::Unsupported(mode)

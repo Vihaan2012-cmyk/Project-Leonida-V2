@@ -216,6 +216,7 @@ fn bootstrap(items: &mut [Item], tab: &Table) {
         let mut out = vec![0u8; nxt.model.n * 16];
         let opts = DecodeOptions {
             allow_provisional: true,
+            approximate_unknown: false,
         };
         rebuild(
             &nxt.lanes,
@@ -260,6 +261,7 @@ fn evaluate(items: &[Item], tab: &Table, label: &str) {
         let mut trace = Trace::default();
         let opts = DecodeOptions {
             allow_provisional: true,
+            approximate_unknown: false,
         };
         rebuild(&it.lanes, &mut out, &hist, &opts, Some(&mut trace)).unwrap();
         let Some(target) = &it.target else {

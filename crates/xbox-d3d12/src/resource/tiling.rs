@@ -24,6 +24,11 @@ pub mod swizzle {
 pub enum TileMode {
     Sw4kS,
     Sw64kD,
+    /// The 256-byte tiles of the `S` and `D` families: the first eight address bits of their 4 KiB and 64 KiB
+    /// patterns, the micro tile the larger tiles are made of. Measured on no game texture yet; the title asks
+    /// for `256B_D` (mode 2) at one site.
+    Sw256S,
+    Sw256D,
 }
 
 const PATTERNS_4K: [[i8; 12]; 5] = [
@@ -48,6 +53,8 @@ impl TileMode {
         match number {
             swizzle::SW_4KB_S => Some(TileMode::Sw4kS),
             swizzle::SW_64KB_D => Some(TileMode::Sw64kD),
+            swizzle::SW_256B_S => Some(TileMode::Sw256S),
+            swizzle::SW_256B_D => Some(TileMode::Sw256D),
             _ => None,
         }
     }
@@ -56,6 +63,8 @@ impl TileMode {
         match self {
             TileMode::Sw4kS => swizzle::SW_4KB_S,
             TileMode::Sw64kD => swizzle::SW_64KB_D,
+            TileMode::Sw256S => swizzle::SW_256B_S,
+            TileMode::Sw256D => swizzle::SW_256B_D,
         }
     }
 
@@ -63,6 +72,7 @@ impl TileMode {
         match self {
             TileMode::Sw4kS => 4096,
             TileMode::Sw64kD => 65536,
+            TileMode::Sw256S | TileMode::Sw256D => 256,
         }
     }
 
@@ -71,6 +81,7 @@ impl TileMode {
         match self {
             TileMode::Sw4kS => 8,
             TileMode::Sw64kD => 12,
+            TileMode::Sw256S | TileMode::Sw256D => 0,
         }
     }
 
@@ -86,6 +97,8 @@ impl TileMode {
         Some(match self {
             TileMode::Sw4kS => &PATTERNS_4K[row],
             TileMode::Sw64kD => &PATTERNS_64K[row],
+            TileMode::Sw256S => &PATTERNS_4K[row][..8],
+            TileMode::Sw256D => &PATTERNS_64K[row][..8],
         })
     }
 }

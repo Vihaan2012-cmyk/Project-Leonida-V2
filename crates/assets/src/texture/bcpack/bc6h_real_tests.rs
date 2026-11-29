@@ -29,6 +29,7 @@ fn bc6h_history_use_on_real_chunks() {
     }
     let opts = DecodeOptions {
         allow_provisional: true,
+        approximate_unknown: false,
     };
     let (mut chunks, mut lanes_ok, mut selfc) = (0, 0, 0);
     let mut entries: BTreeMap<i16, usize> = BTreeMap::new();

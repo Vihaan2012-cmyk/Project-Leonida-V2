@@ -385,6 +385,10 @@ pub(super) fn rebuild(
                     v
                 }
                 Entry::Provisional(_) => return Err(unknown(HistoryStatus::Provisional, de)),
+                Entry::Unknown if opts.approximate_unknown => {
+                    tainted[i].0 = true;
+                    MID_ENDPOINTS
+                }
                 Entry::Unknown => return Err(missing(i, de)),
             }
         };
@@ -404,6 +408,10 @@ pub(super) fn rebuild(
                     v
                 }
                 Entry::Provisional(_) => return Err(unknown(HistoryStatus::Provisional, di)),
+                Entry::Unknown if opts.approximate_unknown => {
+                    tainted[i].1 = true;
+                    MID_INDICES
+                }
                 Entry::Unknown => return Err(missing(i, di)),
             }
         };

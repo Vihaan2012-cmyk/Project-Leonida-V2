@@ -570,6 +570,7 @@ fn blocks_predicted_from_history_entries_rebuild_and_are_marked_provisional() {
     }
     let opts = DecodeOptions {
         allow_provisional: true,
+        approximate_unknown: false,
     };
     let got = decode(&specs, encode_lanes(&specs, &dists), opts).unwrap();
     assert_eq!(got.data, expected(&specs));
@@ -611,6 +612,7 @@ fn inferred_signatures_need_the_provisional_option() {
         lanes,
         DecodeOptions {
             allow_provisional: true,
+            approximate_unknown: false,
         },
     )
     .unwrap();

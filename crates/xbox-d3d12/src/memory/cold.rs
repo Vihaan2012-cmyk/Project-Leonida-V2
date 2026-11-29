@@ -180,12 +180,21 @@ impl AddressSpace {
         }
         let hi = va + len;
         let t = &mut self.temp;
-        let mut fresh = RangeSet::default();
-        fresh.add(va, hi);
+        // The gaps between the hot pieces, in one pass: taking each hot piece out of a set of the whole range one
+        // at a time was the submission thread's largest cost while a game streamed textures over memory of
+        // thousands of small hot pieces.
+        let mut gaps = Vec::new();
+        let mut at = va;
         for (a, b) in t.hot.pieces(va, hi) {
-            fresh.remove(a, b);
+            if a > at {
+                gaps.push((at, a));
+            }
+            at = at.max(b);
         }
-        for (a, b) in fresh.take() {
+        if at < hi {
+            gaps.push((at, hi));
+        }
+        for (a, b) in gaps {
             if !covers(&t.cold, a, b) {
                 t.cold.add(a, b);
                 t.due = true;

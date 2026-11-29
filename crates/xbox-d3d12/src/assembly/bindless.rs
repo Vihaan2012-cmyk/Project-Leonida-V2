@@ -121,6 +121,9 @@ pub struct Bindless {
     reduction: bool,
     anisotropy: bool,
     state: Mutex<State>,
+    /// What every element holds until a texture or sampler is written there (`fallback`).
+    fallback: Option<super::fallback::Fallback>,
+    handles: crate::memory::Handles,
 }
 
 fn view_of(ty: ImageType) -> Option<View> {
@@ -183,7 +186,16 @@ impl Bindless {
                     .descriptor_pool(pool)
                     .set_layouts(&layouts),
             )?[0];
+            let fallback = super::fallback::Fallback::new(&gpu.handles, &device);
+            match &fallback {
+                Some(fallback) => fallback.fill(&device, set, count),
+                None => com::note_once(
+                    "the bindless fallback images could not be made: unwritten slots stay unwritten",
+                ),
+            }
             Ok(Bindless {
+                fallback,
+                handles: gpu.handles.clone(),
                 device,
                 instance: gpu.ctx.instance.clone(),
                 physical: gpu.ctx.physical,
@@ -481,6 +493,9 @@ impl Bindless {
                     continue;
                 }
             };
+            if let Some(fallback) = &self.fallback {
+                fallback.writes_at(index, &mut infos);
+            }
             infos.push((
                 images::binding(view_kind, entry.number),
                 index,
@@ -606,6 +621,9 @@ impl Drop for Bindless {
             }
             self.device.destroy_descriptor_pool(self.pool, None);
             self.device.destroy_descriptor_set_layout(self.layout, None);
+            if let Some(fallback) = self.fallback.as_mut() {
+                fallback.destroy(&self.handles, &self.device);
+            }
         }
     }
 }
