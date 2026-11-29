@@ -641,14 +641,8 @@ impl Assembly {
         static TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let tick = TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let used = self.bindless.take_feedback();
-        let descriptors = self.descriptors();
-        for &slot in &used {
-            if let Some(entry) = descriptors.registry.texture(slot)
-                && let Some((resource, _)) = resources.view_for(&entry.image)
-            {
-                let id = resource.id;
-                resources.mark_used(id, tick);
-            }
+        for id in self.bindless.owners_of(&used) {
+            resources.mark_used(id, tick);
         }
         self.bindless.revive(&used);
         if !tick.is_multiple_of(SWEEP) || tick <= IDLE || !texture_eviction() {
@@ -659,15 +653,7 @@ impl Assembly {
         if idle.is_empty() {
             return;
         }
-        let mut slots = Vec::new();
-        for (slot, entry) in descriptors.registry.texture_slots() {
-            if let Some((resource, _)) = resources.view_for(&entry.image)
-                && idle.contains(&resource.id)
-            {
-                slots.push(slot);
-            }
-        }
-        drop(descriptors);
+        let slots = self.bindless.slots_of(&idle);
         self.bindless.evict_slots(&slots);
         let mut freed = 0;
         for id in idle {

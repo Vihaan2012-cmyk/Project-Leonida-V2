@@ -314,7 +314,10 @@ impl GpuImage {
                 usage,
                 mutable_format: flags.contains(vk::ImageCreateFlags::MUTABLE_FORMAT),
             };
-            made.to_general(h)?;
+            if let Err(e) = made.to_general(h) {
+                made.destroy(h);
+                return Err(e);
+            }
             Ok(made)
         }
     }

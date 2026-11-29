@@ -110,6 +110,10 @@ struct State {
     /// Slots whose texture's image was let go (`evict_slots`): they show the fallback and are not made again until
     /// a program uses them (`revive`).
     evicted: std::collections::HashSet<u32>,
+    /// The resource whose image each written slot holds. Feedback marks it, and eviction resets exactly its slots:
+    /// the title places textures again over the same memory, so the resource an address finds now is not always the
+    /// one a slot was written with.
+    owners: std::collections::HashMap<u32, ResourceId>,
     made_samplers: Vec<vk::Sampler>,
 }
 
@@ -252,11 +256,32 @@ impl Bindless {
         unsafe { self.device.update_descriptor_sets(&writes, &[]) };
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         for &slot in slots {
+            state.owners.remove(&slot);
             state.evicted.insert(slot);
             if !state.pending_textures.contains(&slot) {
                 state.pending_textures.push(slot);
             }
         }
+    }
+
+    /// The resources whose images `slots` hold.
+    pub fn owners_of(&self, slots: &[u32]) -> Vec<ResourceId> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        slots
+            .iter()
+            .filter_map(|s| state.owners.get(s).copied())
+            .collect()
+    }
+
+    /// The slots that hold the image of one of `ids`.
+    pub fn slots_of(&self, ids: &std::collections::HashSet<ResourceId>) -> Vec<u32> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .owners
+            .iter()
+            .filter(|(_, owner)| ids.contains(owner))
+            .map(|(slot, _)| *slot)
+            .collect()
     }
 
     /// Lets evicted slots that programs used be made again.
@@ -586,6 +611,7 @@ impl Bindless {
             if let Some(fallback) = &self.fallback {
                 fallback.writes_at(index, &mut infos);
             }
+            state.owners.insert(index, resource.id);
             infos.push((
                 images::binding(view_kind, entry.number),
                 index,
