@@ -659,6 +659,7 @@ impl Resources {
     /// `GetCopyableFootprints` pitches) and writes them to the image. Block-compressed and uncompressed colour
     /// formats only.
     pub fn upload_texture(&self, id: ResourceId) -> Result<(), ResourceError> {
+        TEXTURE_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let r = self.texture(id)?;
         let (desc, image) = (&r.desc, r.image.as_ref().expect("checked"));
         if r.origin != Origin::Placed {
@@ -1119,6 +1120,13 @@ fn note_separate_alias(va: u64, old: &ResourceDesc, new: &ResourceDesc) {
             old.layout
         ));
     }
+}
+
+static TEXTURE_READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Textures read from game memory into their images since the last call, for the submission timings.
+pub fn take_texture_reads() -> u64 {
+    TEXTURE_READS.swap(0, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// `ranges` sorted with overlapping and touching ones joined.

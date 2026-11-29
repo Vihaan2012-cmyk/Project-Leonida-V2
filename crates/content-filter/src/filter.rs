@@ -86,9 +86,32 @@ struct Range {
     verdict: Verdict,
 }
 
+/// Hashes a resource id with one multiply: the map is asked about every resource a frame uses, and the default
+/// hasher's rounds showed in the submission thread's profile.
+#[derive(Default)]
+struct IdHasher(u64);
+
+impl std::hash::Hasher for IdHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(8) ^ u64::from(b)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.0 = (self.0 ^ value).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+
+type IdMap<V> = HashMap<ResourceId, V, std::hash::BuildHasherDefault<IdHasher>>;
+
 #[derive(Debug, Default)]
 struct State {
-    resources: HashMap<ResourceId, Tracked>,
+    resources: IdMap<Tracked>,
     /// Hidden ranges by start and owner: placed resources alias, so two may start at one address.
     ranges: BTreeMap<(u64, ResourceId), Range>,
     longest: u64,

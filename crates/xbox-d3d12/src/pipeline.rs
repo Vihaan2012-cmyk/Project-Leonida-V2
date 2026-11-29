@@ -1066,6 +1066,7 @@ impl PipelineEnv {
                     library(
                         vk::GraphicsPipelineCreateInfo::default()
                             .stages(&pre_infos)
+                            .input_assembly_state(&assembly)
                             .viewport_state(&viewport)
                             .rasterization_state(&raster)
                             .dynamic_state(&pre_dynamic_info),
@@ -1105,7 +1106,11 @@ impl PipelineEnv {
                             vk::GraphicsPipelineLibraryFlagsEXT::VERTEX_INPUT_INTERFACE
                                 | vk::GraphicsPipelineLibraryFlagsEXT::FRAGMENT_OUTPUT_INTERFACE,
                         );
-                        let mut create = vk::GraphicsPipelineCreateInfo::default()
+                        // A mesh pipeline has no vertex input, but NVIDIA's driver reads the input assembly
+                        // state of every linked pipeline (a null one stopped it), so it gets an empty one.
+                        let create = vk::GraphicsPipelineCreateInfo::default()
+                            .vertex_input_state(&input)
+                            .input_assembly_state(&assembly)
                             .multisample_state(&multisample)
                             .color_blend_state(&blend)
                             .dynamic_state(&outer_dynamic_info)
@@ -1113,11 +1118,6 @@ impl PipelineEnv {
                             .push_next(&mut outputs)
                             .push_next(&mut kind)
                             .push_next(&mut linked);
-                        if !mesh {
-                            create = create
-                                .vertex_input_state(&input)
-                                .input_assembly_state(&assembly);
-                        }
                         // SAFETY: every borrowed state lives until the call returns.
                         let made = unsafe {
                             self.ctx

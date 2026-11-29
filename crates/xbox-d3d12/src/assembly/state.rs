@@ -183,7 +183,7 @@ impl ExecTimings {
         let ms = |d: Duration| d.as_secs_f64() * 1000.0 / f64::from(n);
         format!(
             "{} submissions, ms each: prepare {:.2}, convert {:.2}, bindless {:.2}, memory {:.2}, record {:.2}, \
-             end {:.2}, submit {:.2}, gpu {:.2}, finish {:.2}, total {:.2}; uploads {:.1} MiB each",
+             end {:.2}, submit {:.2}, gpu {:.2}, finish {:.2}, total {:.2}; uploads {:.1} MiB each; textures read              from memory {:.1} each",
             self.submissions,
             ms(self.prepare),
             ms(self.convert),
@@ -195,7 +195,8 @@ impl ExecTimings {
             ms(self.gpu),
             ms(self.finish),
             ms(self.total),
-            self.uploaded as f64 / f64::from(n) / (1 << 20) as f64
+            self.uploaded as f64 / f64::from(n) / (1 << 20) as f64,
+            crate::resource::store::take_texture_reads() as f64 / f64::from(n)
         )
     }
 }

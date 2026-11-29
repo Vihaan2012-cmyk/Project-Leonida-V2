@@ -543,12 +543,12 @@ impl Bindless {
                     return Ok(());
                 }
             };
-            let (textures, samplers) = (tables.textures.clone(), tables.samplers.clone());
+            let (textures, samplers) = (&tables.textures, &tables.samplers);
             let mut slot = state.textures.take();
-            let first = self.table_buffer(&mut slot, &textures);
+            let first = self.table_buffer(&mut slot, textures);
             state.textures = slot;
             let mut slot = state.samplers.take();
-            let second = self.table_buffer(&mut slot, &samplers);
+            let second = self.table_buffer(&mut slot, samplers);
             state.samplers = slot;
             buffers.push((images::TEXTURE_TABLE, first?, (textures.len() * 4) as u64));
             buffers.push((images::SAMPLER_TABLE, second?, (samplers.len() * 4) as u64));
