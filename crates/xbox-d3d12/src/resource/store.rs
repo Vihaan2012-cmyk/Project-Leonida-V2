@@ -780,7 +780,18 @@ impl Resources {
             self.space().rebase_writes(r.memory, r.size);
         }
         let handles = self.handles();
-        let mut parts = Vec::new();
+        let mut parts = Batch::default();
+        if r.size >= BIG_UPLOAD {
+            crate::com::note_once(format!(
+                "a texture of {} MiB is read from memory ({}x{}x{}, {} mips): uploaded in batches of {} MiB",
+                r.size >> 20,
+                desc.width,
+                desc.height,
+                desc.depth_or_array_size,
+                desc.mips(),
+                BIG_UPLOAD >> 20
+            ));
+        }
         if desc.is_tiled() {
             let array = desc.array_layout()?;
             for slice in 0..desc.array_size() {
@@ -788,7 +799,7 @@ impl Resources {
                     let rows = array
                         .detile(slice, mip, memory)
                         .ok_or(ResourceError::NoGuestMemory(id))?;
-                    parts.push((mip, slice, rows));
+                    parts.push(image, &handles, (mip, slice, rows))?;
                 }
             }
         } else {
@@ -812,10 +823,10 @@ impl Resources {
                         .ok_or(ResourceError::NoGuestMemory(id))?;
                     rows.extend_from_slice(row);
                 }
-                parts.push((mip, slice, rows));
+                parts.push(image, &handles, (mip, slice, rows))?;
             }
         }
-        image.upload_all(&handles, &parts)?;
+        parts.flush(image, &handles)?;
         if crate::assembly::big_texture_pixels()
             .is_some_and(|least| desc.width * u64::from(desc.height) >= least)
         {
@@ -1225,6 +1236,40 @@ fn note_separate_alias(va: u64, old: &ResourceDesc, new: &ResourceDesc) {
             old.flags,
             old.layout
         ));
+    }
+}
+
+/// How many bytes of detiled texels one upload holds at most before they are sent: a whole mip chain of a large
+/// array or volume, held with its staging copy, took gigabytes at once.
+const BIG_UPLOAD: u64 = 256 << 20;
+
+/// Subresources waiting to go up in one submission.
+#[derive(Default)]
+struct Batch {
+    parts: Vec<(u32, u32, Vec<u8>)>,
+    bytes: u64,
+}
+
+impl Batch {
+    fn push(
+        &mut self,
+        image: &GpuImage,
+        handles: &crate::memory::Handles,
+        part: (u32, u32, Vec<u8>),
+    ) -> Result<(), ResourceError> {
+        self.bytes += part.2.len() as u64;
+        self.parts.push(part);
+        if self.bytes >= BIG_UPLOAD {
+            self.flush(image, handles)?;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self, image: &GpuImage, handles: &crate::memory::Handles) -> Result<(), ResourceError> {
+        image.upload_all(handles, &self.parts)?;
+        self.parts.clear();
+        self.bytes = 0;
+        Ok(())
     }
 }
 
