@@ -214,6 +214,17 @@ impl Bindless {
     /// A descriptor was registered under `index`; its view is made on the next `update`.
     /// The image descriptors the last updates found naming memory no texture covers (none at all, or a buffer):
     /// the title wrote them itself, for textures it laid out in its own memory.
+    /// The addresses of the textures registered since the last `update`, for making deferred images first.
+    pub fn pending_addresses(&self, descriptors: &Descriptors) -> Vec<u64> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .pending_textures
+            .iter()
+            .filter_map(|&index| descriptors.registry.texture(index))
+            .map(|entry| entry.image.address)
+            .collect()
+    }
+
     pub fn take_unplaced(&self) -> Vec<TextureEntry> {
         std::mem::take(
             &mut self
@@ -411,7 +422,7 @@ impl Bindless {
                     && resources
                         .find(entry.image.address)
                         .and_then(|(id, _)| resources.get(id))
-                        .is_none_or(|r| r.image.is_none())
+                        .is_none_or(|r| r.image.is_none() && !r.deferred)
                     && resources.space().is_bound(entry.image.address)
                 {
                     state.unplaced.push(entry);

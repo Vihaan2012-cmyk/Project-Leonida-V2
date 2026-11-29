@@ -228,7 +228,9 @@ impl Assembly {
         let found = {
             let resources = self.resources();
             resources.find(address).map(|(id, offset)| {
-                let texture = resources.get(id).is_some_and(|r| r.image.is_some());
+                let texture = resources
+                    .get(id)
+                    .is_some_and(|r| r.image.is_some() || r.deferred);
                 (id, offset, texture)
             })
         };
@@ -356,7 +358,17 @@ impl Assembly {
         let Some(object) = (unsafe { super::objects::resource_of(resource) }) else {
             return;
         };
-        let resources = self.resources();
+        let mut resources = self.resources();
+        if resources.get(object.id).is_some_and(|r| r.deferred) {
+            if let Err(e) = resources.materialize(object.id) {
+                crate::com::note_once(format!("a deferred texture's image could not be made: {e}"));
+            }
+            self.uploaded
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(object.id);
+            return;
+        }
         let placed = resources
             .get(object.id)
             .is_some_and(|r| r.origin == Origin::Placed && r.image.is_some());

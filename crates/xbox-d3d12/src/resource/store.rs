@@ -92,6 +92,9 @@ pub struct Resource {
     owns_host: bool,
     /// The address is a key from the image range even though the memory is the game's.
     keyed: bool,
+    /// A placed texture only sampled whose image is made when something first uses it (`materialize`): the
+    /// title streams far more textures into memory than it draws with, and their images took gigabytes.
+    pub deferred: bool,
 }
 
 impl Resource {
@@ -308,9 +311,55 @@ impl Resources {
                 image,
                 owns_host,
                 keyed: false,
+                deferred: false,
             },
         );
         id
+    }
+
+    /// Makes the image of a texture whose image was deferred, and reads its texels from memory. True when it made
+    /// one. A texture placed where another with the same description has an image takes that one.
+    pub fn materialize(&mut self, id: ResourceId) -> Result<bool, ResourceError> {
+        let Some(r) = self.items.get(&id) else {
+            return Ok(false);
+        };
+        if !r.deferred || r.image.is_some() {
+            return Ok(false);
+        }
+        let (memory, desc) = (r.memory, r.desc);
+        let image = match self.placed_image_of(memory, &desc) {
+            Some(image) => image,
+            None => {
+                let image = GpuImage::create_with(&self.handles(), &desc, target_use(&desc))?;
+                self.images.note_made();
+                image
+            }
+        };
+        if let Some(r) = self.items.get_mut(&id) {
+            r.image = Some(image);
+            r.deferred = false;
+        }
+        match self.upload_texture(id) {
+            Ok(()) | Err(ResourceError::Unmapped(_)) => {}
+            Err(e) => crate::com::note_once(format!(
+                "a deferred texture's texels were not read when its image was made: {e}"
+            )),
+        }
+        Ok(true)
+    }
+
+    /// Reads a placed texture's texels into its image, making the image first when it was deferred.
+    pub fn ensure_image(&mut self, id: ResourceId) -> Result<(), ResourceError> {
+        if self.materialize(id)? {
+            return Ok(());
+        }
+        self.upload_texture(id)
+    }
+
+    /// The deferred texture at `address`, if one starts there or covers it.
+    pub fn deferred_at(&self, address: u64) -> Option<ResourceId> {
+        let (id, _) = self.find(address)?;
+        self.items.get(&id).filter(|r| r.deferred).map(|r| r.id)
     }
 
     /// `CreateCommittedResource`: an address and memory of its own.
@@ -388,7 +437,26 @@ impl Resources {
             self.space().mark_hot(va, size);
             return Ok(self.insert(*desc, Origin::Placed, (va, va, size), None, false));
         }
-        let image = match self.placed_image_of(va, desc) {
+        let shared = self.placed_image_of(va, desc);
+        if shared.is_none() && desc.detiles_for_sampling() && images_deferred() {
+            let (address, keyed) = if self.by_address.contains_key(&va) {
+                (
+                    self.keys
+                        .alloc(size, PAGE)
+                        .ok_or(ResourceError::OutOfAddresses(size))?,
+                    true,
+                )
+            } else {
+                (va, false)
+            };
+            let id = self.insert(*desc, Origin::Placed, (address, va, size), None, false);
+            if let Some(r) = self.items.get_mut(&id) {
+                r.keyed = keyed;
+                r.deferred = true;
+            }
+            return Ok(id);
+        }
+        let image = match shared {
             Some(image) => image,
             None => {
                 if let Some(other) = self
@@ -458,6 +526,7 @@ impl Resources {
                 image: Some(image),
                 owns_host: false,
                 keyed: false,
+                deferred: false,
             },
         );
         self.inside.insert(va, id);
@@ -609,7 +678,7 @@ impl Resources {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&(r.memory, id));
-        let key = r.image.is_some() && (r.origin != Origin::Placed || r.keyed);
+        let key = (r.image.is_some() || r.deferred) && (r.origin != Origin::Placed || r.keyed);
         if let Some(image) = r.image {
             if self.images.release(image.image) {
                 image.destroy(&self.handles());
@@ -1162,6 +1231,13 @@ static TEXTURE_READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 /// Textures read from game memory into their images since the last call, for the submission timings.
 pub fn take_texture_reads() -> u64 {
     TEXTURE_READS.swap(0, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether placed textures only sampled get their image when first used (`Resources::materialize`) rather than
+/// when placed: on unless `LEONIDA_EAGER_IMAGES=1`.
+fn images_deferred() -> bool {
+    static DEFERRED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DEFERRED.get_or_init(|| std::env::var("LEONIDA_EAGER_IMAGES").map_or(true, |v| v != "1"))
 }
 
 /// `ranges` sorted with overlapping and touching ones joined.

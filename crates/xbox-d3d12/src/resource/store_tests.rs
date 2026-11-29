@@ -149,7 +149,7 @@ fn a_placed_tiled_texture_is_read_from_game_memory_and_written_back() {
         }
         let id = resources.create_placed(region.address, &desc).unwrap();
         assert_eq!(resources.get(id).unwrap().address, region.address);
-        resources.upload_texture(id).unwrap();
+        resources.ensure_image(id).unwrap();
         let image = resources.get(id).unwrap().image.as_ref().unwrap();
         let handles = &resources.space().handles().clone();
         let mut index = 0;
@@ -191,7 +191,7 @@ fn a_row_major_texture_keeps_its_pitch() {
             }
         }
         let id = resources.create_placed(region.address, &desc).unwrap();
-        resources.upload_texture(id).unwrap();
+        resources.ensure_image(id).unwrap();
         let image = resources.get(id).unwrap().image.as_ref().unwrap();
         let rows = image
             .download(resources.space().handles(), 0, 0, 240)

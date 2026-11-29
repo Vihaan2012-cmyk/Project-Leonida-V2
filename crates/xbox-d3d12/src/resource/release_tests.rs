@@ -112,7 +112,7 @@ fn a_texture_keeps_sampling_after_its_memory_leaves_device_local_memory() {
             .unwrap();
         let want = write_texels(&desc, &region, 1);
         let id = resources.create_placed(region.address, &desc).unwrap();
-        resources.upload_texture(id).unwrap();
+        resources.ensure_image(id).unwrap();
         assert_eq!(placement(resources, region.address), Placement::DeviceLocal);
 
         assert_eq!(resources.release_detiled(), size, "{}", gpu.name());
@@ -153,7 +153,7 @@ fn a_write_the_host_reports_to_released_texture_memory_makes_the_image_again() {
         let (region, size) = placed_in_one_run(resources, &desc, SyncPolicy::Always);
         write_texels(&desc, &region, 1);
         let id = resources.create_placed(region.address, &desc).unwrap();
-        resources.upload_texture(id).unwrap();
+        resources.ensure_image(id).unwrap();
         resources.release_detiled();
         resources.space_mut().reclaim();
         assert_eq!(placement(resources, region.address), Placement::Spilled);
@@ -182,7 +182,7 @@ fn the_title_writing_released_texture_memory_is_found_by_the_write_watch() {
         let (region, _) = placed_in_one_run(resources, &desc, SyncPolicy::WriteWatch);
         let first = write_texels(&desc, &region, 1);
         let id = resources.create_placed(region.address, &desc).unwrap();
-        resources.upload_texture(id).unwrap();
+        resources.ensure_image(id).unwrap();
         assert_image(resources, id, &desc, &first);
         assert_eq!(resources.refresh_written(), 0, "the read is not news");
         resources.release_detiled();
@@ -214,7 +214,7 @@ fn a_buffer_the_gpu_writes_stays_mirrored_beside_released_textures() {
             .unwrap();
         write_texels(&desc, &region, 1);
         let id = resources.create_placed(region.address, &desc).unwrap();
-        resources.upload_texture(id).unwrap();
+        resources.ensure_image(id).unwrap();
         assert_eq!(resources.release_detiled(), size);
         resources.space_mut().reclaim();
 
@@ -249,7 +249,7 @@ fn a_buffer_placed_over_texture_memory_after_the_texture_went_takes_it_back() {
         let (region, size) = placed_in_one_run(resources, &desc, SyncPolicy::Always);
         write_texels(&desc, &region, 1);
         let id = resources.create_placed(region.address, &desc).unwrap();
-        resources.upload_texture(id).unwrap();
+        resources.ensure_image(id).unwrap();
         resources.release_detiled();
         resources.space_mut().reclaim();
         resources.destroy(id).unwrap();
@@ -283,7 +283,7 @@ fn render_targets_and_written_textures_are_never_cold() {
         let (region, _) = placed_in_one_run(resources, &desc, SyncPolicy::Always);
         write_texels(&desc, &region, 1);
         let id = resources.create_placed(region.address, &desc).unwrap();
-        resources.upload_texture(id).unwrap();
+        resources.ensure_image(id).unwrap();
         assert_eq!(resources.release_detiled(), 0);
         assert_eq!(placement(resources, region.address), Placement::DeviceLocal);
         let classes = resources.space().window_classes();

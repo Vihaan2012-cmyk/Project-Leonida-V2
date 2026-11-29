@@ -572,6 +572,58 @@ impl Assembly {
 
     /// Texels the title wrote into placed texture memory reach the image before the GPU reads it: at each
     /// transition out of a copy destination or an undefined state.
+    /// Makes the deferred images of the textures this submission uses: those its copies and barriers name and
+    /// those registered for shaders since the last submission.
+    fn materialize_used(&self, resources: &mut Resources, lists: &[Arc<CommandStream>]) {
+        let mut wanted: Vec<ResourceId> = self
+            .bindless
+            .pending_addresses(&self.descriptors())
+            .into_iter()
+            .filter_map(|address| resources.deferred_at(address))
+            .collect();
+        let mut named = |object: &ComPtr| {
+            // SAFETY: a COM object the title named in a list.
+            if let Some(found) = unsafe { resource_of(object.as_ptr()) }
+                && resources.get(found.id).is_some_and(|r| r.deferred)
+            {
+                wanted.push(found.id);
+            }
+        };
+        for list in lists {
+            for command in &list.commands {
+                match command {
+                    stream::Command::CopyTextureRegion(copy) => {
+                        for location in [&copy.dst, &copy.src] {
+                            match location {
+                                stream::CopyLocation::Subresource { resource, .. }
+                                | stream::CopyLocation::Placed { resource, .. } => named(resource),
+                            }
+                        }
+                    }
+                    stream::Command::CopyResource { dst, src } => {
+                        named(dst);
+                        named(src);
+                    }
+                    stream::Command::ResourceBarrier(barriers) => {
+                        for barrier in barriers {
+                            if let stream::Barrier::Transition { resource, .. } = barrier {
+                                named(resource);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        wanted.sort_unstable();
+        wanted.dedup();
+        for id in wanted {
+            if let Err(e) = resources.materialize(id) {
+                com::note_once(format!("a deferred texture's image could not be made: {e}"));
+            }
+        }
+    }
+
     fn refresh_placed_textures(&self, resources: &Resources, lists: &[Arc<CommandStream>]) {
         for list in lists {
             for command in &list.commands {
@@ -731,7 +783,8 @@ impl Assembly {
         let mut exec = self.exec.lock().unwrap_or_else(PoisonError::into_inner);
         exec.spill.reset();
         let filter = hooks::content_filter();
-        let resources = self.resources();
+        let mut resources = self.resources();
+        self.materialize_used(&mut resources, lists);
         self.refresh_placed_textures(&resources, lists);
         let mut host_writes = std::mem::take(
             &mut *self
