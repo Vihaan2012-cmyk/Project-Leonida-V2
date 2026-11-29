@@ -47,6 +47,10 @@ pub(super) struct Temperature {
     wake: RangeSet,
     /// Cold ranges the CPU wrote since `take_cold_writes`.
     written: RangeSet,
+    /// Memory sampled textures were made from (`watch_writes`), hot or cold: writes the write watch finds there
+    /// are reported with the cold ones, so a texture the title rewrites in memory it also uses for buffers (the
+    /// gradient ramps its UI writes each frame) is made again.
+    watched: RangeSet,
     due: bool,
     release_min: u64,
     release_gap: Duration,
@@ -63,10 +67,13 @@ impl Default for Temperature {
             released: RangeSet::default(),
             wake: RangeSet::default(),
             written: RangeSet::default(),
+            watched: RangeSet::default(),
             due: false,
             release_min: RELEASE_MIN,
             release_gap: Duration::from_millis(100),
-            watch_gap: Duration::from_secs(1),
+            // Released memory is asked about every tenth of a second: glyphs the title draws into its text atlas
+            // there show that much later at most.
+            watch_gap: Duration::from_millis(100),
             released_at: None,
             watched_at: None,
         }
@@ -92,6 +99,9 @@ impl Temperature {
 
     pub(super) fn note_written(&mut self, lo: u64, hi: u64) {
         for (a, b) in self.cold.pieces(lo, hi) {
+            self.written.add(a, b);
+        }
+        for (a, b) in self.watched.pieces(lo, hi) {
             self.written.add(a, b);
         }
     }
@@ -181,6 +191,15 @@ impl AddressSpace {
                 t.due = true;
             }
         }
+    }
+
+    /// Reports the CPU's writes to `va..va + len` through `take_cold_writes` from now on even while the range is
+    /// hot: an image is made from it.
+    pub fn watch_writes(&mut self, va: u64, len: u64) {
+        if self.backing != Backing::Mirrored || len == 0 {
+            return;
+        }
+        self.temp.watched.add(va, va + len);
     }
 
     /// Call it just before reading the bytes `va..va + len` an image is made from: what `take_cold_writes` reports

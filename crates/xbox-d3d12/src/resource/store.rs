@@ -703,14 +703,56 @@ impl Resources {
             }
         }
         super::stale::read(id, memory);
+        if let Some(len) = small_texels(desc, r.size)
+            && !self.space().tracks_writes(r.memory, len as u64)
+        {
+            super::stale::read_small(id, &memory[..len]);
+        }
         if sampled {
-            self.space().mark_cold(r.memory, r.size);
+            let mut space = self.space();
+            space.watch_writes(r.memory, r.size);
+            space.mark_cold(r.memory, r.size);
+            drop(space);
             self.detiled
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .insert((r.memory, id));
         }
         Ok(())
+    }
+
+    /// Makes the image of every small texture again whose memory changed since it was read (`stale::SMALL`).
+    /// Call it before a submission is recorded, with the address space unlocked.
+    pub fn refresh_small(&self) -> usize {
+        let mut made = 0;
+        for (id, then) in super::stale::small() {
+            let Some(r) = self.items.get(&id) else {
+                super::stale::forget(id);
+                continue;
+            };
+            let Some(len) = small_texels(&r.desc, r.size) else {
+                continue;
+            };
+            let now = if super::host::backed(r.memory, len as u64, false) {
+                // SAFETY: checked to be committed, readable host memory, `len` bytes long.
+                super::stale::hash(unsafe {
+                    std::slice::from_raw_parts(r.memory as *const u8, len)
+                })
+            } else {
+                match self.gather(r.memory, r.size) {
+                    Some(bytes) => super::stale::hash(&bytes[..len]),
+                    None => continue,
+                }
+            };
+            super::stale::checked_small(id, now != then);
+            if now != then && self.upload_texture(id).is_ok() {
+                made += 1;
+                if made >= SMALL_PER_SUBMISSION {
+                    break;
+                }
+            }
+        }
+        made
     }
 
     /// `LEONIDA_STALE_CHECK`: reads the memory of the textures due again and makes the image of each whose memory
@@ -949,6 +991,29 @@ impl Resources {
         }
         Ok(())
     }
+}
+
+/// Most small textures made again in one submission (`Resources::refresh_small`): each is a GPU round trip.
+const SMALL_PER_SUBMISSION: usize = 6;
+
+/// The bytes of a small row-major texture's texels, from its start, for one only sampled: what
+/// `Resources::refresh_small` hashes at every submission. Small textures share their 4 KiB of memory with whatever
+/// the title keeps after them, so only the texels themselves are compared.
+fn small_texels(desc: &ResourceDesc, size: u64) -> Option<usize> {
+    if !desc.detiles_for_sampling() || desc.storage() != Storage::RowMajor {
+        return None;
+    }
+    let info = desc.format_info().ok()?;
+    let (_, total) = layout::row_major_footprints(
+        desc.width as u32,
+        desc.height,
+        desc.depth(),
+        desc.mips(),
+        desc.array_size(),
+        info.block,
+        info.bytes,
+    );
+    (total <= super::stale::SMALL && total <= size).then_some(total as usize)
 }
 
 /// A placed colour texture takes render target use when its format allows it, so a render target the title

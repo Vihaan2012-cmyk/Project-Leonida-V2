@@ -398,7 +398,7 @@ impl Bindless {
                         .find(entry.image.address)
                         .and_then(|(id, _)| resources.get(id))
                         .is_none_or(|r| r.image.is_none())
-                    && crate::resource::host::backed(entry.image.address, 1, false)
+                    && resources.space().is_bound(entry.image.address)
                 {
                     state.unplaced.push(entry);
                 }

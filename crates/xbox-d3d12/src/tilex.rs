@@ -221,7 +221,7 @@ impl TileBinder for crate::memory::AddressSpace {
                 "MapTilesX tiles at {va:#x}+{len:#x}: the pool memory at {host:#x} is not committed"
             ));
         }
-        self.map_host_at(va, host, len, crate::memory::SyncPolicy::Always)
+        self.map_host_at(va, host, len, crate::memory::SyncPolicy::Scanned)
             .map_err(|e| format!("MapTilesX cannot show {host:#x}+{len:#x} at {va:#x}: {e}"))?;
         Ok(())
     }

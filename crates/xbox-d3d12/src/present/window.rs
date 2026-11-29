@@ -10,7 +10,7 @@ use winit::event::{DeviceEvent, DeviceId, ElementState, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
+use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId, WindowLevel};
 
 use super::{NativeWindow, PresentError};
 
@@ -345,6 +345,12 @@ impl ApplicationHandler<Command> for App {
                     attributes = attributes.with_position(PhysicalPosition::new(x, y));
                 }
                 attributes = attributes.with_active(false);
+                // A test window left running never takes the mouse from whoever is using the computer, and stays
+                // in sight above their other windows (`LEONIDA_WINDOW_ON_TOP=0` lets it go behind them).
+                self.options.capture_cursor = false;
+                if std::env::var("LEONIDA_WINDOW_ON_TOP").map_or(true, |v| v != "0") {
+                    attributes = attributes.with_window_level(WindowLevel::AlwaysOnTop);
+                }
             }
             None => attributes = attributes.with_fullscreen(fullscreen_for(self.options.mode)),
         }

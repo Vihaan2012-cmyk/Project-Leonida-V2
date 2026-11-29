@@ -141,6 +141,11 @@ struct Inner {
     look: MouseLook,
     walk: AnalogMove,
     wheel_pulses: WheelPulses,
+    /// The menu selection the mouse moves while the game shows a menu (`direct::in_menu`): up/down and
+    /// left/right presses of the pad, from mouse movement gathered in `menu_motion` and the wheel.
+    menu_vertical: WheelPulses,
+    menu_horizontal: WheelPulses,
+    menu_motion: (i64, i64),
     last_used: LastUsed,
     dispatcher: Option<Dispatcher>,
     queue: VecDeque<Job>,
@@ -205,6 +210,9 @@ impl Hub {
                 look: MouseLook::default(),
                 walk: AnalogMove::default(),
                 wheel_pulses: WheelPulses::default(),
+                menu_vertical: WheelPulses::default(),
+                menu_horizontal: WheelPulses::default(),
+                menu_motion: (0, 0),
                 last_used: LastUsed::None,
                 dispatcher: None,
                 queue: VecDeque::new(),
@@ -810,7 +818,9 @@ impl Hub {
                     inner.mouse_position.0 += i64::from(dx);
                     inner.mouse_position.1 += i64::from(dy);
                     let now = self.now();
-                    if !super::direct::push(dx, dy) {
+                    if super::direct::in_menu() {
+                        Self::menu_move(&mut inner, dx, dy);
+                    } else if !super::direct::push_at(dx, dy, now) {
                         inner.look.push(now, i64::from(dx), i64::from(dy));
                     }
                     if dx.abs() + dy.abs() >= 2 {
@@ -857,6 +867,9 @@ impl Hub {
                     if dy != 0 {
                         let notches = (dy.unsigned_abs() / 120).max(1);
                         inner.wheel_pulses.push(usize::from(dy < 0), notches);
+                        if super::direct::in_menu() {
+                            inner.menu_vertical.push(usize::from(dy < 0), notches);
+                        }
                         inner.last_used = LastUsed::KeyboardMouse;
                     }
                     jobs.extend(self.publish_mouse(&mut inner));
@@ -867,6 +880,32 @@ impl Hub {
         self.deliver(jobs);
     }
 
+    /// Counts of mouse movement that make one press of the pad's direction buttons in a menu.
+    const MENU_STEP: i64 = 160;
+
+    /// Mouse movement in a menu: every `MENU_STEP` counts along an axis presses that way once, so the mouse walks
+    /// the selection like the pad's direction buttons.
+    fn menu_move(inner: &mut Inner, dx: i32, dy: i32) {
+        inner.menu_motion.0 += i64::from(dx);
+        inner.menu_motion.1 += i64::from(dy);
+        for (axis, pulses) in [
+            (0, &mut inner.menu_horizontal),
+            (1, &mut inner.menu_vertical),
+        ] {
+            let moved = if axis == 0 {
+                &mut inner.menu_motion.0
+            } else {
+                &mut inner.menu_motion.1
+            };
+            let steps = *moved / Self::MENU_STEP;
+            if steps != 0 {
+                *moved -= steps * Self::MENU_STEP;
+                // Direction 0 is up (or left), 1 down (or right); screen y grows downwards.
+                pulses.push(usize::from(steps > 0), steps.unsigned_abs() as u32);
+            }
+        }
+    }
+
     fn release_all(&self, inner: &mut Inner) -> Vec<Job> {
         inner.keys = [false; 256];
         inner.pressed.clear();
@@ -874,6 +913,9 @@ impl Hub {
         inner.look.reset();
         inner.walk.reset();
         inner.wheel_pulses.reset();
+        inner.menu_vertical.reset();
+        inner.menu_horizontal.reset();
+        inner.menu_motion = (0, 0);
         let mut jobs = self.publish_keys(inner);
         jobs.extend(self.publish_mouse(inner));
         jobs.extend(self.update_virtual_pad(inner));
@@ -922,14 +964,20 @@ impl Hub {
         let look = Self::look_settings(&inner.config);
         let right = inner.look.step(now, &look);
         let wheel = inner.wheel_pulses.step(now);
-        let kbm = mapping::virtual_pad(
+        let menu = super::direct::in_menu();
+        let mut kbm = mapping::virtual_pad(
             &inner.config,
             &inner.keys,
-            inner.mouse_buttons,
+            if menu { 0 } else { inner.mouse_buttons },
             wheel,
             left,
             right,
         );
+        if menu {
+            let [up, down] = inner.menu_vertical.step(now);
+            let [left, right] = inner.menu_horizontal.step(now);
+            mapping::menu_mouse(&mut kbm, inner.mouse_buttons, [up, down, left, right]);
+        }
         let state = if inner.config.virtual_pad == VirtualPadMode::Merged {
             let pads: Vec<GamepadState> = inner
                 .devices
@@ -953,6 +1001,7 @@ impl Hub {
     /// Advances the keyboard and mouse sticks to now, publishes what changed, and runs asynchronous
     /// enumerations. Call it at a steady rate (every 2 ms).
     pub fn tick(&self) {
+        super::direct::watch(self.now());
         let jobs = {
             let mut inner = self.lock();
             let mut jobs = self.update_virtual_pad(&mut inner);

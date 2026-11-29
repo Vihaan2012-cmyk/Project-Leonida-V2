@@ -25,13 +25,14 @@ const AUDIO_TRACKS: usize = 0x38 / 4;
 const PAUSED: usize = 0x11C / 4;
 /// The YCrCb-to-RGB conversion the game's movie shader takes from the handle (`006f0380` copies `+0x60..+0xa0` into
 /// its constant buffer, and `006f0560` reads `+0x60` and `+0x74` again): four rows of four floats, the Cr, Cb,
-/// constant and Y terms of red, green and blue. Bink's own BT.601 limited-range conversion, chroma read as 0 to 1.
+/// constant and Y terms of red, green and blue. The BT.709 limited-range conversion of HD video (the title's
+/// movies keep their luma within 16..235), chroma read as 0 to 1.
 const COLOR_SPACE: usize = 0x60 / 4;
 const COLOR_SPACE_ROWS: [[f32; 4]; 4] = [
-    [1.595_794_7, -0.813_476_56, 0.0, 0.0],
-    [0.0, -0.391_448_97, 2.017_822_3, 0.0],
-    [-0.870_655_06, 0.529_705_05, -1.081_668_9, 0.0],
-    [1.164_123_5, 1.164_123_5, 1.164_123_5, 0.0],
+    [1.792_741, -0.532_909, 0.0, 0.0],
+    [0.0, -0.213_249, 2.112_402, 0.0],
+    [-0.972_942, 0.301_484, -1.133_402, 0.0],
+    [1.164_383, 1.164_383, 1.164_383, 0.0],
 ];
 
 /// `BinkOpen` flags: a stream in memory, and the sound-track option list.

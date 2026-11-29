@@ -490,6 +490,41 @@ fn lap(mark: &mut Instant) -> Duration {
     spent
 }
 
+/// Longest a root view is taken to be, as the command does not say: a constant buffer's most.
+const ROOT_VIEW_BYTES: u64 = 64 * 1024;
+
+/// The `(va, len)` ranges the lists read as buffers: vertex and index buffers, root views, indirect arguments and
+/// counts, and the constant buffers views were made over since the last submission (`hot`).
+fn buffer_reads(converted: &[Converted], hot: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    use crate::execute::Command;
+    let mut reads: Vec<(u64, u64)> = hot.to_vec();
+    for list in converted {
+        for command in &list.commands {
+            match command {
+                Command::SetVertexBuffers { views, .. } => {
+                    reads.extend(views.iter().map(|v| (v.va, u64::from(v.size))))
+                }
+                Command::SetIndexBuffer(Some(view)) => reads.push((view.va, u64::from(view.size))),
+                Command::SetRootView { va, .. } => reads.push((*va, ROOT_VIEW_BYTES)),
+                Command::ExecuteIndirect {
+                    max_count,
+                    args,
+                    stride,
+                    count,
+                    ..
+                } => {
+                    reads.push((*args, u64::from(*max_count) * u64::from(*stride)));
+                    if let Some(count) = count {
+                        reads.push((*count, 4));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    merge_ranges(reads)
+}
+
 /// Merges address ranges that touch or overlap.
 fn merge_ranges(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     ranges.retain(|r| r.1 > 0);
@@ -706,6 +741,7 @@ impl Assembly {
             }
         }
         resources.refresh_written_in(&ranges);
+        resources.refresh_small();
         if let Some(filter) = &filter {
             self.filter_uploads(filter, &resources, lists);
         }
@@ -761,6 +797,7 @@ impl Assembly {
         for &(start, len) in writes.iter().chain(&hot) {
             space.mark_hot(start, len);
         }
+        space.verify_scanned(&buffer_reads(&converted, &hot));
         let backing = space.backing();
         let layout = self.pipelines.layout;
         let set = self.bindless.set;
@@ -771,10 +808,16 @@ impl Assembly {
         let memory = lap(&mut mark);
         let mut report = Vec::new();
         let mut submission = Submission::new(self, pool);
+        let mut uploaded = 0;
         let recording = Instant::now();
         let sent = (|| -> Result<(), vk::Result> {
             let mut cb = submission.begin()?;
-            space.record_uploads(cb);
+            crate::execute::gpu_timer::start(&self.gpu.ctx.device, &self.gpu.ctx.properties, cb);
+            let at = crate::execute::gpu_timer::begin(&self.gpu.ctx.device, cb, || {
+                "uploads of game memory".to_string()
+            });
+            uploaded = space.record_uploads(cb);
+            crate::execute::gpu_timer::end(&self.gpu.ctx.device, cb, at);
             for list in &converted {
                 let env = ReplayEnv {
                     arena,
@@ -826,6 +869,7 @@ impl Assembly {
         let mut mark = Instant::now();
         submission.wait(fence)?;
         let gpu = lap(&mut mark);
+        crate::execute::gpu_timer::finish(&self.gpu.ctx.device, gpu.as_secs_f64() * 1e3);
         drop(space);
         crate::resource::dump::maybe(&resources);
         resources.check_stale();
@@ -853,6 +897,7 @@ impl Assembly {
         t.submit += submitted;
         t.gpu += gpu;
         t.finish += finish;
+        t.uploaded += uploaded;
         t.total += begun.elapsed();
         let noted = *exec.timings_noted.get_or_insert_with(Instant::now);
         if noted.elapsed() >= TIMINGS_EVERY {

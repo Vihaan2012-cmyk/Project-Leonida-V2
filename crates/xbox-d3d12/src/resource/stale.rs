@@ -1,7 +1,8 @@
-//! `LEONIDA_STALE_CHECK=<seconds>`: remembers a hash of the memory of every texture of at most 16 MiB as its texels
-//! are read, and every `seconds` reads that memory again: a texture whose memory changed without the change being
-//! seen (the title wrote it through the CPU, where no write watch reaches) is read again, and the first few are
-//! noted. A fallback for memory the write watch does not cover, and a way to find it.
+//! Textures whose memory changed without the change being seen (the title wrote it through the CPU where no write
+//! watch reaches, as in memory copied whole at every submission) are read again: the memory of every texture of at
+//! most `SMALL` bytes is hashed again at every submission (the gradient ramps the title's UI writes are 4 KiB),
+//! and with `LEONIDA_STALE_CHECK=<seconds>` that of every texture of at most 16 MiB every `seconds`, the first few
+//! being noted: a way to find memory the write watch does not cover.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -10,9 +11,17 @@ use std::time::{Duration, Instant};
 use super::store::ResourceId;
 
 const LARGEST: u64 = 16 << 20;
+/// Textures this small are checked at every submission.
+pub const SMALL: u64 = 8 << 10;
 
 struct State {
     hashes: HashMap<ResourceId, u64>,
+    /// Small textures: the hash of their texels, how many checks in a row found them changed, and how many
+    /// checks to leave them out of: one that changes at every check is the title's per-frame data, checked
+    /// rarely, as reading it again at every submission costs a GPU round trip each time.
+    small: std::collections::BTreeMap<ResourceId, Small>,
+    /// Where the next round of small checks starts.
+    cursor: ResourceId,
     checked: Option<Instant>,
     noted: u32,
 }
@@ -50,16 +59,89 @@ pub fn read(id: ResourceId, memory: &[u8]) {
         return;
     }
     let h = hash(memory);
-    STATE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_or_insert_with(|| State {
-            hashes: HashMap::new(),
-            checked: None,
-            noted: 0,
-        })
-        .hashes
-        .insert(id, h);
+    with_state(|s| s.hashes.insert(id, h));
+}
+
+/// Remembers the texel bytes a small texture's image was made from (`Resources::small_texels`).
+pub fn read_small(id: ResourceId, texels: &[u8]) {
+    let h = hash(texels);
+    with_state(|s| s.small.entry(id).or_default().hash = h);
+}
+
+#[derive(Default)]
+struct Small {
+    hash: u64,
+    busy: u8,
+    skip: u8,
+}
+
+/// After this many checks in a row find a small texture changed, it is checked once every `BUSY_SKIP`.
+const BUSY_AFTER: u8 = 4;
+const BUSY_SKIP: u8 = 30;
+
+/// Counts a check of a small texture `small_due` handed out.
+pub fn checked_small(id: ResourceId, changed: bool) {
+    with_state(|s| {
+        if let Some(e) = s.small.get_mut(&id) {
+            if changed {
+                e.busy = e.busy.saturating_add(1);
+                if e.busy >= BUSY_AFTER {
+                    e.skip = BUSY_SKIP;
+                }
+            } else {
+                e.busy = 0;
+            }
+        }
+    });
+}
+
+fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> R {
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    f(state.get_or_insert_with(|| State {
+        hashes: HashMap::new(),
+        small: std::collections::BTreeMap::new(),
+        cursor: 0,
+        checked: None,
+        noted: 0,
+    }))
+}
+
+/// Every small texture, with the hash its texels were read from.
+/// Small textures checked in one submission at most, taken in turn.
+const SMALL_ROUND: usize = 256;
+
+pub fn small() -> Vec<(ResourceId, u64)> {
+    with_state(|s| {
+        let mut out = Vec::new();
+        let mut last;
+        let start = s.cursor;
+        for (&id, e) in s.small.range_mut(start..) {
+            last = id + 1;
+            if e.skip > 0 {
+                e.skip -= 1;
+            } else {
+                out.push((id, e.hash));
+            }
+            if out.len() >= SMALL_ROUND {
+                s.cursor = last;
+                return out;
+            }
+        }
+        for (&id, e) in s.small.range_mut(..start) {
+            last = id + 1;
+            if e.skip > 0 {
+                e.skip -= 1;
+            } else {
+                out.push((id, e.hash));
+            }
+            if out.len() >= SMALL_ROUND {
+                s.cursor = last;
+                return out;
+            }
+        }
+        s.cursor = 0;
+        out
+    })
 }
 
 /// The textures due to be checked again, with the hashes their texels were read from; none until the interval
@@ -82,6 +164,7 @@ pub fn due() -> Vec<(ResourceId, u64)> {
 pub fn forget(id: ResourceId) {
     if let Some(state) = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         state.hashes.remove(&id);
+        state.small.remove(&id);
     }
 }
 

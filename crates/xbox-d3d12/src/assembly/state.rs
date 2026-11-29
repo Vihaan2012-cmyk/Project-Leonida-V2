@@ -168,6 +168,8 @@ pub struct ExecTimings {
     /// Releasing detiled memory and reclaiming after the GPU is done.
     pub finish: Duration,
     pub total: Duration,
+    /// Bytes of game memory copied to the GPU's side at the start of submissions.
+    pub uploaded: u64,
 }
 
 impl ExecTimings {
@@ -181,7 +183,7 @@ impl ExecTimings {
         let ms = |d: Duration| d.as_secs_f64() * 1000.0 / f64::from(n);
         format!(
             "{} submissions, ms each: prepare {:.2}, convert {:.2}, bindless {:.2}, memory {:.2}, record {:.2}, \
-             end {:.2}, submit {:.2}, gpu {:.2}, finish {:.2}, total {:.2}",
+             end {:.2}, submit {:.2}, gpu {:.2}, finish {:.2}, total {:.2}; uploads {:.1} MiB each",
             self.submissions,
             ms(self.prepare),
             ms(self.convert),
@@ -192,7 +194,8 @@ impl ExecTimings {
             ms(self.submit),
             ms(self.gpu),
             ms(self.finish),
-            ms(self.total)
+            ms(self.total),
+            self.uploaded as f64 / f64::from(n) / (1 << 20) as f64
         )
     }
 }

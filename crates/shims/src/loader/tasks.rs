@@ -761,13 +761,15 @@ pub(super) unsafe fn get_status(block: *mut AsyncBlock, wait: bool) -> i32 {
         return E_INVALIDARG;
     }
     // SAFETY: as the caller promises.
-    let (signature, status, _) = unsafe { read_internal(block) };
+    let (signature, _, _) = unsafe { read_internal(block) };
     if signature != SIGNATURE {
         return E_INVALIDARG;
     }
     // SAFETY: as above.
     let Some(state) = (unsafe { state_of(block) }) else {
-        return status;
+        // Completed, possibly since the read above: `extract` left the final status in the block.
+        // SAFETY: as above.
+        return unsafe { read_internal(block) }.1;
     };
     let mut inner = lock(&state.inner);
     if wait {

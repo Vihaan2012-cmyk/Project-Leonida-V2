@@ -66,6 +66,34 @@ pub(super) struct SyncState {
     scanner: Scanner,
     plan: Option<Plan>,
     pool: Option<vk::CommandPool>,
+    /// The hash of each `SCAN_PAGE` of each `SyncPolicy::Scanned` memory, by memory, as last seen.
+    scan_hashes: std::collections::HashMap<u64, Vec<u64>>,
+    /// The window address the next scan starts at.
+    scan_cursor: u64,
+}
+
+/// Bytes hashed as one piece of `SyncPolicy::Scanned` memory; a change copies the whole piece.
+const SCAN_PAGE: u64 = 16 * 1024;
+/// The hash of a piece never hashed: it counts as changed.
+const UNSEEN: u64 = u64::MAX;
+/// Least bytes hashed for one submission; more when there is more scanned memory, so all of it is seen about
+/// every 32 submissions.
+const SCAN_BUDGET: u64 = 8 << 20;
+
+/// `LEONIDA_SCAN=whole`: scanned memory is copied whole at every submission again, as before scanning, for
+/// telling a fault scanning brings from others.
+fn scan_whole() -> bool {
+    static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WHOLE.get_or_init(|| std::env::var("LEONIDA_SCAN").is_ok_and(|v| v == "whole"))
+}
+
+fn piece_hash(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0x9e37_79b9_7f4a_7c15;
+    for w in bytes.chunks_exact(8) {
+        h = (h ^ u64::from_le_bytes(w.try_into().expect("eight bytes")))
+            .wrapping_mul(0x100_0000_01b3);
+    }
+    if h == UNSEEN { 0 } else { h }
 }
 
 impl SyncState {
@@ -143,6 +171,132 @@ impl AddressSpace {
 
     /// Everything the CPU wrote since the last call, as sorted ranges of game addresses, without what the GPU
     /// wrote and the CPU has not seen.
+    /// Hashes the parts of `SyncPolicy::Scanned` memory in `ranges` (`(va, len)`, what the GPU reads as buffers
+    /// in this submission: vertex, index and constant buffers, root views, indirect arguments) and has every
+    /// piece that changed copied with this submission, so what a draw reads is never older than the CPU's last
+    /// write, wherever the round of `scan_changed` is.
+    pub fn verify_scanned(&mut self, ranges: &[(u64, u64)]) {
+        if self.backing != Backing::Mirrored || ranges.is_empty() {
+            return;
+        }
+        let mut changed = Vec::new();
+        for &(lo, len) in ranges {
+            if len == 0 {
+                continue;
+            }
+            for (start, extent, from, to) in self.extents.overlapping(lo, lo + len) {
+                let Some(memory) = self.memories.get(&extent.memory) else {
+                    continue;
+                };
+                if memory.policy != SyncPolicy::Scanned || memory.mirror.is_none() {
+                    continue;
+                }
+                let host = memory.host + extent.memory_offset;
+                let hashes = self.sync.scan_hashes.entry(extent.memory).or_default();
+                let first = (extent.memory_offset + (from - start)) / SCAN_PAGE;
+                let last = (extent.memory_offset + (to - start) - 1) / SCAN_PAGE;
+                // Extents start on whole pages, so a piece's index is the same counted from the memory or from
+                // the extent, as `scan_changed` counts it.
+                for index in first..=last {
+                    let at = (index * SCAN_PAGE).saturating_sub(extent.memory_offset);
+                    if at >= extent.len {
+                        continue;
+                    }
+                    let part = SCAN_PAGE.min(extent.len - at);
+                    let i = index as usize;
+                    if hashes.len() <= i {
+                        hashes.resize(i + 1, UNSEEN);
+                    }
+                    // SAFETY: the memory stays mapped while it is bound, and `at + part <= extent.len`.
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts((host + at) as *const u8, part as usize)
+                    };
+                    let h = piece_hash(bytes);
+                    if hashes[i] != h {
+                        hashes[i] = h;
+                        changed.push((start + at, start + at + part));
+                    }
+                }
+            }
+        }
+        coalesce(&mut changed);
+        for (lo, hi) in changed {
+            self.temp.note_written(lo, hi);
+            self.sync.dirty.add(lo, hi);
+        }
+    }
+
+    /// Hashes the next part of the memory mapped with `SyncPolicy::Scanned` and returns the window ranges whose
+    /// bytes changed since they were last hashed, or were never hashed.
+    fn scan_changed(&mut self) -> Vec<(u64, u64)> {
+        if scan_whole() {
+            return Vec::new();
+        }
+        let scanned: Vec<(u64, u64, u64, u64, u64)> = self
+            .extents
+            .0
+            .iter()
+            .filter_map(|(&va, e)| {
+                let m = self.memories.get(&e.memory)?;
+                (m.policy == SyncPolicy::Scanned && m.mirror.is_some()).then(|| {
+                    (
+                        va,
+                        e.len,
+                        e.memory,
+                        m.host + e.memory_offset,
+                        e.memory_offset,
+                    )
+                })
+            })
+            .collect();
+        if scanned.is_empty() {
+            return Vec::new();
+        }
+        let total: u64 = scanned.iter().map(|s| s.1).sum();
+        let budget = (total / 32).max(SCAN_BUDGET);
+        let cursor = self.sync.scan_cursor;
+        let first = scanned
+            .iter()
+            .position(|&(va, len, ..)| va + len > cursor)
+            .unwrap_or(0);
+        let mut changed = Vec::new();
+        let mut done = 0u64;
+        for k in 0..scanned.len() {
+            let (va, len, memory, host, memory_offset) = scanned[(first + k) % scanned.len()];
+            let mut at = if k == 0 && cursor > va && cursor < va + len {
+                (cursor - va) - (cursor - va) % SCAN_PAGE
+            } else {
+                0
+            };
+            let hashes = self.sync.scan_hashes.entry(memory).or_default();
+            while at < len {
+                let part = SCAN_PAGE.min(len - at);
+                let index = ((memory_offset + at) / SCAN_PAGE) as usize;
+                if hashes.len() <= index {
+                    hashes.resize(index + 1, UNSEEN);
+                }
+                // SAFETY: the memory stays mapped while it is bound (`map_host`), and `at + part <= len`.
+                let bytes =
+                    unsafe { std::slice::from_raw_parts((host + at) as *const u8, part as usize) };
+                let h = piece_hash(bytes);
+                if hashes[index] != h {
+                    hashes[index] = h;
+                    changed.push((va + at, va + at + part));
+                }
+                at += part;
+                done += part;
+                if done >= budget {
+                    self.sync.scan_cursor = va + at;
+                    coalesce(&mut changed);
+                    return changed;
+                }
+            }
+        }
+        self.sync.scan_cursor = 0;
+        coalesce(&mut changed);
+        changed
+    }
+
     fn collect_dirty(&mut self) -> Vec<(u64, u64)> {
         let state = &mut self.sync;
         let mut explicit = state.dirty.take();
@@ -156,7 +310,8 @@ impl AddressSpace {
                 continue;
             }
             match memory.policy {
-                SyncPolicy::Marked => {}
+                SyncPolicy::Scanned if scan_whole() => implicit.push((va, va + extent.len)),
+                SyncPolicy::Marked | SyncPolicy::Scanned => {}
                 SyncPolicy::Always => implicit.push((va, va + extent.len)),
                 SyncPolicy::WriteWatch => {
                     let host = memory.host + extent.memory_offset;
@@ -183,6 +338,11 @@ impl AddressSpace {
                 }
             }
         }
+        for (lo, hi) in self.scan_changed() {
+            self.temp.note_written(lo, hi);
+            implicit.push((lo, hi));
+        }
+        let state = &mut self.sync;
         coalesce(&mut implicit);
         let mut runs = subtract(&implicit, &state.never);
         runs.append(&mut explicit);

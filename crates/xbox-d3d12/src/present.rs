@@ -517,6 +517,13 @@ impl Presentation {
         let backend = VulkanBackend::for_window(ctx, host.clone())?;
         let mut p = Presentation::new(Box::new(backend), policy, config);
         p.window = Some(host);
+        // A blank frame at once, so the window is black rather than the system's white until the title presents.
+        let sync = *p.sync.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = p.hand_over(Frame {
+            draw: None,
+            sync,
+            hdr10: false,
+        });
         Ok(p)
     }
 

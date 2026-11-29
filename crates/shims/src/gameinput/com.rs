@@ -345,6 +345,7 @@ unsafe extern "win64" fn gi_current_reading(
     if out.is_null() {
         return E_POINTER;
     }
+    note_kinds("GetCurrentReading", kinds);
     // SAFETY: `this` is our IGameInput and `out` is non-null.
     unsafe {
         *out = std::ptr::null_mut();
@@ -432,6 +433,7 @@ unsafe extern "win64" fn gi_register_reading(
     func: Option<ReadingFn>,
     token: *mut u64,
 ) -> Hresult {
+    note_kinds("RegisterReadingCallback", kinds);
     // SAFETY: `this` is our IGameInput; `token` is checked before the write.
     unsafe {
         let hub = hub_of(this);
@@ -448,6 +450,19 @@ unsafe extern "win64" fn gi_register_reading(
     }
 }
 
+/// Notes, once for each call and set of input kinds, what the title asks GameInput for: whether it reads the
+/// mouse (0x20) or the keyboard (0x10) itself, or only gamepads.
+fn note_kinds(call: &str, kinds: u32) {
+    static SEEN: std::sync::Mutex<Vec<(String, u32)>> = std::sync::Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.len() < 32 && !seen.iter().any(|(c, k)| c == call && *k == kinds) {
+        seen.push((call.to_string(), kinds));
+        note(format!(
+            "GameInput: the title calls {call} for input kinds {kinds:#x}"
+        ));
+    }
+}
+
 unsafe extern "win64" fn gi_register_device(
     this: This,
     device: This,
@@ -458,6 +473,7 @@ unsafe extern "win64" fn gi_register_device(
     func: Option<DeviceFn>,
     token: *mut u64,
 ) -> Hresult {
+    note_kinds("RegisterDeviceCallback", kinds);
     // SAFETY: as in `gi_register_reading`.
     unsafe {
         let hub = hub_of(this);

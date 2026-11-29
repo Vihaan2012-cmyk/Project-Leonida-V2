@@ -181,6 +181,28 @@ pub fn virtual_pad(
     state
 }
 
+/// The mouse in a menu: the left button is the pad's A, the right one B, and `nav` (up, down, left, right) the
+/// direction buttons, so a menu made for the pad can be walked and picked from with the mouse.
+pub fn menu_mouse(state: &mut GamepadState, mouse_buttons: u32, nav: [bool; 4]) {
+    use super::abi::{buttons, mouse_buttons as mb};
+    if mouse_buttons & mb::LEFT != 0 {
+        state.buttons |= buttons::A;
+    }
+    if mouse_buttons & mb::RIGHT != 0 {
+        state.buttons |= buttons::B;
+    }
+    for (pressed, bit) in nav.into_iter().zip([
+        buttons::DPAD_UP,
+        buttons::DPAD_DOWN,
+        buttons::DPAD_LEFT,
+        buttons::DPAD_RIGHT,
+    ]) {
+        if pressed {
+            state.buttons |= bit;
+        }
+    }
+}
+
 /// Which device the player touched last.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LastUsed {

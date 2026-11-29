@@ -90,6 +90,20 @@ pub struct Binding {
     pub control: Control,
 }
 
+impl VirtualPadMode {
+    /// `LEONIDA_VIRTUAL_PAD=off|always|auto|merged`: off leaves the keyboard and mouse to the title's own
+    /// reading of them, for finding out what the title does with them alone.
+    pub fn from_env() -> Option<VirtualPadMode> {
+        Some(match std::env::var("LEONIDA_VIRTUAL_PAD").ok()?.trim() {
+            "off" => VirtualPadMode::Off,
+            "always" => VirtualPadMode::Always,
+            "auto" => VirtualPadMode::Auto,
+            "merged" => VirtualPadMode::Merged,
+            _ => return None,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum VirtualPadMode {
     Off,
@@ -121,7 +135,7 @@ pub struct InputConfig {
 impl Default for InputConfig {
     fn default() -> Self {
         InputConfig {
-            virtual_pad: VirtualPadMode::default(),
+            virtual_pad: VirtualPadMode::from_env().unwrap_or_default(),
             bindings: default_bindings(),
             mouse_sensitivity: 1.0,
             look: LookSettings::default(),

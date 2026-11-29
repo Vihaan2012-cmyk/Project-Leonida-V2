@@ -125,6 +125,8 @@ mod imp {
         pages: Vec<Option<usize>>,
         /// Mapped addresses and the page there.
         views: BTreeMap<usize, usize>,
+        /// The addresses each page is mapped at: `views` the other way round, for `aliases`.
+        by_page: BTreeMap<usize, Vec<usize>>,
         /// Reservations of GPU-visible memory made while hooks were installed: start to length.
         pub(super) gpu_reserved: BTreeMap<usize, usize>,
         /// Committed regions reported to the hooks as mapped, to report them unmapped when freed.
@@ -135,6 +137,7 @@ mod imp {
         placeholders: BTreeMap::new(),
         pages: Vec::new(),
         views: BTreeMap::new(),
+        by_page: BTreeMap::new(),
         gpu_reserved: BTreeMap::new(),
         gpu_mapped: BTreeMap::new(),
     });
@@ -684,7 +687,13 @@ mod imp {
     }
 
     fn unmap(state: &mut State, at: usize) {
-        if state.views.remove(&at).is_some() {
+        if let Some(page) = state.views.remove(&at) {
+            if let Some(list) = state.by_page.get_mut(&page) {
+                list.retain(|&a| a != at);
+                if list.is_empty() {
+                    state.by_page.remove(&page);
+                }
+            }
             // SAFETY: a view this module mapped at `at`; the range returns to a placeholder.
             unsafe {
                 UnmapViewOfFile2(
@@ -745,11 +754,11 @@ mod imp {
         }
         state.placeholders.remove(&at);
         let other = state
-            .views
-            .iter()
-            .find(|(_, mapped)| **mapped == page)
-            .map(|(&va, _)| va);
+            .by_page
+            .get(&page)
+            .and_then(|list| list.first().copied());
         state.views.insert(at, page);
+        state.by_page.entry(page).or_default().push(at);
         if let Some(other) = other {
             note_aliased(page, at, other);
         }
@@ -814,9 +823,9 @@ mod imp {
             && !mapped.is_empty()
         {
             let result = if !scatter && contiguous(&mapped) {
-                hooks.pages_mapped(mapped[0], mapped.len() as u64, SyncPolicy::Always)
+                hooks.pages_mapped(mapped[0], mapped.len() as u64, SyncPolicy::Scanned)
             } else {
-                hooks.pages_mapped_scatter(&mapped, SyncPolicy::Always)
+                hooks.pages_mapped_scatter(&mapped, SyncPolicy::Scanned)
             };
             if let Err(e) = result {
                 note(format!("the GPU cannot map {} pages: {e}", mapped.len()));
@@ -939,10 +948,12 @@ mod imp {
             true
         };
         state
-            .views
-            .iter()
-            .filter(|&(&at, &mapped)| mapped == page && at != base)
-            .map(|(&at, _)| at)
+            .by_page
+            .get(&page)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|&at| at != base)
             .filter(|&alias| whole(alias))
             .map(|alias| alias + (va - base))
             .collect()
@@ -987,12 +998,10 @@ mod imp {
         };
         let mut visible = Vec::new();
         let mut through = None;
-        for (&at, &mapped) in &state.views {
-            if mapped == page {
-                through.get_or_insert(at);
-                if covers(&state.gpu_reserved, at, PAGE) {
-                    visible.push(at + offset);
-                }
+        for &at in state.by_page.get(&page).into_iter().flatten() {
+            through.get_or_insert(at);
+            if covers(&state.gpu_reserved, at, PAGE) {
+                visible.push(at + offset);
             }
         }
         match through {

@@ -344,6 +344,45 @@ impl<'a> Replayer<'a> {
     }
 
     fn command(&mut self, command: &Command) -> Result<(), ReplayError> {
+        if !super::gpu_timer::armed() || command.is_lazy() {
+            return self.command_untimed(command);
+        }
+        let ctx = self.ctx;
+        let label = self.timer_label(command);
+        let at = super::gpu_timer::begin(&ctx.device, self.cb, || label);
+        let result = self.command_untimed(command);
+        super::gpu_timer::end(&ctx.device, self.cb, at);
+        result
+    }
+
+    /// What `LEONIDA_GPU_PROFILE` files a command's time under: the pipeline of a draw or dispatch, else the kind
+    /// of command.
+    fn timer_label(&self, command: &Command) -> String {
+        let key = |b: &Bound| {
+            b.pipeline.as_ref().map_or_else(
+                || "none".to_string(),
+                |p| p.key[..4].iter().map(|x| format!("{x:02x}")).collect(),
+            )
+        };
+        match command {
+            Command::Draw { .. } | Command::DrawIndexed { .. } | Command::DispatchMesh(_) => {
+                format!("draw {}", key(&self.graphics))
+            }
+            Command::Dispatch(_) => format!("dispatch {}", key(&self.compute)),
+            Command::ExecuteIndirect { kind, .. } => format!(
+                "indirect {kind:?} {} {}",
+                key(&self.graphics),
+                key(&self.compute)
+            ),
+            other => format!("{other:?}")
+                .split(|c: char| !c.is_alphanumeric())
+                .next()
+                .unwrap_or("command")
+                .to_string(),
+        }
+    }
+
+    fn command_untimed(&mut self, command: &Command) -> Result<(), ReplayError> {
         let d = &self.ctx.device;
         let cb = self.cb;
         match command {

@@ -230,6 +230,10 @@ pub enum SyncPolicy {
     /// Windows' write watch: the region was reserved with `MEM_WRITE_WATCH`. A region it cannot report on counts
     /// as written.
     WriteWatch,
+    /// What `mark_dirty` names right away, and what changed found by hashing the memory a part at a time
+    /// (`scan_changed`): for views of physical pages, which have no write watch and are too large to copy whole
+    /// at every submission.
+    Scanned,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -654,6 +658,19 @@ impl AddressSpace {
             .collect()
     }
 
+    /// Whether the CPU's writes to `va..va + len` are found without being told of them: every part is bound to
+    /// memory under the write watch or scanned, and the window is mirrored.
+    pub fn tracks_writes(&self, va: u64, len: u64) -> bool {
+        let pieces = self.extents.overlapping(va, va + len);
+        self.backing == Backing::Mirrored
+            && !pieces.is_empty()
+            && pieces.iter().all(|(_, extent, _, _)| {
+                self.memories.get(&extent.memory).is_some_and(|m| {
+                    matches!(m.policy, SyncPolicy::WriteWatch | SyncPolicy::Scanned)
+                })
+            })
+    }
+
     /// Whether anything is bound at `va`.
     pub fn is_bound(&self, va: u64) -> bool {
         !self.extents.overlapping(va, va + 1).is_empty()
@@ -941,49 +958,55 @@ impl AddressSpace {
         len: u64,
         policy: SyncPolicy,
     ) -> Result<(), MemoryError> {
-        let (handle, mirror, grant) = match self.backing {
-            Backing::Direct => {
-                // SAFETY: the caller of `map_host` keeps the memory mapped until `unmap`.
-                let (memory, bits) = unsafe {
-                    self.import_memory(
-                        host,
-                        len,
-                        true,
-                        vk::MemoryPropertyFlags::HOST_VISIBLE,
-                        self.window.type_bits,
-                    )?
-                };
-                if bits & self.window.type_bits == 0 {
-                    // SAFETY: just made, never bound.
-                    unsafe { self.h.device.free_memory(memory, None) };
-                    return Err(MemoryError::NoMemoryType {
-                        what: "the window",
-                        device: self.window.type_bits,
-                        host: bits,
-                    });
-                }
-                (memory, None, None)
-            }
-            Backing::Mirrored => {
-                let hot = va + len <= LOW_LIMIT;
-                let made = if self.spill && !hot && len > self.h.budget.mirror_room() {
-                    self.import_spilled(host, len)
-                } else {
-                    match self.import_mirrored(host, len) {
-                        Err(MemoryError::Vulkan(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY))
-                            if self.spill =>
-                        {
-                            self.import_spilled(host, len)
-                        }
-                        other => other,
+        let (handle, mirror, grant) =
+            match self.backing {
+                Backing::Direct => {
+                    // SAFETY: the caller of `map_host` keeps the memory mapped until `unmap`.
+                    let (memory, bits) = unsafe {
+                        self.import_memory(
+                            host,
+                            len,
+                            true,
+                            vk::MemoryPropertyFlags::HOST_VISIBLE,
+                            self.window.type_bits,
+                        )?
+                    };
+                    if bits & self.window.type_bits == 0 {
+                        // SAFETY: just made, never bound.
+                        unsafe { self.h.device.free_memory(memory, None) };
+                        return Err(MemoryError::NoMemoryType {
+                            what: "the window",
+                            device: self.window.type_bits,
+                            host: bits,
+                        });
                     }
-                };
-                let (handle, mirror, grant) = made?;
-                (handle, mirror, Some(grant))
-            }
-        };
+                    (memory, None, None)
+                }
+                Backing::Mirrored => {
+                    let hot = va + len <= LOW_LIMIT;
+                    // Memory without a write watch is read by the GPU where it is, in system memory: a copy in
+                    // device-local memory could only be kept current by copying it all at every submission or by
+                    // finding changes late, and a buffer read late (indirect arguments, addresses) loses the device.
+                    let unwatched = policy == SyncPolicy::Scanned && self.spill;
+                    let made =
+                        if unwatched || (self.spill && !hot && len > self.h.budget.mirror_room()) {
+                            self.import_spilled(host, len)
+                        } else {
+                            match self.import_mirrored(host, len) {
+                                Err(MemoryError::Vulkan(
+                                    vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
+                                )) if self.spill => self.import_spilled(host, len),
+                                other => other,
+                            }
+                        };
+                    let (handle, mirror, grant) = made?;
+                    (handle, mirror, Some(grant))
+                }
+            };
         let id = self.next_memory;
         self.next_memory += 1;
+        // Unwatched memory read from system memory stays there: `promote_spilled` leaves it.
+        let pinned = policy == SyncPolicy::Scanned && mirror.is_none();
         self.memories.insert(
             id,
             Memory {
@@ -994,7 +1017,7 @@ impl AddressSpace {
                 host,
                 tiles: Tiles::default(),
                 grant,
-                pinned: false,
+                pinned,
             },
         );
         self.extents.insert(

@@ -458,22 +458,30 @@ impl Drop for Player {
     }
 }
 
-/// The mean of a sample of the frame's Y plane, 0 to 255: a movie that stays black on screen shows here whether
-/// its frames are black.
-fn mean_luma(frame: &super::decoder::DecodedFrame) -> u64 {
+/// A sample of the frame's Y plane, 0 to 255: its mean, and the share of samples below video black (16) and above
+/// video white (235), which tells a full-range movie from a limited-range one.
+fn mean_luma(frame: &super::decoder::DecodedFrame) -> String {
     let Some(y) = frame.planes.first() else {
-        return 0;
+        return "no Y plane".to_string();
     };
-    let (mut sum, mut count) = (0u64, 0u64);
+    let (mut sum, mut count, mut low, mut high) = (0u64, 0u64, 0u64, 0u64);
     for row in (0..y.height).step_by(16) {
         for column in (0..y.width).step_by(16) {
             if let Some(&v) = y.data.get(row * y.stride + column) {
                 sum += u64::from(v);
                 count += 1;
+                low += u64::from(v < 16);
+                high += u64::from(v > 235);
             }
         }
     }
-    sum.checked_div(count).unwrap_or(0)
+    let share = |n: u64| n as f64 * 100.0 / count.max(1) as f64;
+    format!(
+        "{}, {:.1}% below 16, {:.1}% above 235",
+        sum.checked_div(count).unwrap_or(0),
+        share(low),
+        share(high)
+    )
 }
 
 #[cfg(test)]
