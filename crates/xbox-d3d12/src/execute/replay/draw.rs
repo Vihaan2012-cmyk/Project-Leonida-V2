@@ -295,6 +295,9 @@ impl Replayer<'_> {
                     self.note("DispatchMesh on a GPU without mesh shaders");
                     return Ok(());
                 }
+                if skip_indirect_mesh() {
+                    return Ok(());
+                }
                 self.end_rendering();
                 self.flush_barriers();
                 if let Some(clamped) = crate::execute::scratch::clamp_mesh_records(
@@ -440,4 +443,11 @@ fn rebuild_block(
     bound.block_valid = true;
     bound.block_changed = true;
     Ok(())
+}
+
+/// `LEONIDA_SKIP_INDIRECT_MESH=1` leaves out every indirect mesh dispatch: for finding whether the device losses
+/// in them are all that stops the world drawing.
+fn skip_indirect_mesh() -> bool {
+    static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SKIP.get_or_init(|| std::env::var("LEONIDA_SKIP_INDIRECT_MESH").is_ok_and(|v| v == "1"))
 }
