@@ -359,6 +359,83 @@ impl<'a> Replayer<'a> {
         result
     }
 
+    /// Copies the depth of `src` into `dst` when their formats differ, which `vkCmdCopyImage` does not allow
+    /// between depth formats (the driver wrote a D32S8 depth target's eight-byte texels into a D32 image past its
+    /// end, and the device was lost): through the scratch buffer, the depth aspect out and back in. Only for two
+    /// 32-bit float depths, whose buffer layouts match; others are left out.
+    fn copy_depth(
+        &mut self,
+        src: &super::command::ImageRef,
+        src_sub: super::command::Subresource,
+        dst: &super::command::ImageRef,
+        dst_sub: super::command::Subresource,
+        region: &super::command::TexelBox,
+        at: [u32; 3],
+    ) {
+        let float_depth =
+            |f: vk::Format| matches!(f, vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT);
+        let bytes = u64::from(region.size[0])
+            * u64::from(region.size[1])
+            * u64::from(region.size[2].max(1))
+            * 4;
+        let buffer = super::scratch::buffer(self.ctx);
+        let (Some(buffer), true, true) = (
+            buffer,
+            float_depth(src.format) && float_depth(dst.format),
+            bytes <= super::scratch::SIZE,
+        ) else {
+            self.note(format!(
+                "a copy from {:?} to {:?} was left out: Vulkan copies neither directly",
+                src.format, dst.format
+            ));
+            return;
+        };
+        let layers = |sub: super::command::Subresource| {
+            vk::ImageSubresourceLayers::default()
+                .aspect_mask(vk::ImageAspectFlags::DEPTH)
+                .mip_level(sub.mip)
+                .base_array_layer(sub.layer)
+                .layer_count(1)
+        };
+        let out = vk::BufferImageCopy::default()
+            .image_subresource(layers(src_sub))
+            .image_offset(offset3(region.origin))
+            .image_extent(extent3(region.size));
+        let back = vk::BufferImageCopy::default()
+            .image_subresource(layers(dst_sub))
+            .image_offset(offset3(at))
+            .image_extent(extent3(region.size));
+        let transfer = vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE | vk::AccessFlags2::TRANSFER_READ)
+            .dst_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+            .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE | vk::AccessFlags2::TRANSFER_READ);
+        let barriers = [transfer];
+        let dependency = vk::DependencyInfo::default().memory_barriers(&barriers);
+        let (d, cb) = (&self.ctx.device, self.cb);
+        // SAFETY: the images are in TRANSFER_SRC/DST by the barriers before; the scratch buffer holds `bytes`, and
+        // the barriers order this copy after the last one through it and the read after the write.
+        unsafe {
+            d.cmd_pipeline_barrier2(cb, &dependency);
+            d.cmd_copy_image_to_buffer(
+                cb,
+                src.image,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                buffer,
+                &[out],
+            );
+            d.cmd_pipeline_barrier2(cb, &dependency);
+            d.cmd_copy_buffer_to_image(
+                cb,
+                buffer,
+                dst.image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &[back],
+            );
+        }
+        self.report.copies += 1;
+    }
+
     /// What `LEONIDA_GPU_PROFILE` files a command's time under: the pipeline of a draw or dispatch, else the kind
     /// of command.
     fn timer_label(&self, command: &Command) -> String {
@@ -711,6 +788,10 @@ impl<'a> Replayer<'a> {
                     region,
                 } = &**copy;
                 self.end_rendering();
+                if src.format != dst.format && (src.is_depth() || dst.is_depth()) {
+                    self.copy_depth(src, *src_sub, dst, *dst_sub, region, *at);
+                    return Ok(());
+                }
                 let copy = vk::ImageCopy::default()
                     .src_subresource(layers_of(src, *src_sub))
                     .src_offset(offset3(region.origin))

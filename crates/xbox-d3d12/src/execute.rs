@@ -7,6 +7,7 @@ mod context;
 pub mod gpu_timer;
 pub mod parallel;
 mod replay;
+mod scratch;
 pub mod state;
 
 use ash::vk;
