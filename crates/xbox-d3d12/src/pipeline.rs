@@ -1062,7 +1062,9 @@ impl PipelineEnv {
                     .vertex_input_state(&input)
                     .input_assembly_state(&assembly);
             }
-            if features.pipeline_library {
+            // A quick build is cheap enough to build whole; kept, its shader libraries stayed for the session
+            // beside the optimized build's, and memory grew by gigabytes as the world's pipelines were built.
+            if features.pipeline_library && tier != Tier::Quick {
                 let (pre, fragment): (Vec<_>, Vec<_>) = stages
                     .iter()
                     .zip(&infos)
