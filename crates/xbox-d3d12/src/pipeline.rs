@@ -997,6 +997,7 @@ impl PipelineEnv {
                 .pipeline_creation_feedback(&mut whole)
                 .pipeline_stage_creation_feedbacks(&mut each);
             let mut create = vk::GraphicsPipelineCreateInfo::default()
+                .flags(fast_flags())
                 .stages(&infos)
                 .viewport_state(&viewport)
                 .rasterization_state(&raster)
@@ -1056,7 +1057,7 @@ impl PipelineEnv {
                             vk::GraphicsPipelineLibraryCreateInfoEXT::default().flags(part);
                         let mut view = vk::PipelineRenderingCreateInfo::default();
                         let create = create
-                            .flags(vk::PipelineCreateFlags::LIBRARY_KHR)
+                            .flags(vk::PipelineCreateFlags::LIBRARY_KHR | fast_flags())
                             .layout(self.layout)
                             .push_next(&mut view)
                             .push_next(&mut kind);
@@ -1116,6 +1117,7 @@ impl PipelineEnv {
                         // A mesh pipeline has no vertex input, but NVIDIA's driver reads the input assembly
                         // state of every linked pipeline (a null one stopped it), so it gets an empty one.
                         let create = vk::GraphicsPipelineCreateInfo::default()
+                            .flags(fast_flags())
                             .vertex_input_state(&input)
                             .input_assembly_state(&assembly)
                             .multisample_state(&multisample)
@@ -1212,6 +1214,7 @@ impl PipelineEnv {
             .pipeline_creation_feedback(&mut whole)
             .pipeline_stage_creation_feedbacks(&mut each);
         let create = vk::ComputePipelineCreateInfo::default()
+            .flags(fast_flags())
             .stage(info)
             .layout(self.layout)
             .push_next(&mut feedback);
@@ -1270,6 +1273,17 @@ impl Drop for PipelineEnv {
                 .device
                 .destroy_descriptor_set_layout(self.empty_set, None);
         }
+    }
+}
+
+/// `LEONIDA_PIPELINE_FAST=1`: pipelines are built with the driver's optimizer off, which a translated program of
+/// tens of megabytes of SPIR-V takes seconds less to build and runs slower.
+fn fast_flags() -> vk::PipelineCreateFlags {
+    static FAST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *FAST.get_or_init(|| std::env::var("LEONIDA_PIPELINE_FAST").is_ok_and(|v| v == "1")) {
+        vk::PipelineCreateFlags::DISABLE_OPTIMIZATION
+    } else {
+        vk::PipelineCreateFlags::empty()
     }
 }
 
