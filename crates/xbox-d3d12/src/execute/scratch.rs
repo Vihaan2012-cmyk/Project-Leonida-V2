@@ -1,6 +1,7 @@
-//! A device-local buffer copies pass through when Vulkan has no direct copy between two images: the depth of a
-//! depth-stencil image into a depth-only one. One submission records at a time and each waits for its fence, so
-//! the buffer is reused from one copy to the next behind a barrier.
+//! A device-local buffer work passes through when Vulkan cannot take the title's data as it is: the depth of a
+//! depth-stencil image copied into a depth-only one, and the records of an indirect mesh dispatch, clamped to the
+//! group counts Vulkan allows. One submission records at a time and each waits for its fence; within one, the
+//! argument copies take turns round a ring behind barriers.
 
 use std::sync::Mutex;
 
@@ -8,31 +9,74 @@ use ash::vk;
 
 use super::VkContext;
 
-/// 3840 by 2160 32-bit depth values, the largest depth image the title copies, with room to spare.
+/// 3840 by 2160 32-bit depth values, the largest depth image the title copies, with room to spare, then the ring.
 pub const SIZE: u64 = 64 << 20;
+const RING_AT: u64 = 48 << 20;
+const RING_LEN: u64 = SIZE - RING_AT;
+
+/// Zeroes a mesh dispatch record whose group counts D3D12 and Vulkan do not allow (above 65,535 in a dimension or
+/// 2^22 in all): written by a compute pass that was left out, or never, its counts are whatever the memory held,
+/// and the GPU ran past its timeout on them and the device was lost.
+const CLAMP_WGSL: &str = r"
+struct Params {
+    base: u32,
+    count: u32,
+    stride: u32,
+    pad: u32,
+}
+
+var<immediate> p: Params;
+
+@group(0) @binding(0) var<storage, read_write> words: array<u32>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    if id.x >= p.count {
+        return;
+    }
+    let at = p.base + id.x * p.stride;
+    let x = words[at];
+    let y = words[at + 1u];
+    let z = words[at + 2u];
+    var fits = x <= 65535u && y <= 65535u && z <= 65535u;
+    if fits {
+        let xy = x * y;
+        fits = xy <= 4194304u && (xy == 0u || z <= 4194304u / xy);
+    }
+    if !fits {
+        words[at] = 0u;
+        words[at + 1u] = 0u;
+        words[at + 2u] = 0u;
+    }
+}
+";
+
+struct Clamp {
+    layout: vk::PipelineLayout,
+    pipeline: vk::Pipeline,
+    set: vk::DescriptorSet,
+}
 
 struct Scratch {
     buffer: vk::Buffer,
+    clamp: Option<Clamp>,
+    cursor: u64,
 }
 
 static SCRATCH: Mutex<Option<Scratch>> = Mutex::new(None);
 
-/// The scratch buffer of [`SIZE`] bytes, made on first use; `None` when it cannot be made.
-pub fn buffer(ctx: &VkContext) -> Option<vk::Buffer> {
-    let mut slot = SCRATCH
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(scratch) = &*slot {
-        return Some(scratch.buffer);
-    }
+fn made(ctx: &VkContext) -> Option<vk::Buffer> {
     let device = &ctx.device;
     // SAFETY: a new buffer and its memory on `device`, bound once and kept for the life of the process.
-    let buffer = unsafe {
+    unsafe {
         let buffer = device
             .create_buffer(
-                &vk::BufferCreateInfo::default()
-                    .size(SIZE)
-                    .usage(vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST),
+                &vk::BufferCreateInfo::default().size(SIZE).usage(
+                    vk::BufferUsageFlags::TRANSFER_SRC
+                        | vk::BufferUsageFlags::TRANSFER_DST
+                        | vk::BufferUsageFlags::STORAGE_BUFFER
+                        | vk::BufferUsageFlags::INDIRECT_BUFFER,
+                ),
                 None,
             )
             .ok()?;
@@ -53,8 +97,249 @@ pub fn buffer(ctx: &VkContext) -> Option<vk::Buffer> {
             )
             .ok()?;
         device.bind_buffer_memory(buffer, allocated, 0).ok()?;
-        buffer
+        Some(buffer)
+    }
+}
+
+fn clamp_spirv() -> Option<Vec<u32>> {
+    let module = naga::front::wgsl::parse_str(CLAMP_WGSL).ok()?;
+    let info = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::all(),
+    )
+    .validate(&module)
+    .ok()?;
+    let pipeline = naga::back::spv::PipelineOptions {
+        shader_stage: naga::ShaderStage::Compute,
+        entry_point: "main".into(),
     };
-    *slot = Some(Scratch { buffer });
-    Some(buffer)
+    let options = naga::back::spv::Options {
+        lang_version: (1, 3),
+        ..Default::default()
+    };
+    naga::back::spv::write_vec(&module, &info, &options, Some(&pipeline)).ok()
+}
+
+fn clamp_made(ctx: &VkContext, buffer: vk::Buffer) -> Option<Clamp> {
+    let words = clamp_spirv()?;
+    let device = &ctx.device;
+    // SAFETY: new objects on `device`, kept for the life of the process; the create infos outlive the calls.
+    unsafe {
+        let binding = [vk::DescriptorSetLayoutBinding::default()
+            .binding(0)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::COMPUTE)];
+        let set_layout = device
+            .create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&binding),
+                None,
+            )
+            .ok()?;
+        let push = [vk::PushConstantRange::default()
+            .stage_flags(vk::ShaderStageFlags::COMPUTE)
+            .size(16)];
+        let set_layouts = [set_layout];
+        let layout = device
+            .create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default()
+                    .set_layouts(&set_layouts)
+                    .push_constant_ranges(&push),
+                None,
+            )
+            .ok()?;
+        let module = device
+            .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)
+            .ok()?;
+        let stage = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::COMPUTE)
+            .module(module)
+            .name(c"main");
+        let created = device.create_compute_pipelines(
+            vk::PipelineCache::null(),
+            &[vk::ComputePipelineCreateInfo::default()
+                .stage(stage)
+                .layout(layout)],
+            None,
+        );
+        device.destroy_shader_module(module, None);
+        let pipeline = created.ok()?[0];
+        let sizes = [vk::DescriptorPoolSize::default()
+            .ty(vk::DescriptorType::STORAGE_BUFFER)
+            .descriptor_count(1)];
+        let pool = device
+            .create_descriptor_pool(
+                &vk::DescriptorPoolCreateInfo::default()
+                    .max_sets(1)
+                    .pool_sizes(&sizes),
+                None,
+            )
+            .ok()?;
+        let set = device
+            .allocate_descriptor_sets(
+                &vk::DescriptorSetAllocateInfo::default()
+                    .descriptor_pool(pool)
+                    .set_layouts(&set_layouts),
+            )
+            .ok()?[0];
+        let info = [vk::DescriptorBufferInfo::default()
+            .buffer(buffer)
+            .offset(RING_AT)
+            .range(RING_LEN)];
+        device.update_descriptor_sets(
+            &[vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&info)],
+            &[],
+        );
+        Some(Clamp {
+            layout,
+            pipeline,
+            set,
+        })
+    }
+}
+
+/// The scratch buffer of [`SIZE`] bytes, made on first use; `None` when it cannot be made.
+pub fn buffer(ctx: &VkContext) -> Option<vk::Buffer> {
+    let mut slot = SCRATCH
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if slot.is_none() {
+        *slot = Some(Scratch {
+            buffer: made(ctx)?,
+            clamp: None,
+            cursor: 0,
+        });
+    }
+    slot.as_ref().map(|s| s.buffer)
+}
+
+fn barrier(
+    ctx: &VkContext,
+    cb: vk::CommandBuffer,
+    from: (vk::PipelineStageFlags2, vk::AccessFlags2),
+    to: (vk::PipelineStageFlags2, vk::AccessFlags2),
+) {
+    let barriers = [vk::MemoryBarrier2::default()
+        .src_stage_mask(from.0)
+        .src_access_mask(from.1)
+        .dst_stage_mask(to.0)
+        .dst_access_mask(to.1)];
+    // SAFETY: `cb` is recording outside a rendering scope; the barrier borrows live data.
+    unsafe {
+        ctx.device.cmd_pipeline_barrier2(
+            cb,
+            &vk::DependencyInfo::default().memory_barriers(&barriers),
+        )
+    };
+}
+
+/// Copies the `max` records of an indirect mesh dispatch at `args` in `source`, `stride` bytes apart, into the
+/// scratch ring and zeroes those whose counts Vulkan does not allow; returns the buffer and offset to dispatch
+/// from. Records commands on `cb`, which must be outside a rendering scope, and binds a compute pipeline and
+/// descriptor set of its own: the caller binds its own again. `None` when the records do not fit the ring or the
+/// kernel could not be made; the caller then dispatches from `args` as it is.
+pub fn clamp_mesh_records(
+    ctx: &VkContext,
+    cb: vk::CommandBuffer,
+    source: vk::Buffer,
+    args: u64,
+    stride: u32,
+    max: u32,
+) -> Option<(vk::Buffer, u64)> {
+    if max == 0 || !stride.is_multiple_of(4) || !args.is_multiple_of(4) {
+        return None;
+    }
+    let bytes = u64::from(max - 1) * u64::from(stride) + 12;
+    if bytes > RING_LEN / 4 {
+        return None;
+    }
+    buffer(ctx)?;
+    let mut slot = SCRATCH
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let scratch = slot.as_mut()?;
+    if scratch.clamp.is_none() {
+        scratch.clamp = clamp_made(ctx, scratch.buffer);
+    }
+    let clamp = scratch.clamp.as_ref()?;
+    if scratch.cursor + bytes > RING_LEN {
+        scratch.cursor = 0;
+    }
+    let at = scratch.cursor;
+    scratch.cursor = (at + bytes).next_multiple_of(256);
+    let target = RING_AT + at;
+    let device = &ctx.device;
+    barrier(
+        ctx,
+        cb,
+        (
+            vk::PipelineStageFlags2::ALL_COMMANDS,
+            vk::AccessFlags2::MEMORY_WRITE | vk::AccessFlags2::MEMORY_READ,
+        ),
+        (
+            vk::PipelineStageFlags2::ALL_TRANSFER,
+            vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::TRANSFER_WRITE,
+        ),
+    );
+    let region = vk::BufferCopy::default()
+        .src_offset(args)
+        .dst_offset(target)
+        .size(bytes);
+    let params = [(at / 4) as u32, max, stride / 4, 0];
+    let push: Vec<u8> = params.iter().flat_map(|w| w.to_le_bytes()).collect();
+    // SAFETY: `cb` is recording outside a rendering scope; the copy stays inside both buffers, and the kernel's
+    // descriptor set names the ring, which the push constants index within.
+    unsafe {
+        device.cmd_copy_buffer(cb, source, scratch.buffer, &[region]);
+        barrier(
+            ctx,
+            cb,
+            (
+                vk::PipelineStageFlags2::ALL_TRANSFER,
+                vk::AccessFlags2::TRANSFER_WRITE,
+            ),
+            (
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::SHADER_STORAGE_WRITE,
+            ),
+        );
+        device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, clamp.pipeline);
+        device.cmd_bind_descriptor_sets(
+            cb,
+            vk::PipelineBindPoint::COMPUTE,
+            clamp.layout,
+            0,
+            &[clamp.set],
+            &[],
+        );
+        device.cmd_push_constants(cb, clamp.layout, vk::ShaderStageFlags::COMPUTE, 0, &push);
+        device.cmd_dispatch(cb, max.div_ceil(64), 1, 1);
+        barrier(
+            ctx,
+            cb,
+            (
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_STORAGE_WRITE,
+            ),
+            (
+                vk::PipelineStageFlags2::DRAW_INDIRECT,
+                vk::AccessFlags2::INDIRECT_COMMAND_READ,
+            ),
+        );
+    }
+    Some((scratch.buffer, target))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_clamp_kernel_compiles() {
+        assert!(clamp_spirv().is_some_and(|w| !w.is_empty()));
+    }
 }

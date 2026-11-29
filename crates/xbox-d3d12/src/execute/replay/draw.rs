@@ -287,12 +287,26 @@ impl Replayer<'_> {
             IndirectKind::Dispatch | IndirectKind::DispatchMesh => 12,
         };
         let stride = if stride == 0 { width } else { stride };
+        let mut records = (self.env.arena.buffer, args);
         match kind {
             IndirectKind::Dispatch => self.prepare_dispatch()?,
             IndirectKind::DispatchMesh => {
                 if self.ctx.mesh.is_none() {
                     self.note("DispatchMesh on a GPU without mesh shaders");
                     return Ok(());
+                }
+                self.end_rendering();
+                self.flush_barriers();
+                if let Some(clamped) = crate::execute::scratch::clamp_mesh_records(
+                    self.ctx,
+                    self.cb,
+                    self.env.arena.buffer,
+                    args,
+                    stride,
+                    max,
+                ) {
+                    records = clamped;
+                    self.forget_applied();
                 }
                 self.prepare_draw(false)?;
             }
@@ -313,13 +327,13 @@ impl Replayer<'_> {
                 (IndirectKind::DispatchMesh, Some(c)) => {
                     if let Some(mesh) = &self.ctx.mesh {
                         mesh.cmd_draw_mesh_tasks_indirect_count(
-                            cb, buffer, args, buffer, c, max, stride,
+                            cb, records.0, records.1, buffer, c, max, stride,
                         )
                     }
                 }
                 (IndirectKind::DispatchMesh, None) => {
                     if let Some(mesh) = &self.ctx.mesh {
-                        mesh.cmd_draw_mesh_tasks_indirect(cb, buffer, args, max, stride)
+                        mesh.cmd_draw_mesh_tasks_indirect(cb, records.0, records.1, max, stride)
                     }
                 }
                 (IndirectKind::Draw, None) if multi || max <= 1 => {
