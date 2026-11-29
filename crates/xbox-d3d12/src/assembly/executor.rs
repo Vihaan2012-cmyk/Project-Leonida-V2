@@ -835,9 +835,11 @@ impl Assembly {
     /// Under the wait policy, waits for the build of every pipeline the lists draw or dispatch with. It runs before
     /// anything is locked: the builds put shader code in memory the resource store hands out.
     /// Asks for every pipeline the lists use before waiting for any, so they build side by side: waiting for each
-    /// as it was found built a world's first frames one pipeline at a time. Compute pipelines are waited for; graphics
-    /// ones only for `graphics_wait`, after which their draws are left out of this submission (they come back once
-    /// built): a loading screen's fade stalled for seconds on pipelines of the world being drawn behind it.
+    /// as it was found built a world's first frames one pipeline at a time. Graphics pipelines are waited for only
+    /// for `graphics_wait` and compute ones for `compute_wait`, after which their draws and dispatches are left out
+    /// of this submission (they come back once built): a loading screen's fade stalled for seconds on pipelines of
+    /// the world drawn behind it, and the world's first frames for a minute on each of a few compute programs of
+    /// tens of megabytes of SPIR-V.
     fn wait_for_pipelines(&self, lists: &[Arc<CommandStream>]) {
         if self.pipeline_service.draw_policy() != DrawPolicy::Wait {
             return;
@@ -854,11 +856,17 @@ impl Assembly {
                 }
             }
         }
-        let deadline = graphics_wait().map(|budget| Instant::now() + budget);
+        let now = Instant::now();
+        let graphics = graphics_wait().map(|budget| now + budget);
+        let compute = compute_wait().map(|budget| now + budget);
         for pipeline in &seen {
-            match deadline {
-                Some(deadline) if !pipeline.compute() => pipeline.wait_until(deadline),
-                _ => {
+            match if pipeline.compute() {
+                compute
+            } else {
+                graphics
+            } {
+                Some(deadline) => pipeline.wait_until(deadline),
+                None => {
                     let _ = pipeline.resolve();
                 }
             }
@@ -1094,6 +1102,17 @@ impl Assembly {
         }
         Ok(())
     }
+}
+
+/// How long a submission waits for its compute pipelines: `LEONIDA_COMPUTE_WAIT_MS` (default 250, which a quick
+/// build of most programs fits in), or `wait` for as long as they take.
+fn compute_wait() -> Option<Duration> {
+    static WAIT: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
+    *WAIT.get_or_init(|| match std::env::var("LEONIDA_COMPUTE_WAIT_MS") {
+        Ok(v) if v.trim() == "wait" => None,
+        Ok(v) => Some(Duration::from_millis(v.trim().parse().unwrap_or(250))),
+        Err(_) => Some(Duration::from_millis(250)),
+    })
 }
 
 /// How long a submission waits for its graphics pipelines: `LEONIDA_PIPELINE_WAIT_MS` (default 8), or `wait` for

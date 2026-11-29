@@ -3,7 +3,7 @@
 
 use rdna::format::{self, BufferFormat, Number};
 use rspirv::dr::Builder;
-use rspirv::spirv::{StorageClass, Word};
+use rspirv::spirv::{FunctionControl, StorageClass, Word};
 use shader_ir::Tmp;
 
 use super::{EmitError, Emitter, GLOp, ok};
@@ -167,8 +167,57 @@ impl Emitter {
         }
     }
 
-    /// `format::select` for any format code, reading its layout from the table.
+    /// `format::select` for any format code, through one function per program: inlined, its 500 instructions per
+    /// load and wave half made a program of 3,281 typed loads 51 MB of SPIR-V, which the driver took a minute to
+    /// build.
     fn decode_any(
+        &mut self,
+        format: Word,
+        selector: Word,
+        words: [Word; 4],
+        fetch: Word,
+    ) -> Result<Word, EmitError> {
+        let id = match self.decode {
+            Some(id) => id,
+            None => {
+                let id = self.b.id();
+                self.decode = Some(id);
+                id
+            }
+        };
+        let u32_ = self.t.u32_;
+        let arguments = [
+            format, selector, words[0], words[1], words[2], words[3], fetch,
+        ];
+        ok(self.b.function_call(u32_, None, id, arguments))
+    }
+
+    /// The body of [`decode_any`](Self::decode_any)'s function, made after the entry function ends.
+    pub(super) fn decode_body(&mut self) -> Result<(), EmitError> {
+        let Some(id) = self.decode else {
+            return Ok(());
+        };
+        let (u32_, bool_) = (self.t.u32_, self.t.bool_);
+        let function_type = self
+            .b
+            .type_function(u32_, [u32_, u32_, u32_, u32_, u32_, u32_, bool_]);
+        ok(self
+            .b
+            .begin_function(u32_, Some(id), FunctionControl::NONE, function_type))?;
+        let mut params = Vec::new();
+        for _ in 0..6 {
+            params.push(ok(self.b.function_parameter(u32_))?);
+        }
+        let fetch = ok(self.b.function_parameter(bool_))?;
+        self.label = ok(self.b.begin_block(None))?;
+        let words = [params[2], params[3], params[4], params[5]];
+        let value = self.decode_inline(params[0], params[1], words, fetch)?;
+        ok(self.b.ret_value(value))?;
+        ok(self.b.end_function())?;
+        Ok(())
+    }
+
+    fn decode_inline(
         &mut self,
         format: Word,
         selector: Word,

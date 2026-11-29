@@ -902,6 +902,61 @@ mod dump {
     use crate::compile_queue::Pso;
     use crate::compile_queue::{DirBytecode, read_entries};
 
+    /// `cargo test -p xbox-d3d12 --release --lib find_big_translations -- --ignored`: translates every compute
+    /// program in `Output/pipelines-seen`, one at a time, and for each that makes more than 8 MiB of SPIR-V writes
+    /// its disassembly to `target/big-<hash>.txt`.
+    #[test]
+    #[ignore]
+    fn find_big_translations() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let entries = read_entries(&root.join("Output/pipelines-seen"));
+        let store = DirBytecode::new(root.join("Output/pipelines-seen.shaders"));
+        let mut done = std::collections::HashSet::new();
+        let mut sizes = Vec::new();
+        for entry in entries {
+            let Ok(Pso::Compute(desc)) = entry.load(&store) else {
+                continue;
+            };
+            let hash: [u8; 32] = Sha256::digest(&desc.cs.0).into();
+            if !done.insert(hash) {
+                continue;
+            }
+            let Ok(stage) = translate_stage(
+                &desc.cs.0,
+                Stage::Compute,
+                &Link::default(),
+                FloatMode::default(),
+                None,
+            ) else {
+                continue;
+            };
+            let bytes = stage.spirv.len() * 4;
+            let hex: String = hash[..8].iter().map(|b| format!("{b:02x}")).collect();
+            sizes.push((bytes, desc.cs.0.len(), hex.clone()));
+            if bytes > 8 << 20
+                && let Ok(Program::Fssm { blob, .. }) = open(&desc.cs.0, Stage::Compute, false)
+                && let Ok(fssm) = Fssm::parse(&blob)
+                && let CodeRange::Header { start, end } = fssm.code_range()
+            {
+                let wave32 = fssm.wave_size() != WaveSize::Wave64;
+                let text = rdna::disassemble(&blob[start..end], wave32, 0).0;
+                std::fs::write(root.join(format!("target/big-{hex}.txt")), text).expect("written");
+                let words: Vec<u8> = stage.spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
+                std::fs::write(root.join(format!("target/big-{hex}.spv")), words).expect("written");
+            }
+        }
+        sizes.sort();
+        sizes.reverse();
+        for (bytes, code, hex) in sizes.iter().take(20) {
+            println!(
+                "{hex}: {} KiB of console code made {} KiB of SPIR-V",
+                code >> 10,
+                bytes >> 10
+            );
+        }
+        println!("{} compute programs", sizes.len());
+    }
+
     #[test]
     #[ignore]
     fn dump_pipeline() {

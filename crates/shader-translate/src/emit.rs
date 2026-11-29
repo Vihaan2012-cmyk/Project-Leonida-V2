@@ -352,6 +352,8 @@ struct Emitter {
     compare_samplers: Option<Word>,
     lookups: [Option<Word>; 2],
     encode: [Option<Word>; 2],
+    /// The function that decodes a typed load's channel for a format known only when the program runs.
+    decode: Option<Word>,
     image_cache: [Option<(Image, [Word; 4])>; 2],
     pixel: Option<pixel::PixelState>,
     geometry: Option<geometry::GeometryState>,
@@ -851,6 +853,7 @@ fn build(function: &Function, entry: Entry<'_>) -> Result<Vec<u32>, EmitError> {
         compare_samplers: None,
         lookups: [None; 2],
         encode: [None; 2],
+        decode: None,
         image_cache: [None, None],
         pixel: None,
         geometry: None,
@@ -929,6 +932,7 @@ fn build(function: &Function, entry: Entry<'_>) -> Result<Vec<u32>, EmitError> {
     ok(e.b.end_function())?;
     e.lookup_bodies()?;
     e.encode_bodies()?;
+    e.decode_body()?;
     if let Some(state) = &e.merged {
         interface.extend(state.interface());
         match &gs_options {
