@@ -422,6 +422,9 @@ fn used_pass(args: &PipelinesArgs, env: &GameEnv) -> Result<bool> {
     let mut kept = HashSet::new();
     wanted.retain(|entry| kept.insert(entry.key));
     wanted.reverse();
+    if let Some(prefix) = &args.name {
+        wanted.retain(|entry| key_hex(&entry.key).starts_with(prefix.as_str()));
+    }
     if let Some(limit) = args.limit {
         wanted.truncate(limit);
     }

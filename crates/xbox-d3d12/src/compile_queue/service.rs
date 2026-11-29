@@ -156,7 +156,7 @@ impl Default for ServiceConfig {
             draw_policy: DrawPolicy::Wait,
             seen: None,
             keep_sessions: 8,
-            save_every: Duration::from_secs(30),
+            save_every: Duration::from_secs(120),
             prefetch: false,
             replay: false,
             upgrade_workers: 1,

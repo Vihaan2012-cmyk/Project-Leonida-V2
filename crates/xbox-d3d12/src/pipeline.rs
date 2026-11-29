@@ -1221,14 +1221,12 @@ impl PipelineEnv {
         result
     }
 
-    /// The pipeline cache a build at `tier` goes through. A quick build takes none: it is cheap to repeat, and kept
-    /// it doubled the cache file (1.2 GB), which every save copies whole.
+    /// The pipeline cache a build at `tier` goes through: every build's, quick ones too. NVIDIA's driver keeps no
+    /// cache of its own for builds with the optimizer off, and the world's quick builds, 20 s each for the large
+    /// programs, were all made again every boot.
     fn cache_for(&self, tier: Tier) -> vk::PipelineCache {
-        if tier == Tier::Quick {
-            vk::PipelineCache::null()
-        } else {
-            self.cache.handle()
-        }
+        let _ = tier;
+        self.cache.handle()
     }
 
     /// A [`Tier::Cached`] build on a GPU that cannot be asked for one fails at once, as a cache miss.
