@@ -747,10 +747,31 @@ impl Presentation {
     }
 
     /// Notes the first `PresentX` and then every 600th: how many planes, whether the first one's image was found,
-    /// and what came back. Shows whether frames reach the window at all.
+    /// and what came back. Shows whether frames reach the window at all. Every ten seconds it also notes the frame
+    /// rate since the last time and the longest frame.
     fn note_progress(&self, planes: &[Plane], result: i32) {
         static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static RATE: std::sync::Mutex<Option<(std::time::Instant, std::time::Instant, u64, f64)>> =
+            std::sync::Mutex::new(None);
         let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        {
+            let now = std::time::Instant::now();
+            let mut rate = RATE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let (since, last, frames, longest) = rate.get_or_insert((now, now, 0, 0.0));
+            *longest = longest.max(now.duration_since(*last).as_secs_f64() * 1000.0);
+            *last = now;
+            *frames += 1;
+            let span = now.duration_since(*since).as_secs_f64();
+            if span >= 10.0 {
+                (self.notes)(&format!(
+                    "frames: {:.1} a second over {span:.0} s, the longest {longest:.0} ms",
+                    *frames as f64 / span
+                ));
+                *rate = Some((now, now, 0, 0.0));
+            }
+        }
         if call == 1 || call.is_multiple_of(600) {
             let first = planes.first().map_or("no plane", |p| {
                 if p.source.is_some() {
