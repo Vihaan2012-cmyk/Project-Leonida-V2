@@ -46,11 +46,14 @@ impl MovieDecoder for BinkDecoder {
 
     fn decode_next(&mut self) -> Result<DecodedFrame, DecodeError> {
         let frame = self.movie.decode_next().map_err(failed)?;
+        // The decoder's planes are Y, U (Cb), V (Cr) and alpha; the game's buffers take Cr before Cb. In that order
+        // the movies came out with red and blue traded (a pink flamingo drawn blue).
+        let order = [0, 2, 1, 3];
         Ok(DecodedFrame {
             index: frame.index,
-            planes: frame
-                .planes
+            planes: order
                 .iter()
+                .filter_map(|&i| frame.planes.get(i))
                 .map(|p| Plane {
                     data: p.data.clone(),
                     stride: p.stride,
