@@ -820,7 +820,7 @@ impl Assembly {
                 .unwrap_or_else(PoisonError::into_inner),
         );
         for id in uploads {
-            if let Err(e) = resources.upload_texture(id)
+            if let Err(e) = resources.ensure_image(id)
                 && !matches!(
                     e,
                     crate::resource::ResourceError::Unmapped(_)

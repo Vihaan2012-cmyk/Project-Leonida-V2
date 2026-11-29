@@ -124,6 +124,8 @@ pub struct Bindless {
     /// What every element holds until a texture or sampler is written there (`fallback`).
     fallback: Option<super::fallback::Fallback>,
     handles: crate::memory::Handles,
+    /// 64-bit image atomics are enabled, so the wide atomic arrays are used.
+    atomics64: bool,
 }
 
 fn view_of(ty: ImageType) -> Option<View> {
@@ -186,7 +188,11 @@ impl Bindless {
                     .descriptor_pool(pool)
                     .set_layouts(&layouts),
             )?[0];
-            let fallback = super::fallback::Fallback::new(&gpu.handles, &device);
+            let fallback = super::fallback::Fallback::new(
+                &gpu.handles,
+                &device,
+                gpu.optional.image_atomics_64,
+            );
             match &fallback {
                 Some(fallback) => fallback.fill(&device, set, count),
                 None => com::note_once(
@@ -194,6 +200,7 @@ impl Bindless {
                 ),
             }
             Ok(Bindless {
+                atomics64: gpu.optional.image_atomics_64,
                 fallback,
                 handles: gpu.handles.clone(),
                 device,
@@ -527,6 +534,32 @@ impl Bindless {
                         .image_view(storage)
                         .image_layout(vk::ImageLayout::GENERAL),
                 ));
+                // The views image atomics go through: the texel as one 32-bit or 64-bit unsigned integer. They
+                // were never written, so every image atomic of the title went through an element holding
+                // nothing, and the GPU faulted writing to address 0 as the world's first frame ran.
+                let wide = match resource.desc.format_info().map(|f| f.bytes) {
+                    Ok(4) => Some(false),
+                    Ok(8) if self.atomics64 => Some(true),
+                    _ => None,
+                };
+                if let Some(wide) = wide {
+                    let mut atomic = info;
+                    atomic.format = if wide {
+                        vk::Format::R64_UINT
+                    } else {
+                        vk::Format::R32_UINT
+                    };
+                    if let Some(view) = self.storage_view(views, gpu_image, &atomic, aspect) {
+                        infos.push((
+                            images::atomic_binding(view_kind, wide),
+                            index,
+                            vk::DescriptorType::STORAGE_IMAGE,
+                            vk::DescriptorImageInfo::default()
+                                .image_view(view)
+                                .image_layout(vk::ImageLayout::GENERAL),
+                        ));
+                    }
+                }
             }
         }
         retry.truncate(1 << 16);

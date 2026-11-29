@@ -19,6 +19,8 @@ pub struct Fallback {
     sampled: [[vk::ImageView; 3]; 3],
     storage: [[vk::ImageView; 3]; 3],
     atomic: [vk::ImageView; 3],
+    /// The 64-bit atomic views, where the device has 64-bit image atomics.
+    wide: Option<[vk::ImageView; 3]>,
     pub sampler: vk::Sampler,
 }
 
@@ -39,34 +41,37 @@ fn number_index(number: Number) -> usize {
 }
 
 impl Fallback {
-    pub fn new(h: &Handles, device: &ash::Device) -> Option<Fallback> {
+    pub fn new(h: &Handles, device: &ash::Device, atomics64: bool) -> Option<Fallback> {
         let mut images = Vec::new();
         let mut views = Vec::new();
-        let mut make =
-            |format: u32, volume: bool, kind: vk::ImageViewType| -> Option<vk::ImageView> {
-                let mut desc = ResourceDesc::texture_2d(format, 1, 1, 1);
-                desc.flags |= ALLOW_UNORDERED_ACCESS;
-                if volume {
-                    desc.dimension = Dimension::Texture3D;
-                    desc.depth_or_array_size = 1;
-                }
-                let image = GpuImage::create_with(h, &desc, vk::ImageUsageFlags::STORAGE).ok()?;
-                let info = vk::ImageViewCreateInfo::default()
-                    .image(image.image)
-                    .view_type(kind)
-                    .format(image.format)
-                    .subresource_range(
-                        vk::ImageSubresourceRange::default()
-                            .aspect_mask(vk::ImageAspectFlags::COLOR)
-                            .level_count(1)
-                            .layer_count(1),
-                    );
-                // SAFETY: a view of an image made just above, destroyed in `destroy`.
-                let view = unsafe { device.create_image_view(&info, None) }.ok()?;
-                images.push(image);
-                views.push(view);
-                Some(view)
-            };
+        let mut make = |format: u32,
+                        volume: bool,
+                        kind: vk::ImageViewType,
+                        view_format: Option<vk::Format>|
+         -> Option<vk::ImageView> {
+            let mut desc = ResourceDesc::texture_2d(format, 1, 1, 1);
+            desc.flags |= ALLOW_UNORDERED_ACCESS;
+            if volume {
+                desc.dimension = Dimension::Texture3D;
+                desc.depth_or_array_size = 1;
+            }
+            let image = GpuImage::create_with(h, &desc, vk::ImageUsageFlags::STORAGE).ok()?;
+            let info = vk::ImageViewCreateInfo::default()
+                .image(image.image)
+                .view_type(kind)
+                .format(view_format.unwrap_or(image.format))
+                .subresource_range(
+                    vk::ImageSubresourceRange::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .level_count(1)
+                        .layer_count(1),
+                );
+            // SAFETY: a view of an image made just above, destroyed in `destroy`.
+            let view = unsafe { device.create_image_view(&info, None) }.ok()?;
+            images.push(image);
+            views.push(view);
+            Some(view)
+        };
         let formats = [
             dxgi::R32G32B32A32_FLOAT,
             dxgi::R32G32B32A32_UINT,
@@ -80,14 +85,28 @@ impl Fallback {
         let mut sampled = [[vk::ImageView::null(); 3]; 3];
         for (v, (volume, kind)) in kinds.iter().enumerate() {
             for (n, format) in formats.iter().enumerate() {
-                sampled[v][n] = make(*format, *volume, *kind)?;
+                sampled[v][n] = make(*format, *volume, *kind, None)?;
             }
         }
         let storage = sampled;
         let mut atomic = [vk::ImageView::null(); 3];
         for (v, (volume, kind)) in kinds.iter().enumerate() {
-            atomic[v] = make(dxgi::R32_UINT, *volume, *kind)?;
+            atomic[v] = make(dxgi::R32_UINT, *volume, *kind, None)?;
         }
+        let wide = if atomics64 {
+            let mut wide = [vk::ImageView::null(); 3];
+            for (v, (volume, kind)) in kinds.iter().enumerate() {
+                wide[v] = make(
+                    dxgi::R32G32_UINT,
+                    *volume,
+                    *kind,
+                    Some(vk::Format::R64_UINT),
+                )?;
+            }
+            Some(wide)
+        } else {
+            None
+        };
         // SAFETY: a plain sampler, destroyed in `destroy`.
         let sampler =
             unsafe { device.create_sampler(&vk::SamplerCreateInfo::default(), None) }.ok()?;
@@ -97,6 +116,7 @@ impl Fallback {
             sampled,
             storage,
             atomic,
+            wide,
             sampler,
         })
     }
@@ -136,6 +156,14 @@ impl Fallback {
                 vk::DescriptorType::STORAGE_IMAGE,
                 image(self.atomic[v]),
             ));
+            if let Some(wide) = &self.wide {
+                out.push((
+                    images::atomic_binding(view, true),
+                    index,
+                    vk::DescriptorType::STORAGE_IMAGE,
+                    image(wide[v]),
+                ));
+            }
         }
     }
 
@@ -170,6 +198,13 @@ impl Fallback {
                 vk::DescriptorType::STORAGE_IMAGE,
                 image(self.atomic[v]),
             ));
+            if let Some(wide) = &self.wide {
+                arrays.push((
+                    images::atomic_binding(view, true),
+                    vk::DescriptorType::STORAGE_IMAGE,
+                    image(wide[v]),
+                ));
+            }
         }
         let samplers =
             vec![vk::DescriptorImageInfo::default().sampler(self.sampler); count as usize];
