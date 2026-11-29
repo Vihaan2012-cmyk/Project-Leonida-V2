@@ -12,10 +12,12 @@
 //!   and `+0x658`. The patch jumps from there to a cave that makes the same store, writes the three settings, and
 //!   comes back;
 //! - the UI memory pool is sized by `mov ecx, 0x4000000` at `0x247ad4a` (Series X), with Series S's `0x5200000`
-//!   picked by `cmovne` on the console check. Taking Series S's there alone failed the title's allocator check a few
-//!   seconds in (the stack through `0x247aeb6`), so by default only the output size is set and the UI keeps Series
-//!   X's layout, larger on the smaller output; `LEONIDA_OUTPUT_UI=series-s` asks for the three settings and the
-//!   pool.
+//!   picked by `cmovne` on the console check. The UI setup then makes its surfaces in it and checks at `0x247af25`
+//!   that what is left, plus a global, is under 2 MiB: the pool must fit them closely. A surface is RGBA8 in 64 KiB
+//!   tiles of 128 by 128 texels; Series X makes two of the output's size (63.75 MiB of its 64), Series S two of the
+//!   legacy 4K size and two of its 1080p output (80.6 MiB of its 82). The pool is set to the surfaces the chosen
+//!   settings make plus the 256 KiB Series X leaves. By default only the output size is set and the UI keeps
+//!   Series X's layout, larger on the smaller output; `LEONIDA_OUTPUT_UI=series-s` asks for the three settings.
 //!
 //! The settings' places follow the notes of a GPL-3.0 project for this build (VIctory-NVIDIA,
 //! `apps/victory/src/native_1440p.rs`); the instructions and bytes here were read from the executable.
@@ -29,7 +31,21 @@ const COPY_BYTES: [u8; 11] = [
 ];
 pub const UI_POOL: u32 = 0x0247_ad4a;
 const UI_POOL_BYTES: [u8; 5] = [0xb9, 0x00, 0x00, 0x00, 0x04];
-const UI_POOL_SERIES_S: u32 = 0x0520_0000;
+
+/// One UI surface of `width` by `height`: RGBA8 in 64 KiB tiles of 128 by 128 texels.
+fn ui_surface(width: u32, height: u32) -> u64 {
+    u64::from(width.next_multiple_of(128)) * u64::from(height.next_multiple_of(128)) * 4
+}
+
+/// The UI pool for an output of `size`: two surfaces of it, and with `ui` two of the legacy 4K size as well, plus
+/// the slack Series X's own pool leaves, rounded to 64 KiB.
+pub fn ui_pool((width, height): (u32, u32), ui: bool) -> u32 {
+    let mut bytes = 2 * ui_surface(width, height) + (256 << 10);
+    if ui {
+        bytes += 2 * ui_surface(3840, 2160);
+    }
+    bytes.next_multiple_of(64 << 10) as u32
+}
 /// The cave's place in the code section's slack, after the mouse look routine's.
 const CAVE_AT: u32 = CAVE_SLOT;
 const CAVE_LEN: u32 = 0x80;
@@ -124,21 +140,18 @@ pub fn patches(finder: &Finder, size: (u32, u32), ui: bool) -> Result<Vec<Patch>
     }
     let mut jump = vec![0xe9];
     jump.extend_from_slice(&rel32(COPY_STORE + 5, cave)?);
-    let mut built = vec![
+    let mut pool = vec![0xb9];
+    pool.extend_from_slice(&ui_pool(size, ui).to_le_bytes());
+    Ok(vec![
         slack_patch(finder, "output size routine", cave, code)?,
         finder.patch_instructions("output size hook", COPY_STORE, COPY_BYTES.len(), &jump)?,
-    ];
-    if ui {
-        let mut pool = vec![0xb9];
-        pool.extend_from_slice(&UI_POOL_SERIES_S.to_le_bytes());
-        built.push(finder.patch_instructions(
-            "UI pool for a 4K UI",
+        finder.patch_instructions(
+            "UI pool for the output",
             UI_POOL,
             UI_POOL_BYTES.len(),
             &pool,
-        )?);
-    }
-    Ok(built)
+        )?,
+    ])
 }
 
 #[cfg(test)]
@@ -151,6 +164,18 @@ mod tests {
         assert_eq!(parse("1920x1080"), Some((1920, 1080)));
         assert_eq!(parse("1921x1080"), None);
         assert_eq!(parse("4000x3000"), None);
+    }
+
+    #[test]
+    fn the_ui_pool_matches_both_consoles_stock_pools() {
+        let x = ui_pool((3840, 2160), false);
+        assert!((0x400_0000 - (2 << 20)..=0x400_0000 + (1 << 20)).contains(&x));
+        let s = ui_pool((1920, 1080), true);
+        assert!(s <= 0x520_0000 && 0x520_0000 - s < 2 << 20);
+        assert_eq!(
+            ui_pool((2560, 1440), false),
+            2 * 2560 * 1536 * 4 + (256 << 10)
+        );
     }
 
     #[test]

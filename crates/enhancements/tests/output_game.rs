@@ -28,7 +28,7 @@ fn the_output_size_patch_finds_its_sites_beside_the_mouse_cave() {
         output_size::patches(&finder, (2560, 1440), false)
             .unwrap()
             .len(),
-        2
+        3
     );
     let [cave, hook, pool] = built.as_slice() else {
         panic!("three patches");
@@ -36,7 +36,8 @@ fn the_output_size_patch_finds_its_sites_beside_the_mouse_cave() {
     assert_eq!(hook.rva, COPY_STORE);
     assert_eq!(hook.replacement[0], 0xe9);
     assert_eq!(pool.rva, UI_POOL);
-    assert_eq!(pool.replacement, [0xb9, 0x00, 0x00, 0x20, 0x05]);
+    let size = output_size::ui_pool((2560, 1440), true).to_le_bytes();
+    assert_eq!(pool.replacement, [0xb9, size[0], size[1], size[2], size[3]]);
     let mouse = camera_mouse::patches(&finder, &GAME, &MouseLookSettings::default()).unwrap();
     for other in &mouse.patches {
         let (a, b) = (cave.rva, cave.rva + cave.replacement.len() as u32);
