@@ -1381,9 +1381,21 @@ impl Emitter {
         self.load(ptr)
     }
 
+    /// `address`, or 0 when it is at or above 2^47: the console's GPU addresses are 48-bit and canonical, and a
+    /// program that computed one above (from a descriptor this layer has wrong, or memory nothing wrote yet) made the
+    /// GPU fault and the device was lost. Address 0 of the window is an unbound page, which reads as zero.
+    fn guarded(&mut self, address: Word) -> Result<Word, EmitError> {
+        let (u64_, bool_) = (self.t.u64_, self.t.bool_);
+        let limit = self.u64c(1 << 47);
+        let inside = ok(self.b.u_less_than(bool_, None, address, limit))?;
+        let zero = self.u64c(0);
+        ok(self.b.select(u64_, None, inside, address, zero))
+    }
+
     fn heap_pointer(&mut self, address: Word) -> Result<Word, EmitError> {
         let u64_ = self.t.u64_;
         let base = self.heap.expect("heap mode");
+        let address = self.guarded(address)?;
         let sum = ok(self.b.i_add(u64_, None, base, address))?;
         let ptr = self.t.ptr_heap_u32;
         ok(self.b.convert_u_to_ptr(ptr, None, sum))
@@ -1424,6 +1436,7 @@ impl Emitter {
                     ok(self.b.i_add(u64_, None, base, offset))?
                 };
                 let heap = self.heap.expect("heap mode");
+                let address = self.guarded(address)?;
                 let sum = ok(self.b.i_add(u64_, None, heap, address))?;
                 let pointer = ok(self.b.convert_u_to_ptr(self.t.ptr_heap_uvec4, None, sum))?;
                 let vector = ok(self.b.load(
