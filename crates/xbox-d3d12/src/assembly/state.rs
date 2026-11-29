@@ -294,7 +294,17 @@ fn open_address_space(gpu: &Gpu) -> Result<AddressSpace, MemoryError> {
                 ..Config::default()
             },
         ) {
-            Ok(space) => return Ok(space),
+            Ok(space) => {
+                let (_, len) = space.window();
+                if len < shader_translate::WINDOW_LIMIT {
+                    com::note(format!(
+                        "the GPU took a window of {} GiB, less than the {} GiB translated programs may read",
+                        len >> 30,
+                        shader_translate::WINDOW_LIMIT >> 30
+                    ));
+                }
+                return Ok(space);
+            }
             Err(e @ MemoryError::Vulkan(_)) => last = Some(e),
             Err(e) => return Err(e),
         }

@@ -82,19 +82,22 @@ impl GameEnv {
             .map(drop)
     }
 
-    /// Builds a pipeline the game created and drops it again, leaving it in the cache; then lets go of the shader
-    /// libraries it was linked from, which the cache holds too.
+    /// Builds a pipeline the game created and drops it again, leaving it in the cache. The shader libraries it was
+    /// linked from stay until [`forget_libraries`](Self::forget_libraries), so builds on other threads can share them.
     pub fn build_pso(&self, pso: &xbox_d3d12::compile_queue::Pso) -> Result<(), PipelineError> {
-        let built = match pso {
+        match pso {
             xbox_d3d12::compile_queue::Pso::Graphics(desc) => {
                 self.env.create_graphics(desc).map(drop)
             }
             xbox_d3d12::compile_queue::Pso::Compute(desc) => {
                 self.env.create_compute(desc).map(drop)
             }
-        };
+        }
+    }
+
+    /// Lets go of the shader libraries built so far, which the cache holds too. No build may be running.
+    pub fn forget_libraries(&self) {
         self.env.forget_libraries();
-        built
     }
 
     /// How the driver's creation feedback sorted the pipelines built so far into cache hits and misses.

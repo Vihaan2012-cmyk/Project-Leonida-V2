@@ -2,7 +2,10 @@
 //! `AllocateUploadMemoryX`, and the array a root signature spills into. Each is committed host memory in the window
 //! (an upload buffer), so the CPU pointer is the console address the GPU reads.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
+
+use sha2::{Digest, Sha256};
 
 use crate::execute::SpillAllocator;
 use crate::list::UploadMemory;
@@ -44,10 +47,12 @@ fn bump(chunk: &mut Chunk, size: u64, align: u64) -> Option<u64> {
 const CODE_CHUNK: u64 = 16 << 20;
 
 /// Where translated programs live. They are kept for the life of the device: a program's address is part of its
-/// pipeline.
+/// pipeline. A program is stored once however many pipelines use it, and rebuilding a pipeline (quick, then
+/// optimized) finds its program already there.
 pub struct CodeArena {
     resources: Arc<Mutex<Resources>>,
     chunks: Mutex<Vec<Chunk>>,
+    stored: Mutex<HashMap<[u8; 32], u64>>,
 }
 
 impl CodeArena {
@@ -55,12 +60,18 @@ impl CodeArena {
         CodeArena {
             resources,
             chunks: Mutex::new(Vec::new()),
+            stored: Mutex::new(HashMap::new()),
         }
     }
 }
 
 impl CodeStore for CodeArena {
     fn upload(&self, bytes: &[u8]) -> Result<u64, PipelineError> {
+        let digest: [u8; 32] = Sha256::digest(bytes).into();
+        let mut stored = self.stored.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(&at) = stored.get(&digest) {
+            return Ok(at);
+        }
         let mut chunks = self.chunks.lock().unwrap_or_else(PoisonError::into_inner);
         let size = bytes.len() as u64;
         let at = match chunks.last_mut().and_then(|c| bump(c, size, 256)) {
@@ -77,6 +88,7 @@ impl CodeStore for CodeArena {
         unsafe {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as usize as *mut u8, bytes.len())
         };
+        stored.insert(digest, at);
         Ok(at)
     }
 }

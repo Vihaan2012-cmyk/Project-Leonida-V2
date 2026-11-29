@@ -404,7 +404,8 @@ fn run_pass(
 }
 
 /// Builds the pipelines the game drew with in earlier sessions into the cache, from the descriptions the game
-/// created them with, so its next start finds them compiled. One at a time: each build can take gigabytes.
+/// created them with, so its next start finds them compiled. `--jobs` builds run at once, in batches; between
+/// batches the shader libraries are let go and the cache is written.
 fn used_pass(args: &PipelinesArgs, env: &GameEnv) -> Result<bool> {
     let used: HashSet<[u8; 32]> = std::fs::read(args.output.join("pipelines-used"))
         .unwrap_or_default()
@@ -429,35 +430,58 @@ fn used_pass(args: &PipelinesArgs, env: &GameEnv) -> Result<bool> {
         used.len(),
         wanted.len()
     );
-    let (mut built, mut failed) = (0usize, 0usize);
-    for (i, entry) in wanted.iter().enumerate() {
-        let started = Instant::now();
-        let outcome = entry
-            .load(&*seen.bytecode)
-            .map_err(|e| e.to_string())
-            .and_then(|pso| env.build_pso(&pso).map_err(|e| e.to_string()));
-        match outcome {
-            Ok(()) => built += 1,
-            Err(e) => {
-                failed += 1;
-                println!("pipeline {}: {e}", key_hex(&entry.key));
+    let started = Instant::now();
+    let jobs = args.jobs.max(1);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let built = std::sync::atomic::AtomicUsize::new(0);
+    let failed = std::sync::atomic::AtomicUsize::new(0);
+    let total = wanted.len();
+    for batch in wanted.chunks((jobs * 8).max(32)) {
+        let base = next.load(std::sync::atomic::Ordering::Relaxed);
+        let taken = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..jobs.min(batch.len()) {
+                scope.spawn(|| {
+                    loop {
+                        let i = taken.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(entry) = batch.get(i) else {
+                            return;
+                        };
+                        let one = Instant::now();
+                        let outcome = entry
+                            .load(&*seen.bytecode)
+                            .map_err(|e| e.to_string())
+                            .and_then(|pso| env.build_pso(&pso).map_err(|e| e.to_string()));
+                        match outcome {
+                            Ok(()) => built.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                            Err(e) => {
+                                println!("pipeline {}: {e}", key_hex(&entry.key));
+                                failed.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                            }
+                        };
+                        if args.each {
+                            println!(
+                                "{}/{total} {} in {:.2} s",
+                                base + i + 1,
+                                key_hex(&entry.key),
+                                one.elapsed().as_secs_f64()
+                            );
+                        }
+                    }
+                });
             }
-        }
-        if args.each {
-            println!(
-                "{}/{} {} in {:.2} s",
-                i + 1,
-                wanted.len(),
-                key_hex(&entry.key),
-                started.elapsed().as_secs_f64()
-            );
-        }
-        if (i + 1) % 32 == 0 {
-            env.save()?;
-            println!("{}/{} built, {failed} failed", i + 1, wanted.len());
-        }
+        });
+        next.fetch_add(batch.len(), std::sync::atomic::Ordering::Relaxed);
+        env.forget_libraries();
+        env.save()?;
+        println!(
+            "{}/{total} done, {} failed, {:.0} s",
+            next.load(std::sync::atomic::Ordering::Relaxed),
+            failed.load(std::sync::atomic::Ordering::Relaxed),
+            started.elapsed().as_secs_f64()
+        );
     }
-    env.save()?;
+    let (built, failed) = (built.into_inner(), failed.into_inner());
     println!("{built} built, {failed} failed");
     Ok(failed == 0)
 }

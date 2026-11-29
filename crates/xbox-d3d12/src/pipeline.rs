@@ -1101,7 +1101,7 @@ impl PipelineEnv {
                         unsafe {
                             self.ctx
                                 .device
-                                .create_graphics_pipelines(self.cache.handle(), &[create], None)
+                                .create_graphics_pipelines(self.cache_for(tier), &[create], None)
                                 .map(|p| p[0])
                                 .map_err(|(_, e)| e)
                         }
@@ -1167,7 +1167,7 @@ impl PipelineEnv {
                         let made = unsafe {
                             self.ctx
                                 .device
-                                .create_graphics_pipelines(self.cache.handle(), &[create], None)
+                                .create_graphics_pipelines(self.cache_for(tier), &[create], None)
                                 .map(|p| p[0])
                         };
                         match made {
@@ -1188,7 +1188,7 @@ impl PipelineEnv {
             let built = unsafe {
                 self.ctx
                     .device
-                    .create_graphics_pipelines(self.cache.handle(), &[create], None)
+                    .create_graphics_pipelines(self.cache_for(tier), &[create], None)
                     .map(|p| p[0])
                     .map_err(|(_, e)| PipelineError::Vulkan(e))
             };
@@ -1202,6 +1202,16 @@ impl PipelineEnv {
             unsafe { self.ctx.device.destroy_shader_module(module, None) };
         }
         result
+    }
+
+    /// The pipeline cache a build at `tier` goes through. A quick build takes none: it is cheap to repeat, and kept
+    /// it doubled the cache file (1.2 GB), which every save copies whole.
+    fn cache_for(&self, tier: Tier) -> vk::PipelineCache {
+        if tier == Tier::Quick {
+            vk::PipelineCache::null()
+        } else {
+            self.cache.handle()
+        }
     }
 
     /// A [`Tier::Cached`] build on a GPU that cannot be asked for one fails at once, as a cache miss.
@@ -1277,7 +1287,7 @@ impl PipelineEnv {
         let built = unsafe {
             self.ctx
                 .device
-                .create_compute_pipelines(self.cache.handle(), &[create], None)
+                .create_compute_pipelines(self.cache_for(tier), &[create], None)
                 .map(|p| p[0])
                 .map_err(|(_, e)| PipelineError::Vulkan(e))
         };

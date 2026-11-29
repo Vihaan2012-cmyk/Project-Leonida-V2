@@ -36,6 +36,9 @@ const VCC: u8 = 106;
 const M0: u8 = 124;
 const END: u32 = u32::MAX;
 const ITERATION_LIMIT: u32 = 1 << 20;
+/// Heap addresses at or above this read as address 0 (`guarded`): 512 GiB, the end of the console's GPU range
+/// (0x7a00000000 and up) and the largest window an RTX 4060 takes. The window must cover at least this much.
+pub const WINDOW_LIMIT: u64 = 1 << 39;
 
 #[derive(Debug, thiserror::Error)]
 pub enum EmitError {
@@ -1436,12 +1439,13 @@ impl Emitter {
         self.load(ptr)
     }
 
-    /// `address`, or 0 when it is at or above 2^47: the console's GPU addresses are 48-bit and canonical, and a
-    /// program that computed one above (from a descriptor this layer has wrong, or memory nothing wrote yet) made the
-    /// GPU fault and the device was lost. Address 0 of the window is an unbound page, which reads as zero.
+    /// `address`, or 0 when it is at or above [`WINDOW_LIMIT`], past anything the console maps: a program that
+    /// computed one there (from a descriptor this layer has wrong, or memory nothing wrote yet) read past the end of
+    /// the window, the GPU faulted (`READ_INVALID`) and the device was lost. Address 0 of the window is an unbound
+    /// page, which reads as zero.
     fn guarded(&mut self, address: Word) -> Result<Word, EmitError> {
         let (u64_, bool_) = (self.t.u64_, self.t.bool_);
-        let limit = self.u64c(1 << 47);
+        let limit = self.u64c(WINDOW_LIMIT);
         let inside = ok(self.b.u_less_than(bool_, None, address, limit))?;
         let zero = self.u64c(0);
         ok(self.b.select(u64_, None, inside, address, zero))

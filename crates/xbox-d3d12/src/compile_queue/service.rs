@@ -311,7 +311,7 @@ impl<B: PipelineBuilder> Shared<B> {
             Wanted::Seen(entry) => entry.bytecode_len(),
         };
         let name: String = key[..8].iter().map(|b| format!("{b:02x}")).collect();
-        let _slot = wait_for_commit(&name);
+        let _slot = (!self.tiers).then(|| wait_for_commit(&name));
         if u64::from(code) >= BIG_CODE {
             crate::com::note(format!(
                 "pipeline {name}: building from {} KiB of console code, {} MiB of the process private",
