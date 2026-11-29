@@ -3364,6 +3364,7 @@ version = "0.1.0"
 dependencies = [
  "ash",
  "content-filter",
+ "flate2",
  "naga",
  "rdna",
  "sha2",

@@ -80,11 +80,8 @@ fn recording_thousands_of_pipelines_is_cheap_and_reads_back() {
     let log = SeenLog::open(&path, store.clone(), 8).unwrap();
     assert_eq!(log.warm_list().len(), PIPELINES as usize);
     let probe = pipeline(1234);
-    let entry = log
-        .warm_list()
-        .iter()
-        .find(|e| e.key == probe.key())
-        .unwrap();
+    let warm = log.warm_list();
+    let entry = warm.iter().find(|e| e.key == probe.key()).unwrap();
     let Pso::Graphics(back) = entry.load(&*store).unwrap() else {
         panic!("graphics");
     };

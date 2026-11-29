@@ -75,10 +75,72 @@ pub trait ShaderSource: Send + Sync {
 
 static SPIRV_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Translates in this process, remembering what it has translated.
+/// A translation kept for the next pipeline that uses the program: its SPIR-V deflated, the rest as it is.
+struct Kept {
+    stage: Arc<TranslatedStage>,
+    packed: Vec<u8>,
+}
+
+/// Translates in this process, remembering what it has translated. The SPIR-V is kept deflated: translated
+/// programs run to tens of megabytes each, and keeping every one whole held gigabytes once a world was drawn.
 pub struct DirectTranslation {
     float: FloatMode,
-    done: Mutex<HashMap<[u8; 32], Arc<TranslatedStage>>>,
+    done: Mutex<HashMap<[u8; 32], Kept>>,
+}
+
+impl TranslatedStage {
+    /// This stage without its SPIR-V, which nothing needs once its pipeline is built.
+    pub fn without_spirv(&self) -> TranslatedStage {
+        TranslatedStage {
+            spirv: Vec::new(),
+            ..self.clone_shallow()
+        }
+    }
+
+    fn clone_shallow(&self) -> TranslatedStage {
+        TranslatedStage {
+            spirv: Vec::new(),
+            stage: self.stage,
+            first_half: self.first_half,
+            wave64: self.wave64,
+            user_sgprs: self.user_sgprs,
+            threads: self.threads,
+            interface: self.interface.clone(),
+            exports: self.exports.clone(),
+            interpolants: self.interpolants.clone(),
+            vertex_inputs: self.vertex_inputs.clone(),
+            outputs: self.outputs.clone(),
+            writes_depth: self.writes_depth,
+            mesh: self.mesh,
+            uses_code_base: self.uses_code_base,
+            code: self.code.clone(),
+            code_start: self.code_start,
+            hash: self.hash,
+        }
+    }
+}
+
+fn pack(words: &[u32]) -> Vec<u8> {
+    use std::io::Write;
+    let mut out = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+    for word in words {
+        let _ = out.write_all(&word.to_le_bytes());
+    }
+    out.finish().unwrap_or_default()
+}
+
+fn unpack(packed: &[u8]) -> Option<Vec<u32>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    flate2::read::DeflateDecoder::new(packed)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    Some(
+        bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().expect("4 bytes")))
+            .collect(),
+    )
 }
 
 impl DirectTranslation {
@@ -106,24 +168,33 @@ impl ShaderSource for DirectTranslation {
             key.update([u8::from(previous.first_half)]);
         }
         let key: [u8; 32] = key.finalize().into();
-        if let Some(found) = self.done.lock().expect("translation table").get(&key) {
-            return Ok(found.clone());
+        if let Some(kept) = self.done.lock().expect("translation table").get(&key)
+            && let Some(spirv) = unpack(&kept.packed)
+        {
+            return Ok(Arc::new(TranslatedStage {
+                spirv,
+                ..kept.stage.clone_shallow()
+            }));
         }
         let built = Arc::new(translate_stage(bytecode, stage, link, self.float)?);
         let bytes = built.spirv.len() as u64 * 4;
         let total = SPIRV_BYTES.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed) + bytes;
         if (total >> 26) != ((total - bytes) >> 26) || bytes >= 4 << 20 {
             crate::com::note(format!(
-                "translated shaders: {} MiB of SPIR-V kept so far; this {} shader is {} KiB",
+                "translated shaders: {} MiB of SPIR-V translated so far (kept deflated); this {} shader is {} KiB",
                 total >> 20,
                 stage.short_name(),
                 bytes >> 10
             ));
         }
+        let kept = Kept {
+            stage: Arc::new(built.without_spirv()),
+            packed: pack(&built.spirv),
+        };
         self.done
             .lock()
             .expect("translation table")
-            .insert(key, built.clone());
+            .insert(key, kept);
         Ok(built)
     }
 }

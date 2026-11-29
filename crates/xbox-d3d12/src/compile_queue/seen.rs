@@ -556,7 +556,7 @@ impl Drop for Appender {
 pub struct SeenLog {
     path: PathBuf,
     session: u64,
-    warm: Vec<SeenEntry>,
+    warm: Mutex<Arc<[SeenEntry]>>,
     bytecode: Arc<dyn BytecodeStore>,
     appender: Mutex<Appender>,
 }
@@ -657,14 +657,14 @@ impl SeenLog {
 
         let known: HashSet<PsoKey> = ordered.iter().map(|(key, _)| *key).collect();
         ordered.sort_by_key(|(_, (session, position, _))| (std::cmp::Reverse(*session), *position));
-        let warm = ordered
+        let warm: Vec<SeenEntry> = ordered
             .into_iter()
             .map(|(key, (session, _, body))| SeenEntry { key, session, body })
             .collect();
         Ok(SeenLog {
             path: path.to_path_buf(),
             session: now,
-            warm,
+            warm: Mutex::new(warm.into()),
             bytecode,
             appender: Mutex::new(Appender {
                 file,
@@ -686,8 +686,14 @@ impl SeenLog {
     }
 
     /// What earlier sessions created, in the order to build it: the latest session's first, each in creation order.
-    pub fn warm_list(&self) -> &[SeenEntry] {
-        &self.warm
+    pub fn warm_list(&self) -> Arc<[SeenEntry]> {
+        self.warm.lock().expect("warm list").clone()
+    }
+
+    /// Lets go of the earlier sessions' descriptions once nothing will build from them: tens of thousands of them,
+    /// held for the whole session.
+    pub fn release_warm(&self) {
+        *self.warm.lock().expect("warm list") = Arc::from(Vec::new());
     }
 
     pub fn bytecode(&self) -> &Arc<dyn BytecodeStore> {

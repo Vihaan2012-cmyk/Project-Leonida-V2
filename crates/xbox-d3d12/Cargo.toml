@@ -6,6 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+flate2.workspace = true
 ash.workspace = true
 content-filter.workspace = true
 sha2.workspace = true

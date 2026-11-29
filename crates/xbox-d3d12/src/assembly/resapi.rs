@@ -165,8 +165,10 @@ impl Assembly {
                     "placed textures: {reused} took the image of one placed before at the same address with the same description, {made} images made"
                 ));
             } else if made != made_before && made.is_multiple_of(256) {
+                let (sampled, read, unread) = self.resources().sampled_image_use();
                 crate::com::note(format!(
-                    "{made} texture images made so far ({reused} placed textures shared one)"
+                    "{made} texture images made so far ({reused} placed textures shared one); {sampled} placed                      textures only sampled have one, {read} of them read, {} MiB in the unread ones",
+                    unread >> 20
                 ));
             }
         }

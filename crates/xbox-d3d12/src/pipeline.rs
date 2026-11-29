@@ -282,6 +282,16 @@ pub struct StageInfo {
     pub translated: Arc<TranslatedStage>,
 }
 
+impl StageInfo {
+    /// The stage as a built pipeline keeps it: without the SPIR-V its module was made from.
+    fn without_spirv(self) -> StageInfo {
+        StageInfo {
+            translated: Arc::new(self.translated.without_spirv()),
+            ..self
+        }
+    }
+}
+
 /// How one vertex buffer slot steps, from the input layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VertexSlot {
@@ -720,6 +730,7 @@ impl PipelineEnv {
                 .then_some(s.translated.threads)
                 .flatten()
         });
+        let stages = stages.into_iter().map(StageInfo::without_spirv).collect();
         Ok(Arc::new(Pipeline {
             device: self.ctx.device.clone(),
             handle,
@@ -1241,7 +1252,7 @@ impl PipelineEnv {
             kind: PipelineKind::Compute,
             root,
             threads: translated.threads,
-            stages: vec![stage],
+            stages: vec![stage.without_spirv()],
             layouts: vec![layout],
             vertex_slots: Vec::new(),
             vertex_attributes: Vec::new(),

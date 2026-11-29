@@ -488,6 +488,30 @@ impl Resources {
         Some(image)
     }
 
+    /// Placed textures only sampled: how many have an image, how many of those had their texels read, and the
+    /// bytes of the images never read.
+    pub fn sampled_image_use(&self) -> (usize, usize, u64) {
+        let detiled = self.detiled.lock().unwrap_or_else(PoisonError::into_inner);
+        let read: std::collections::HashSet<ResourceId> =
+            detiled.iter().map(|&(_, id)| id).collect();
+        drop(detiled);
+        let (mut with, mut was_read, mut unread_bytes) = (0, 0, 0u64);
+        for r in self.items.values() {
+            if r.origin == Origin::Placed
+                && r.desc.detiles_for_sampling()
+                && let Some(image) = r.image.as_ref()
+            {
+                with += 1;
+                if read.contains(&r.id) {
+                    was_read += 1;
+                } else {
+                    unread_bytes += image.grant.size;
+                }
+            }
+        }
+        (with, was_read, unread_bytes)
+    }
+
     /// How many images were made and how many resources took an existing one instead.
     pub fn image_counts(&self) -> (u64, u64) {
         (self.images.made, self.images.reused)

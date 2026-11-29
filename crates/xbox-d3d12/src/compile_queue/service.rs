@@ -739,6 +739,9 @@ fn seen_thread<B: PipelineBuilder>(
             .collect(),
         (false, None) => Vec::new(),
     };
+    if !replay {
+        log.release_warm();
+    }
     let warm = &warm[..];
     {
         let mut descs = shared.descs.lock().expect("descriptions");
