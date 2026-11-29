@@ -98,8 +98,6 @@ struct Bound {
 struct State {
     graphics_pipeline: Option<Bound>,
     compute_pipeline: Option<Bound>,
-    /// The pipeline set last is a compute one.
-    compute_last: bool,
     graphics_root: Option<Arc<RootSignature>>,
     compute_root: Option<Arc<RootSignature>>,
     vertex: Vec<Option<VertexBufferView>>,
@@ -558,7 +556,7 @@ fn convert_into(
                     r.note("ExecuteIndirect named a signature or buffer this layer does not know");
                     continue;
                 };
-                let Some(kind) = layout.kind_for(state.compute_last) else {
+                let Some(kind) = layout.kind else {
                     r.note("ExecuteIndirect with a command signature that has no draw or dispatch");
                     continue;
                 };
@@ -664,11 +662,7 @@ fn collect_used(
             }
             C::Dispatch { .. } => note_use(current, used, true),
             C::ExecuteIndirect { signature, .. } => {
-                let compute_last = current[1].is_some() && current[0].is_none();
-                if let Some(kind) = objects
-                    .command_signature(signature)
-                    .and_then(|l| l.kind_for(compute_last))
-                {
+                if let Some(kind) = objects.command_signature(signature).and_then(|l| l.kind) {
                     note_use(current, used, kind == IndirectKind::Dispatch);
                 }
             }
@@ -690,10 +684,8 @@ fn set_pipeline(state: &mut State, pending: Arc<dyn PendingPipeline>) {
     });
     if bound.as_ref().is_some_and(|b| b.pending.compute()) {
         state.compute_pipeline = bound;
-        state.compute_last = true;
     } else {
         state.graphics_pipeline = bound;
-        state.compute_last = false;
     }
 }
 

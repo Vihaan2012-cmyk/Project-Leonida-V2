@@ -361,7 +361,6 @@ impl Objects for Stub {
         Some(IndirectLayout {
             kind: Some(IndirectKind::Draw),
             stride: 16,
-            dispatch_like: false,
         })
     }
 

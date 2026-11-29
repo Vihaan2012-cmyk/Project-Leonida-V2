@@ -7,31 +7,14 @@ const DRAW: u32 = 0;
 const DRAW_INDEXED: u32 = 1;
 const DISPATCH: u32 = 2;
 const DISPATCH_MESH: u32 = 10;
-/// The console's own argument type the title's dispatch signatures use.
-const CONSOLE_DISPATCH: u32 = 0x69;
+/// `D3D12XBOX_INDIRECT_ARGUMENT_TYPE_DISPATCH_L2`: a dispatch's three group counts, its flags given directly.
+const DISPATCH_L2: u32 = 105;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IndirectLayout {
     /// The one Vulkan call a record maps to; `None` when the signature changes state per record as well.
     pub kind: Option<IndirectKind>,
     pub stride: u32,
-    /// One argument of a console type the PC has not (0x69 in the title: `(0x69, 0, 60000)` at a 12-byte stride),
-    /// whose record is a dispatch's three group counts: it runs as a dispatch or a mesh dispatch, by the pipeline
-    /// bound last.
-    pub dispatch_like: bool,
-}
-
-impl IndirectLayout {
-    /// The call a record maps to, given whether the pipeline bound last is a compute one.
-    pub fn kind_for(&self, compute_bound_last: bool) -> Option<IndirectKind> {
-        self.kind.or_else(|| {
-            self.dispatch_like.then_some(if compute_bound_last {
-                IndirectKind::Dispatch
-            } else {
-                IndirectKind::DispatchMesh
-            })
-        })
-    }
 }
 
 /// Reads a `D3D12_COMMAND_SIGNATURE_DESC`: `ByteStride`, `NumArgumentDescs`, the array of 16-byte argument
@@ -56,7 +39,7 @@ pub unsafe fn read_layout(desc: *const u8) -> IndirectLayout {
         .collect();
     let types: Vec<u32> = records.iter().map(|r| r[0]).collect();
     let layout = layout_of(stride, &types);
-    if layout.kind.is_none() && !layout.dispatch_like {
+    if layout.kind.is_none() {
         crate::com::note_once(format!(
             "a command signature that also sets state per record: stride {stride}, arguments {records:08x?}"
         ));
@@ -68,18 +51,14 @@ pub fn layout_of(stride: u32, types: &[u32]) -> IndirectLayout {
     let kind = match types {
         [DRAW] => Some((IndirectKind::Draw, 16)),
         [DRAW_INDEXED] => Some((IndirectKind::DrawIndexed, 20)),
-        [DISPATCH] => Some((IndirectKind::Dispatch, 12)),
+        [DISPATCH] | [DISPATCH_L2] => Some((IndirectKind::Dispatch, 12)),
         [DISPATCH_MESH] => Some((IndirectKind::DispatchMesh, 12)),
         _ => None,
     };
-    let dispatch_like = kind.is_none() && types == [CONSOLE_DISPATCH] && matches!(stride, 0 | 12);
     IndirectLayout {
-        dispatch_like,
         kind: kind.map(|(k, _)| k),
         stride: if stride != 0 {
             stride
-        } else if dispatch_like {
-            12
         } else {
             kind.map_or(0, |(_, bytes)| bytes)
         },
@@ -120,12 +99,9 @@ mod console_tests {
     use super::*;
 
     #[test]
-    fn the_consoles_dispatch_argument_runs_as_the_bound_pipelines_dispatch() {
-        let layout = layout_of(12, &[CONSOLE_DISPATCH]);
-        assert_eq!(layout.kind, None);
-        assert_eq!(layout.kind_for(true), Some(IndirectKind::Dispatch));
-        assert_eq!(layout.kind_for(false), Some(IndirectKind::DispatchMesh));
-        assert_eq!(layout_of(0, &[CONSOLE_DISPATCH]).stride, 12);
-        assert_eq!(layout_of(24, &[5, CONSOLE_DISPATCH]).kind_for(true), None);
+    fn the_consoles_flagged_dispatch_is_a_dispatch() {
+        assert_eq!(layout_of(12, &[DISPATCH_L2]).kind, Some(IndirectKind::Dispatch));
+        assert_eq!(layout_of(0, &[DISPATCH_L2]).stride, 12);
+        assert_eq!(layout_of(24, &[5, DISPATCH_L2]).kind, None);
     }
 }
