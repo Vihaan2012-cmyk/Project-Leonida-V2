@@ -91,6 +91,11 @@ pub trait PendingPipeline: Send + Sync {
     fn poll(&self) -> Resolved<Arc<Pipeline>>;
     /// Asks for the build now, at a draw's priority, without waiting or counting a draw.
     fn request(&self) {}
+    /// Waits for the build until `deadline` at the latest.
+    fn wait_until(&self, deadline: std::time::Instant) {
+        let _ = deadline;
+        let _ = self.resolve();
+    }
 }
 
 /// A pipeline the title created: its handle and the bind point it is for.
@@ -114,6 +119,10 @@ impl PendingPipeline for Created {
 
     fn request(&self) {
         self.handle.request();
+    }
+
+    fn wait_until(&self, deadline: std::time::Instant) {
+        self.handle.wait_until(deadline);
     }
 }
 

@@ -87,6 +87,32 @@ pub fn assembly_config() -> AssemblyConfig {
     config
 }
 
+/// The game's own tile logo from its folder (`xbs_logo_150.png`, the package's store art), as RGBA8, for the
+/// window icon. Read where the game is; nothing of it is kept.
+fn game_icon(dir: &std::path::Path) -> Option<(Vec<u8>, u32, u32)> {
+    let bytes = std::fs::read(dir.join("xbs_logo_150.png")).ok()?;
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let mut reader = decoder.read_info().ok()?;
+    let mut buffer = vec![0; reader.output_buffer_size()?];
+    let frame = reader.next_frame(&mut buffer).ok()?;
+    let pixels = &buffer[..frame.buffer_size()];
+    let rgba = match frame.color_type {
+        png::ColorType::Rgba => pixels.to_vec(),
+        png::ColorType::Rgb => pixels
+            .chunks_exact(3)
+            .flat_map(|p| [p[0], p[1], p[2], 255])
+            .collect(),
+        png::ColorType::GrayscaleAlpha => pixels
+            .chunks_exact(2)
+            .flat_map(|p| [p[0], p[0], p[0], p[1]])
+            .collect(),
+        png::ColorType::Grayscale => pixels.iter().flat_map(|&g| [g, g, g, 255]).collect(),
+        png::ColorType::Indexed => return None,
+    };
+    Some((rgba, frame.width, frame.height))
+}
+
 /// Stops recording the pipelines the game creates and writes the pipeline cache, so the next start finds them
 /// built. Safe to call more than once; the game may exit without releasing its device.
 pub fn shutdown() {
@@ -98,6 +124,9 @@ pub fn shutdown() {
 /// Builds the assembled device (and with it the address space the `XMem*` shims report to) before the game
 /// allocates. `leonida run` may call it early; `D3D12XboxCreateDevice` calls it when nobody did.
 pub fn prepare() -> Result<(), xbox_d3d12::assembly::AssemblyError> {
+    if let Some((rgba, width, height)) = crate::loader::game_dir().and_then(|dir| game_icon(&dir)) {
+        xbox_d3d12::present::window::set_icon(rgba, width, height);
+    }
     xbox_d3d12::com::set_trace(trace_note);
     xbox_d3d12::com::set_address_format(image_offset);
     assembly::set_input_sink(forward_input);

@@ -34,6 +34,7 @@ pub mod objects;
 pub mod pipelines;
 pub mod rawdesc;
 mod resapi;
+pub(crate) use resapi::big_texture_pixels;
 pub mod state;
 pub mod timeline;
 pub mod views;

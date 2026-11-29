@@ -183,7 +183,7 @@ impl ExecTimings {
         let ms = |d: Duration| d.as_secs_f64() * 1000.0 / f64::from(n);
         format!(
             "{} submissions, ms each: prepare {:.2}, convert {:.2}, bindless {:.2}, memory {:.2}, record {:.2}, \
-             end {:.2}, submit {:.2}, gpu {:.2}, finish {:.2}, total {:.2}; uploads {:.1} MiB each; textures read              from memory {:.1} each",
+             end {:.2}, submit {:.2}, gpu {:.2}, finish {:.2}, total {:.2}; uploads {:.1} MiB each; textures read from memory {:.1} each",
             self.submissions,
             ms(self.prepare),
             ms(self.convert),

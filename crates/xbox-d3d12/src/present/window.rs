@@ -181,6 +181,14 @@ enum Command {
     Close,
 }
 
+/// The window's icon as RGBA8 rows: `set_icon` before the window opens.
+static ICON: std::sync::Mutex<Option<(Vec<u8>, u32, u32)>> = std::sync::Mutex::new(None);
+
+/// Gives the window the icon `rgba` (`width * height` RGBA8 pixels), from when it next opens.
+pub fn set_icon(rgba: Vec<u8>, width: u32, height: u32) {
+    *ICON.lock().unwrap_or_else(|e| e.into_inner()) = Some((rgba, width, height));
+}
+
 pub struct WindowOptions {
     pub title: String,
     pub size: (u32, u32),
@@ -341,6 +349,11 @@ impl ApplicationHandler<Command> for App {
         let mut attributes = Window::default_attributes()
             .with_title(self.options.title.clone())
             .with_inner_size(PhysicalSize::new(size.0, size.1));
+        if let Some((rgba, width, height)) = ICON.lock().unwrap_or_else(|e| e.into_inner()).clone()
+            && let Ok(icon) = winit::window::Icon::from_rgba(rgba, width, height)
+        {
+            attributes = attributes.with_window_icon(Some(icon));
+        }
         match placement {
             Some(p) => {
                 if let Some((x, y)) = p.position.or_else(|| bottom_right(event_loop, size)) {

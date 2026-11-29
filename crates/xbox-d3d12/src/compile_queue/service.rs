@@ -386,6 +386,19 @@ impl<B: PipelineBuilder> PipelineHandle<B> {
         }
     }
 
+    /// Asks for the build at a draw's priority and waits for it until `deadline` at the latest.
+    pub fn wait_until(&self, deadline: Instant) {
+        if let Some(used) = &self.inner.used {
+            used.record(&self.key);
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        let _ = if left.is_zero() {
+            self.inner.queue.request(&self.key, Priority::Needed)
+        } else {
+            self.inner.queue.request_wait(&self.key, left)
+        };
+    }
+
     /// Asks for the build at a draw's priority and returns at once.
     pub fn request(&self) {
         if let Some(used) = &self.inner.used {

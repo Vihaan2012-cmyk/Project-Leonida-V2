@@ -1,6 +1,7 @@
 //! Replaying recorded command lists on Vulkan: draws, dispatches, copies, barriers.
 
 pub mod barrier;
+pub mod checkpoints;
 mod command;
 mod context;
 pub mod gpu_timer;

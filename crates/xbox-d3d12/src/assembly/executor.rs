@@ -53,6 +53,18 @@ impl Executor for AssemblyExecutor {
     fn execute(&self, _queue: &QueueInfo, lists: &[Arc<CommandStream>]) {
         if let Err(e) = self.asm.execute(lists) {
             com::note_once(format!("a submission failed: {e}"));
+            if e == vk::Result::ERROR_DEVICE_LOST {
+                let queue = *self
+                    .asm
+                    .gpu
+                    .vulkan
+                    .queue
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if let Some(last) = crate::execute::checkpoints::report(queue) {
+                    com::note_once(format!("LEONIDA_CHECKPOINTS: the GPU last reached {last}"));
+                }
+            }
         }
     }
 
@@ -674,7 +686,9 @@ impl Assembly {
     /// Under the wait policy, waits for the build of every pipeline the lists draw or dispatch with. It runs before
     /// anything is locked: the builds put shader code in memory the resource store hands out.
     /// Asks for every pipeline the lists use before waiting for any, so they build side by side: waiting for each
-    /// as it was found built a world's first frames one pipeline at a time.
+    /// as it was found built a world's first frames one pipeline at a time. Compute pipelines are waited for; graphics
+    /// ones only for `graphics_wait`, after which their draws are left out of this submission (they come back once
+    /// built): a loading screen's fade stalled for seconds on pipelines of the world being drawn behind it.
     fn wait_for_pipelines(&self, lists: &[Arc<CommandStream>]) {
         if self.pipeline_service.draw_policy() != DrawPolicy::Wait {
             return;
@@ -691,8 +705,14 @@ impl Assembly {
                 }
             }
         }
+        let deadline = graphics_wait().map(|budget| Instant::now() + budget);
         for pipeline in &seen {
-            let _ = pipeline.resolve();
+            match deadline {
+                Some(deadline) if !pipeline.compute() => pipeline.wait_until(deadline),
+                _ => {
+                    let _ = pipeline.resolve();
+                }
+            }
         }
     }
 
@@ -922,4 +942,15 @@ impl Assembly {
         }
         Ok(())
     }
+}
+
+/// How long a submission waits for its graphics pipelines: `LEONIDA_PIPELINE_WAIT_MS` (default 8), or `wait` for
+/// as long as they take.
+fn graphics_wait() -> Option<Duration> {
+    static WAIT: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
+    *WAIT.get_or_init(|| match std::env::var("LEONIDA_PIPELINE_WAIT_MS") {
+        Ok(v) if v.trim() == "wait" => None,
+        Ok(v) => Some(Duration::from_millis(v.trim().parse().unwrap_or(8))),
+        Err(_) => Some(Duration::from_millis(8)),
+    })
 }

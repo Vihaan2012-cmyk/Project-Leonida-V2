@@ -344,6 +344,10 @@ impl<'a> Replayer<'a> {
     }
 
     fn command(&mut self, command: &Command) -> Result<(), ReplayError> {
+        if super::checkpoints::enabled() && !command.is_lazy() {
+            let label = self.timer_label(command);
+            super::checkpoints::mark(self.cb, || label);
+        }
         if !super::gpu_timer::armed() || command.is_lazy() {
             return self.command_untimed(command);
         }

@@ -516,6 +516,11 @@ impl Gpu {
                 add(ash::khr::pipeline_library::NAME);
                 add(ash::ext::graphics_pipeline_library::NAME);
             }
+            let checkpoints = crate::execute::checkpoints::requested()
+                && has(&extensions, ash::nv::device_diagnostic_checkpoints::NAME);
+            if checkpoints {
+                add(ash::nv::device_diagnostic_checkpoints::NAME);
+            }
             let device = instance.create_device(
                 physical,
                 &vk::DeviceCreateInfo::default()
@@ -524,6 +529,9 @@ impl Gpu {
                     .push_next(&mut chain),
                 None,
             )?;
+            if checkpoints {
+                crate::execute::checkpoints::install(&instance, &device);
+            }
             let main_queue = device.get_device_queue(choice.family, 0);
             let separate_bind_queue = queue_count > 1;
             let bind_queue = if separate_bind_queue {

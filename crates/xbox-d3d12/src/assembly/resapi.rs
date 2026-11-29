@@ -138,6 +138,28 @@ impl Assembly {
         };
         if !desc.is_buffer() {
             let ((made_before, reused_before), (made, reused)) = counts;
+            if let Some(least) = big_texture_pixels()
+                && desc.width * u64::from(desc.height) >= least
+            {
+                let r = self.resources();
+                let at = r.get(id).map_or(0, |r| r.memory);
+                crate::com::note(format!(
+                    "LEONIDA_NOTE_BIG: {id} {:?} {}x{}x{} format {} mips {} layout {:#x} at {at:#x}, {:?}{}",
+                    desc.dimension,
+                    desc.width,
+                    desc.height,
+                    desc.depth_or_array_size,
+                    desc.format,
+                    desc.mip_levels,
+                    desc.layout.raw(),
+                    placement,
+                    if reused != reused_before {
+                        ", sharing the image of an earlier texture there"
+                    } else {
+                        ""
+                    }
+                ));
+            }
             if reused != reused_before && reused.is_power_of_two() {
                 crate::com::note(format!(
                     "placed textures: {reused} took the image of one placed before at the same address with the same description, {made} images made"
@@ -359,4 +381,15 @@ impl Assembly {
             Err(e) => crate::com::note_once(format!("placed texture texels were not read: {e}")),
         }
     }
+}
+
+/// `LEONIDA_NOTE_BIG=<pixels>`: notes every texture of at least that many pixels as it is made, with where it is
+/// and whether it took an earlier texture's image, for following what a screen draws from.
+pub(crate) fn big_texture_pixels() -> Option<u64> {
+    static LEAST: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *LEAST.get_or_init(|| {
+        std::env::var("LEONIDA_NOTE_BIG")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+    })
 }

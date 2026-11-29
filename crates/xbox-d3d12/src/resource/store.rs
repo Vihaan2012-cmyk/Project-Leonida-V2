@@ -721,6 +721,17 @@ impl Resources {
                 image.upload(&handles, mip, slice, &rows)?;
             }
         }
+        if crate::assembly::big_texture_pixels()
+            .is_some_and(|least| desc.width * u64::from(desc.height) >= least)
+        {
+            let sum = memory.iter().step_by(4099).fold(0u64, |h, &b| {
+                (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+            });
+            crate::com::note(format!(
+                "LEONIDA_NOTE_BIG: {id} {}x{} read from {:#x}+{:#x}, sample hash {sum:016x}",
+                desc.width, desc.height, r.memory, r.size
+            ));
+        }
         super::stale::read(id, memory);
         if let Some(len) = small_texels(desc, r.size)
             && !self.space().tracks_writes(r.memory, len as u64)

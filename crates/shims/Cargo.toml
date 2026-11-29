@@ -19,6 +19,7 @@ gilrs.workspace = true
 xbox-d3d12.workspace = true
 upscale.workspace = true
 flate2.workspace = true
+png.workspace = true
 opus-pure.workspace = true
 
 [target.'cfg(windows)'.dependencies]
