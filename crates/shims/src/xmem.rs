@@ -22,8 +22,9 @@
 //! - `XMemIsToolsMemAvailable()`: there is no development kit memory, so false.
 //! - `XMemGetWorkingSetStatistics(kind, stats)`: `BOOL`. The executable passes 0x2000000a or 0x20000001 and
 //!   the upscaler 0x20000001, with a buffer of at least 0x80 bytes; the callers read a 64-bit size at +8.
-//!   The first 16 bytes are written (the title's memory limit at +0, its working set at +8), the rest is
-//!   left alone because nothing measured what it holds.
+//!   The first 0x50 bytes are written: the console's title memory as the limit at +0 (not this PC's RAM), the
+//!   working set at +8, and the GPU-optimal part of the limit at +0x28 ([`crate::console`]); the tools and
+//!   kernel words are 0.
 //! - `XMemTransferMemory(direction, size)`: moves budget between the title's and the system's partitions on
 //!   the console; a PC has one pool, so it succeeds and moves nothing. Each distinct pair is traced.
 //!
@@ -1062,10 +1063,25 @@ mod imp {
         }
         // The console's title memory, not this machine's: the game sizes its budgets by it.
         let physical = crate::console::title_memory();
-        // SAFETY: the callers' buffers are at least 0x80 bytes.
+        // SAFETY: the callers' buffers are at least 0x80 bytes. The words: the title's limit and use, the tools'
+        // limit and use (no development kit memory), the stack and physical page counts, then the GPU-optimal
+        // limit and use, the tools' GPU-optimal pair and the kernel pool's use and limit, 0x50 bytes in all.
         unsafe {
-            stats.write_unaligned(physical);
-            stats.add(1).write_unaligned(counters.WorkingSetSize as u64);
+            let words = [
+                physical,
+                counters.WorkingSetSize as u64,
+                0,
+                0,
+                0,
+                crate::console::gpu_optimal_memory(),
+                0,
+                0,
+                0,
+                0,
+            ];
+            for (i, word) in words.into_iter().enumerate() {
+                stats.add(i).write_unaligned(word);
+            }
         }
         if let Ok(mut seen) = SEEN_KINDS.lock()
             && !seen.contains(&kind)

@@ -25,6 +25,11 @@ pub fn title_memory() -> u64 {
     if series_s() { 7_776 << 20 } else { 27 << 29 }
 }
 
+/// The part of [`title_memory`] that is GPU-optimal: 10 GiB on Series X, none on Series S (one range).
+pub fn gpu_optimal_memory() -> u64 {
+    if series_s() { 0 } else { 10 << 30 }
+}
+
 pub fn name() -> &'static str {
     if series_s() {
         "Xbox Series S"
