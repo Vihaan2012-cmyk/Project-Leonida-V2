@@ -357,6 +357,21 @@ fn rejects_offline_statistics(memory: &dyn Memory, count: u32, array: u64) -> Ou
 /// One batched desc: a build into the destination, or a refit of the source into it. A build that fails leaves
 /// an empty structure of its level there, which rays miss: what the destination held before is not a structure,
 /// and shaders that walk it never finish (the GPU is lost).
+/// Whether structures are built from their geometry. On unless [`for_the_game`] turned it off.
+static BUILDS_GEOMETRY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+fn builds_geometry() -> bool {
+    BUILDS_GEOMETRY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// For a game run: ray tracing is off while the state object it needs is declined, so unless
+/// `LEONIDA_BVH_BUILDER=1` every build and rehydrate leaves an empty structure, which rays miss. Building the
+/// world's structures on the CPU took the process up by about 11 GiB as the world loaded.
+pub fn for_the_game() {
+    let on = std::env::var("LEONIDA_BVH_BUILDER").is_ok_and(|v| v == "1");
+    BUILDS_GEOMETRY.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 fn build_one(memory: &dyn Memory, desc: u64) -> Outcome<()> {
     let destination = u64_at(memory, desc, "a batched desc")?;
     let inputs = read_inputs(memory, desc + 8)?;
@@ -382,6 +397,17 @@ fn build_into(memory: &dyn Memory, desc: u64, destination: u64, inputs: &Inputs)
         return Err(Failure::Unsupported(
             "offline statistics postbuild info (the console library throws E_INVALIDARG for it)",
         ));
+    }
+    if !builds_geometry() {
+        let empty = if inputs.top_level {
+            build_tlas(&[], &|_| None, &mut Cpu)?
+        } else {
+            build_blas(&[], inputs.flags, &mut Cpu)?
+        };
+        if !memory.write(destination, &empty) {
+            return Err(Failure::Unwritable("the destination structure"));
+        }
+        return postbuild(memory, post_count, post_array, empty.len() as u64);
     }
     let failures = Mutex::new(None);
     let lookup = blas_lookup(memory, &failures);
@@ -420,6 +446,14 @@ fn build_into(memory: &dyn Memory, desc: u64, destination: u64, inputs: &Inputs)
 fn rehydrate_one(memory: &dyn Memory, desc: u64) -> Outcome<()> {
     let destination = u64_at(memory, desc, "a rehydrate desc")?;
     let inputs = read_inputs(memory, desc + 8)?;
+    if !builds_geometry() {
+        let empty = build_blas(&[], inputs.flags, &mut Cpu)?;
+        return if memory.write(destination, &empty) {
+            Ok(())
+        } else {
+            Err(Failure::Unwritable("the rehydrated structure"))
+        };
+    }
     let source = u64_at(memory, desc + 0x20, "a rehydrate desc")?;
     let head = bytes(memory, source, 64, "the dehydrated structure")?;
     let capacity = 64 * (u64::from(words(&head)[1]) + 1);
