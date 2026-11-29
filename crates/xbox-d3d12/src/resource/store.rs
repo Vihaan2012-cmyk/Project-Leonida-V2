@@ -97,6 +97,9 @@ pub struct Resource {
     pub deferred: bool,
     /// The submission a program last used this texture in (`mark_used`), for letting the images of idle ones go.
     pub last_used: u64,
+    /// A copy or resolve wrote its image: the texels are only there, not in game memory, and making the image
+    /// again from game memory would lose them.
+    pub gpu_written: bool,
 }
 
 impl Resource {
@@ -315,6 +318,7 @@ impl Resources {
                 keyed: false,
                 deferred: false,
                 last_used: 0,
+                gpu_written: false,
             },
         );
         id
@@ -531,6 +535,7 @@ impl Resources {
                 keyed: false,
                 deferred: false,
                 last_used: 0,
+                gpu_written: false,
             },
         );
         self.inside.insert(va, id);
@@ -591,6 +596,12 @@ impl Resources {
     }
 
     /// Notes that a program used the texture in submission `tick`.
+    pub fn mark_gpu_written(&mut self, id: ResourceId) {
+        if let Some(r) = self.items.get_mut(&id) {
+            r.gpu_written = true;
+        }
+    }
+
     pub fn mark_used(&mut self, id: ResourceId, tick: u64) {
         if let Some(r) = self.items.get_mut(&id) {
             r.last_used = tick;
@@ -606,6 +617,7 @@ impl Resources {
                 r.origin == Origin::Placed
                     && r.image.is_some()
                     && r.last_used < before
+                    && !r.gpu_written
                     && r.desc.detiles_for_sampling()
             })
             .filter(|r| !self.image_is_shared(r.id))
@@ -621,7 +633,7 @@ impl Resources {
         }
         let handles = self.handles();
         let r = self.items.get_mut(&id)?;
-        if r.origin != Origin::Placed || !r.desc.detiles_for_sampling() {
+        if r.origin != Origin::Placed || r.gpu_written || !r.desc.detiles_for_sampling() {
             return None;
         }
         let image = r.image.take()?;

@@ -701,8 +701,22 @@ impl Assembly {
                 wanted.push(found.id);
             }
         };
+        let mut written = Vec::new();
         for list in lists {
             for command in &list.commands {
+                let dst = match command {
+                    stream::Command::CopyTextureRegion(copy) => match &copy.dst {
+                        stream::CopyLocation::Subresource { resource, .. }
+                        | stream::CopyLocation::Placed { resource, .. } => Some(resource),
+                    },
+                    stream::Command::CopyResource { dst, .. }
+                    | stream::Command::ResolveSubresource { dst, .. } => Some(dst),
+                    _ => None,
+                };
+                // SAFETY: a COM object the title named in a list.
+                if let Some(found) = dst.and_then(|d| unsafe { resource_of(d.as_ptr()) }) {
+                    written.push(found.id);
+                }
                 match command {
                     stream::Command::CopyTextureRegion(copy) => {
                         for location in [&copy.dst, &copy.src] {
@@ -726,6 +740,9 @@ impl Assembly {
                     _ => {}
                 }
             }
+        }
+        for id in written {
+            resources.mark_gpu_written(id);
         }
         wanted.sort_unstable();
         wanted.dedup();
