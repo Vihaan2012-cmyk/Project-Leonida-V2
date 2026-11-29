@@ -39,6 +39,11 @@ pub unsafe fn read_layout(desc: *const u8) -> IndirectLayout {
         .collect();
     let types: Vec<u32> = records.iter().map(|r| r[0]).collect();
     let layout = layout_of(stride, &types);
+    if layout.kind == Some(IndirectKind::DispatchMesh) {
+        crate::com::note_once(format!(
+            "a mesh command signature: stride {stride}, arguments {records:08x?}"
+        ));
+    }
     if layout.kind.is_none() {
         crate::com::note_once(format!(
             "a command signature that also sets state per record: stride {stride}, arguments {records:08x?}"

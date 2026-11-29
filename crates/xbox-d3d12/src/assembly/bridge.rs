@@ -575,6 +575,9 @@ fn convert_into(
                 if !pipeline_ready(state, out, compute, r) {
                     continue;
                 }
+                if kind == IndirectKind::DispatchMesh {
+                    note_mesh_records(layout.stride, *max_count, args.address + arguments_offset);
+                }
                 out.commands.push(Command::ExecuteIndirect {
                     kind,
                     max_count: *max_count,
@@ -674,6 +677,26 @@ fn collect_used(
             _ => {}
         }
     }
+}
+
+/// The first few mesh `ExecuteIndirect` calls, with the words of their first record as the CPU sees them: the
+/// layer reads each record as three group counts, and a record laid out otherwise launches garbage.
+fn note_mesh_records(stride: u32, max_count: u32, at: u64) {
+    static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 8 {
+        return;
+    }
+    let words = (stride.max(12) / 4).min(8) as usize;
+    let record = if crate::resource::host::backed(at, words as u64 * 4, false) {
+        // SAFETY: checked to be committed, readable host memory of that length.
+        let slice = unsafe { std::slice::from_raw_parts(at as usize as *const u32, words) };
+        format!("{slice:08x?}")
+    } else {
+        "not readable".to_string()
+    };
+    crate::com::note(format!(
+        "a mesh ExecuteIndirect: stride {stride}, at most {max_count} records at {at:#x}, the first {record}"
+    ));
 }
 
 fn set_pipeline(state: &mut State, pending: Arc<dyn PendingPipeline>) {
