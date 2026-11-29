@@ -497,6 +497,58 @@ impl GpuImage {
         result
     }
 
+    /// Writes several subresources, each `(mip, layer, rows)` as `upload` takes it, with one staging buffer and one
+    /// submission: a texture read from memory took a submission and a wait for every mip of every slice.
+    pub fn upload_all(&self, h: &Handles, parts: &[(u32, u32, Vec<u8>)]) -> Result<(), ImageError> {
+        if self.samples > 1 || parts.is_empty() {
+            return Ok(());
+        }
+        // Offsets are multiples of every texel and block size there is (1 to 16 bytes, and 12).
+        const ALIGN: usize = 48;
+        let mut offsets = Vec::with_capacity(parts.len());
+        let mut total = 0usize;
+        for (mip, layer, rows) in parts {
+            self.check(*mip, *layer)?;
+            offsets.push(total);
+            total = (total + rows.len()).next_multiple_of(ALIGN);
+        }
+        let (buffer, memory, mapped) = Self::staging(h, total.max(1) as u64)?;
+        for ((_, _, rows), &at) in parts.iter().zip(&offsets) {
+            // SAFETY: `mapped` is a mapping of `total` bytes and each part fits at its offset.
+            unsafe { std::ptr::copy_nonoverlapping(rows.as_ptr(), mapped.add(at), rows.len()) };
+        }
+        let regions: Vec<vk::BufferImageCopy> = parts
+            .iter()
+            .zip(&offsets)
+            .map(|((mip, layer, _), &at)| {
+                vk::BufferImageCopy::default()
+                    .buffer_offset(at as u64)
+                    .image_subresource(
+                        vk::ImageSubresourceLayers::default()
+                            .aspect_mask(self.aspect)
+                            .mip_level(*mip)
+                            .base_array_layer(*layer)
+                            .layer_count(1),
+                    )
+                    .image_extent(self.mip_extent(*mip))
+            })
+            .collect();
+        let result = self.submit(h, |device, command| {
+            // SAFETY: recording into a command buffer `submit` made; the buffer and image are alive.
+            unsafe {
+                device.cmd_copy_buffer_to_image(
+                    command,
+                    buffer,
+                    self.image,
+                    vk::ImageLayout::GENERAL,
+                    &regions,
+                );
+            }
+        });
+        Self::drop_staging(h, buffer, memory);
+        result
+    }
+
     /// Reads one subresource back as tightly packed rows of blocks; `bytes` is how many.
     pub fn download(
         &self,

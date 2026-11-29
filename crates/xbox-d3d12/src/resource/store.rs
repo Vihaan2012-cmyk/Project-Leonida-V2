@@ -780,6 +780,7 @@ impl Resources {
             self.space().rebase_writes(r.memory, r.size);
         }
         let handles = self.handles();
+        let mut parts = Vec::new();
         if desc.is_tiled() {
             let array = desc.array_layout()?;
             for slice in 0..desc.array_size() {
@@ -787,7 +788,7 @@ impl Resources {
                     let rows = array
                         .detile(slice, mip, memory)
                         .ok_or(ResourceError::NoGuestMemory(id))?;
-                    image.upload(&handles, mip, slice, &rows)?;
+                    parts.push((mip, slice, rows));
                 }
             }
         } else {
@@ -811,9 +812,10 @@ impl Resources {
                         .ok_or(ResourceError::NoGuestMemory(id))?;
                     rows.extend_from_slice(row);
                 }
-                image.upload(&handles, mip, slice, &rows)?;
+                parts.push((mip, slice, rows));
             }
         }
+        image.upload_all(&handles, &parts)?;
         if crate::assembly::big_texture_pixels()
             .is_some_and(|least| desc.width * u64::from(desc.height) >= least)
         {
