@@ -826,9 +826,22 @@ root_methods!(
 macro_rules! view_slot {
     ($name:ident, $inner:ident, $view:expr) => {
         unsafe extern "win64" fn $name(this: *mut c_void, index: u32, address: u64) {
+            note_odd_view(stringify!($name), index, address);
             $inner(this, $view, index, address);
         }
     };
+}
+
+/// A root view address no memory of the game's can be at (the upper half, or the first 64 KiB), the first few
+/// times: a shader reading through it faults.
+fn note_odd_view(method: &str, index: u32, address: u64) {
+    static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let odd = address >= 1 << 47 || (address != 0 && address < 0x1_0000) || address >> 40 == 0xff;
+    if odd && SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+        com::note(format!(
+            "{method}: root parameter {index} set to {address:#x}, where no game memory can be"
+        ));
+    }
 }
 
 view_slot!(l_compute_cbv, compute_view, RootView::ConstantBuffer);

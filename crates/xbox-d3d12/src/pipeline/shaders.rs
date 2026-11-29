@@ -745,3 +745,69 @@ mod tests {
         assert!(translate(&bytes[..10], Stage::Compute).is_err());
     }
 }
+
+/// `LEONIDA_DUMP_PSO=<hex prefix> cargo test -p xbox-d3d12 --lib dump_pipeline -- --ignored`: writes the
+/// disassembly of every program of the pipeline seen in `Output/pipelines-seen` whose key starts with the prefix,
+/// to `target/dump-<prefix>.txt`. Reads the log and the bytecode store as data.
+#[cfg(test)]
+mod dump {
+    use super::*;
+    use crate::compile_queue::{DirBytecode, read_entries};
+    use crate::compile_queue::Pso;
+
+    #[test]
+    #[ignore]
+    fn dump_pipeline() {
+        let Ok(prefix) = std::env::var("LEONIDA_DUMP_PSO") else {
+            return;
+        };
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let entries = read_entries(&root.join("Output/pipelines-seen"));
+        let store = DirBytecode::new(root.join("Output/pipelines-seen.shaders"));
+        let mut out = String::new();
+        for entry in entries {
+            let hex: String = entry.key.iter().map(|b| format!("{b:02x}")).collect();
+            if !hex.starts_with(&prefix) {
+                continue;
+            }
+            let Ok(Pso::Graphics(desc)) = entry.load(&store) else {
+                continue;
+            };
+            out.push_str(&format!("== {hex} root
+{:#?}
+", desc.root.parameters));
+            for user in [
+                crate::root::UserStage::Mesh,
+                crate::root::UserStage::Pixel,
+                crate::root::UserStage::Vertex,
+            ] {
+                out.push_str(&format!("{user:?} layout: {:?}
+", desc.root.layout(user)));
+            }
+            for (name, stage, bytes) in [
+                ("vs", Stage::Vertex, &desc.vs),
+                ("gs", Stage::Geometry, &desc.gs),
+                ("ms", Stage::Mesh, &desc.ms),
+                ("ps", Stage::Pixel, &desc.ps),
+            ] {
+                if bytes.is_empty() {
+                    continue;
+                }
+                out.push_str(&format!("== {hex} {name}\n"));
+                match open(&bytes.0, stage, false) {
+                    Ok(Program::Fssm { blob, .. }) => {
+                        let fssm = Fssm::parse(&blob).expect("an FSSM blob");
+                        if let CodeRange::Header { start, end } = fssm.code_range() {
+                            out.push_str(&format!("user sgprs {}\n", fssm.user_sgprs()));
+                            let wave32 = fssm.wave_size() != WaveSize::Wave64;
+                            out.push_str(&rdna::disassemble(&blob[start..end], wave32, 0).0);
+                        }
+                    }
+                    Ok(Program::Fspx { .. }) => out.push_str("an FSPX program\n"),
+                    Err(e) => out.push_str(&format!("{e}\n")),
+                }
+            }
+        }
+        std::fs::write(root.join(format!("target/dump-{prefix}.txt")), out).expect("written");
+    }
+}
