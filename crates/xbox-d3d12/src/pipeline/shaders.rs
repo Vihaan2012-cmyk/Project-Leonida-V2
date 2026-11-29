@@ -224,7 +224,18 @@ impl ShaderSource for DirectTranslation {
         });
         let cached = file.as_deref().and_then(read_kept);
         let from_disk = cached.is_some();
+        let started = std::time::Instant::now();
         let built = Arc::new(translate_stage(bytecode, stage, link, self.float, cached)?);
+        let took = started.elapsed();
+        if !from_disk && took >= std::time::Duration::from_secs(1) {
+            crate::com::note(format!(
+                "translating a {} program of {} KiB took {:.1} s and made {} KiB of SPIR-V",
+                stage.short_name(),
+                bytecode.len() >> 10,
+                took.as_secs_f64(),
+                built.spirv.len() >> 8
+            ));
+        }
         if let (Some(file), false) = (&file, from_disk) {
             write_kept(file, &built);
         }

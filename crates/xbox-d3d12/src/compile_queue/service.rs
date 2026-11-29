@@ -232,7 +232,7 @@ impl<B: PipelineBuilder> Shared<B> {
             Wanted::Seen(entry) => entry.bytecode_len(),
         };
         let name: String = key[..8].iter().map(|b| format!("{b:02x}")).collect();
-        wait_for_commit(&name);
+        let _slot = wait_for_commit(&name);
         if u64::from(code) >= BIG_CODE {
             crate::com::note(format!(
                 "pipeline {name}: building from {} KiB of console code, {} MiB of the process private",
@@ -683,10 +683,25 @@ const BIG_CODE: u64 = 256 << 10;
 /// world loaded, with 3.6 GiB left and a large program to compile.
 const COMMIT_FLOOR: u64 = 8 << 30;
 const COMMIT_NOTE_EVERY: Duration = Duration::from_secs(60);
+/// What one build is counted to take while it runs: the driver's compiler took 1 to 4 GiB a large program.
+const COMMIT_PER_BUILD: u64 = 3 << 30;
 
-fn wait_for_commit(name: &str) {
+/// Builds running now, each counted against the system's commit before another starts.
+static BUILDING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Waits until the system's commit covers the floor and every build already running, then counts this one in;
+/// the guard counts it out.
+fn wait_for_commit(name: &str) -> BuildSlot {
     let mut noted: Option<Instant> = None;
-    while commit_left() < COMMIT_FLOOR {
+    loop {
+        let running = BUILDING.load(Ordering::Acquire);
+        if commit_left() >= COMMIT_FLOOR + running * COMMIT_PER_BUILD
+            && BUILDING
+                .compare_exchange(running, running + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            return BuildSlot;
+        }
         if noted.is_none_or(|at| at.elapsed() >= COMMIT_NOTE_EVERY) {
             crate::com::note(format!(
                 "pipeline {name} waits to build: {} MiB of the system's commit left",
@@ -695,6 +710,14 @@ fn wait_for_commit(name: &str) {
             noted = Some(Instant::now());
         }
         std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+struct BuildSlot;
+
+impl Drop for BuildSlot {
+    fn drop(&mut self) {
+        BUILDING.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
