@@ -67,11 +67,14 @@ fn a_texture_whose_bytes_did_not_change_is_not_made_again() {
         assert_eq!(resources.refresh_written_in(&over), 1, "no bytes seen yet");
         assert_eq!(resources.refresh_written_in(&over), 0, "the same bytes");
         let fresh = write_texels(&desc, &region, 2);
+        // A texture read again waits a few submissions before the next read.
+        resources.set_tick(100);
         assert_eq!(resources.refresh_written_in(&over), 1, "other bytes");
         let image = resources.get(id).unwrap().image.as_ref().unwrap();
         let handles = resources.space().handles().clone();
         let got = image.download(&handles, 0, 0, fresh[0].len()).unwrap();
         assert!(got == fresh[0]);
+        resources.set_tick(200);
         assert_eq!(resources.refresh_written_in(&over), 0);
         resources.destroy(id).unwrap();
         resources
