@@ -368,6 +368,9 @@ impl Replayer<'_> {
                 }
             }
         }
+        if kind == IndirectKind::DispatchMesh {
+            probe_mesh(&self.graphics);
+        }
         if kind == IndirectKind::DispatchMesh && crate::execute::gpu_timer::armed() {
             let label = self.graphics.pipeline.as_ref().map_or_else(
                 || "none".to_string(),
@@ -457,6 +460,47 @@ fn rebuild_block(
 
 /// `LEONIDA_SKIP_INDIRECT_MESH=1` leaves out every indirect mesh dispatch: for finding whether the device losses
 /// in them are all that stops the world drawing.
+/// `LEONIDA_PROBE_MESH=<key prefix>`: for the first draws with that mesh pipeline, notes its user SGPRs s16-s24 and,
+/// reading game memory on the CPU, the first words of the buffer the V# 96 bytes into the table s17 points at
+/// (where the world's light-list mesh shaders read a loop count).
+fn probe_mesh(bound: &super::Bound) {
+    static PREFIX: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    static NOTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let Some(prefix) = PREFIX
+        .get_or_init(|| std::env::var("LEONIDA_PROBE_MESH").ok())
+        .as_deref()
+    else {
+        return;
+    };
+    let Some(pipeline) = bound.pipeline.as_ref() else {
+        return;
+    };
+    let key: String = pipeline.key[..4]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    if !key.starts_with(prefix) || NOTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 12 {
+        return;
+    }
+    let user = &bound.block[16..25];
+    let read = |address: u64, words: usize| -> Option<Vec<u32>> {
+        crate::resource::host::backed(address, words as u64 * 4, false).then(|| {
+            // SAFETY: checked to be committed, readable host memory of that length.
+            unsafe { std::slice::from_raw_parts(address as usize as *const u32, words) }.to_vec()
+        })
+    };
+    let table = u64::from(user[1]);
+    let sharp = read(table + 96, 4);
+    let base = sharp
+        .as_ref()
+        .map(|v| u64::from(v[0]) | (u64::from(v[1] & 0xffff) << 32));
+    let words = base.and_then(|b| read(b, 8));
+    crate::com::note(format!(
+        "LEONIDA_PROBE_MESH {key}: s16-s24 {user:08x?}; V# at {:#x}: {sharp:08x?}; its buffer at {base:#x?}: {words:08x?}",
+        table + 96
+    ));
+}
+
 fn skip_indirect_mesh() -> bool {
     static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *SKIP.get_or_init(|| std::env::var("LEONIDA_SKIP_INDIRECT_MESH").is_ok_and(|v| v == "1"))

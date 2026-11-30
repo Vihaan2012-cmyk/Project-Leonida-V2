@@ -957,6 +957,68 @@ mod dump {
         println!("{} compute programs", sizes.len());
     }
 
+    /// `LEONIDA_DUMP_PSO=<key prefix> cargo test -p xbox-d3d12 --release --lib translate_pipeline -- --ignored`:
+    /// translates the mesh and pixel programs of the graphics pipelines whose key starts with the prefix and prints
+    /// how big each came out and the largest switch in it (the dispatcher loop of a program whose flow was not
+    /// structured has a case for every block).
+    #[test]
+    #[ignore]
+    fn translate_pipeline() {
+        let Ok(prefix) = std::env::var("LEONIDA_DUMP_PSO") else {
+            return;
+        };
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let entries = read_entries(&root.join("Output/pipelines-seen"));
+        let store = DirBytecode::new(root.join("Output/pipelines-seen.shaders"));
+        for entry in entries {
+            let hex: String = entry.key.iter().map(|b| format!("{b:02x}")).collect();
+            if !hex.starts_with(&prefix) {
+                continue;
+            }
+            let Ok(Pso::Graphics(desc)) = entry.load(&store) else {
+                continue;
+            };
+            for (name, stage, bytes) in [
+                ("ms", Stage::Mesh, &desc.ms),
+                ("ps", Stage::Pixel, &desc.ps),
+            ] {
+                if bytes.is_empty() {
+                    continue;
+                }
+                match translate_stage(
+                    &bytes.0,
+                    stage,
+                    &Link::default(),
+                    FloatMode::default(),
+                    None,
+                ) {
+                    Ok(stage) => {
+                        let words = &stage.spirv;
+                        let mut at = 5;
+                        let (mut switches, mut widest, mut loops) = (0, 0, 0);
+                        while at < words.len() {
+                            let count = (words[at] >> 16) as usize;
+                            let op = words[at] & 0xffff;
+                            if op == 251 {
+                                switches += 1;
+                                widest = widest.max((count - 3) / 2);
+                            }
+                            if op == 246 {
+                                loops += 1;
+                            }
+                            at += count.max(1);
+                        }
+                        println!(
+                            "{hex} {name}: {} KiB of SPIR-V, {loops} loops, {switches} switches, the widest {widest} cases",
+                            words.len() * 4 / 1024
+                        );
+                    }
+                    Err(e) => println!("{hex} {name}: {e}"),
+                }
+            }
+        }
+    }
+
     #[test]
     #[ignore]
     fn dump_pipeline() {
