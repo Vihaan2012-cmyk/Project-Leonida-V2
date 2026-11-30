@@ -227,17 +227,14 @@ impl Bindless {
         }
     }
 
-    /// Points `slots` at the fallbacks now, before their texture's image is let go, and keeps them pending so they
-    /// are written again once the texture has an image; until a program uses them they are not made again.
+    /// Points `slots` at the fallbacks now, before their texture's image is let go; once a program uses one again
+    /// (`revive`) it is pending and written again when its texture has an image.
     pub fn evict_slots(&self, slots: &[u32]) {
         self.write_fallbacks(slots);
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         for &slot in slots {
             state.owners.remove(&slot);
             state.evicted.insert(slot);
-            if !state.pending_textures.contains(&slot) {
-                state.pending_textures.push(slot);
-            }
         }
     }
 
@@ -307,7 +304,9 @@ impl Bindless {
             return;
         }
         for slot in used {
-            state.evicted.remove(slot);
+            if state.evicted.remove(slot) {
+                state.pending_textures.push(*slot);
+            }
         }
     }
 
@@ -527,6 +526,11 @@ impl Bindless {
                     "image descriptor slot {index} is beyond the {} entries of the bindless set",
                     self.count
                 ));
+                continue;
+            }
+            // An evicted slot waits for a program to use it (`revive` makes it pending again); looking for its
+            // image every submission took milliseconds once thousands were evicted.
+            if state.evicted.contains(&index) {
                 continue;
             }
             let Some(entry) = descriptors.registry.texture(index).copied() else {
