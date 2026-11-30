@@ -229,3 +229,94 @@ fn patched_tables_name_the_entries_that_changed() {
     assert_eq!(words[textures[0]..textures[0] + 8], b[..]);
     assert_eq!(samplers, Some(Vec::new()));
 }
+
+#[test]
+fn scans_of_overlapping_ranges_share_what_they_have_seen() {
+    let mut registry = Registry::new();
+    let a = texture(56, 0x1_0000_0000);
+    let b = texture(56, 0x1_0000_1000);
+    let mut heap = vec![0u32; 8 * 600];
+    heap[8 * 300..8 * 301].copy_from_slice(&a);
+    let (mut seen, mut released) = (0, Vec::new());
+    registry.track_textures_with(0x10_0000, &heap, 8, |_| seen += 1, |i| released.push(i));
+    assert_eq!(seen, 1);
+    let tail = 8 * 200;
+    registry.track_textures_with(
+        0x10_0000 + tail as u64 * 4,
+        &heap[tail..],
+        8,
+        |_| seen += 1,
+        |i| released.push(i),
+    );
+    assert_eq!(seen, 1, "the slot was already seen by the first scan");
+    heap[8 * 300..8 * 301].copy_from_slice(&b);
+    registry.track_textures_with(
+        0x10_0000 + tail as u64 * 4,
+        &heap[tail..],
+        8,
+        |_| seen += 1,
+        |i| released.push(i),
+    );
+    assert_eq!(seen, 2);
+    assert_eq!(released.len(), 1);
+    heap[8 * 300..8 * 301].copy_from_slice(&a);
+    registry.track_textures_with(0x10_0000, &heap, 8, |_| seen += 1, |i| released.push(i));
+    assert_eq!(
+        seen, 3,
+        "a slot written back to what an older scan saw is seen again"
+    );
+    assert_ne!(registry.texture_slot(&a), 0);
+    assert_eq!(registry.texture_slot(&b), 0);
+}
+
+#[test]
+fn a_range_ending_inside_a_block_leaves_the_rest_of_it_alone() {
+    let mut registry = Registry::new();
+    let a = texture(56, 0x1_0000_0000);
+    let b = texture(56, 0x1_0000_1000);
+    let mut heap = vec![0u32; 8 * 20];
+    heap[0..8].copy_from_slice(&a);
+    heap[8 * 19..8 * 20].copy_from_slice(&b);
+    let mut seen = 0;
+    registry.track_textures_with(0x8000, &heap[..8 * 10], 8, |_| seen += 1, |_| {});
+    assert_eq!(seen, 1);
+    assert_eq!(registry.texture_slot(&b), 0);
+    registry.track_textures_with(0x8000, &heap, 8, |_| seen += 1, |_| {});
+    assert_eq!(seen, 2);
+    assert_ne!(registry.texture_slot(&b), 0);
+}
+
+#[test]
+fn a_descriptor_that_cannot_be_registered_is_not_a_holder() {
+    let mut registry = Registry::new();
+    let a = texture(56, 0x1_0000_0000);
+    let mut bad = a;
+    bad[3] = (bad[3] & !7) | 2;
+    assert!(is_image(&bad));
+    assert!(registry.register_texture(&bad).is_err());
+    let mut heap = vec![0u32; 16];
+    heap[0..8].copy_from_slice(&bad);
+    heap[8..16].copy_from_slice(&a);
+    let (mut seen, mut released) = (0, Vec::new());
+    registry.track_textures_with(0x5000, &heap, 8, |_| seen += 1, |i| released.push(i));
+    registry.track_textures_with(0x5000, &heap, 8, |_| seen += 1, |i| released.push(i));
+    assert_eq!(seen, 1);
+    heap[0..8].fill(0);
+    registry.track_textures_with(0x5000, &heap, 8, |_| seen += 1, |i| released.push(i));
+    assert!(released.is_empty());
+    assert_ne!(registry.texture_slot(&a), 0);
+}
+
+#[test]
+fn memory_that_is_not_aligned_slots_is_only_registered_from() {
+    let mut registry = Registry::new();
+    let a = texture(56, 0x1_0000_0000);
+    let mut heap = vec![0u32; 16];
+    heap[4..12].copy_from_slice(&a);
+    let mut seen = 0;
+    registry.track_textures_with(0x5004, &heap, 8, |_| seen += 1, |_| {});
+    assert_eq!(seen, 0);
+    heap[0..8].copy_from_slice(&a);
+    registry.track_textures_with(0x5004, &heap, 8, |_| seen += 1, |_| {});
+    assert_eq!(seen, 1);
+}
