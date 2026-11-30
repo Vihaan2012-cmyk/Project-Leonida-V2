@@ -199,7 +199,7 @@ pub fn finish(device: &ash::Device, gpu_ms: f64) {
             lines.join("; ")
         ));
         let mut groups: Vec<_> = s.mesh_groups.iter().collect();
-        groups.sort_by(|a, b| b.1.2.cmp(&a.1.2));
+        groups.sort_by_key(|g| std::cmp::Reverse(g.1.2));
         let groups: Vec<String> = groups
             .iter()
             .take(16)

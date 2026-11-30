@@ -32,7 +32,27 @@ use clap::Parser;
 
 use cli::{Cli, Command, ContentCommand, ShadersCommand};
 
+/// Where the NVIDIA driver keeps its own shader cache for this program, unless `__GL_SHADER_DISK_CACHE_PATH`
+/// already names a place: beside the pipeline cache in `Output` rather than under the user's profile on the
+/// system drive, which twenty parallel builds kept busy.
+#[allow(unsafe_code)]
+fn place_driver_cache() {
+    const VARIABLE: &str = "__GL_SHADER_DISK_CACHE_PATH";
+    if std::env::var_os(VARIABLE).is_some() {
+        return;
+    }
+    let Ok(here) = std::env::current_dir() else {
+        return;
+    };
+    let folder = here.join("Output").join("driver-cache");
+    if std::fs::create_dir_all(&folder).is_ok() {
+        // SAFETY: set before any other thread starts; nothing reads the environment concurrently.
+        unsafe { std::env::set_var(VARIABLE, &folder) };
+    }
+}
+
 fn main() -> ExitCode {
+    place_driver_cache();
     let cli = Cli::parse();
     let result = match &cli.command {
         None | Some(Command::Ui) => leonida_ui::run()
