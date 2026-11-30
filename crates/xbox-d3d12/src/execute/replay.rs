@@ -714,9 +714,19 @@ impl<'a> Replayer<'a> {
                     self.note("DispatchMesh on a GPU without mesh shaders");
                     return Ok(());
                 };
+                // The same limits the indirect records are clamped to: past them the launch is invalid and the
+                // device may be lost.
+                let [x, y, z] = groups.map(|g| g.min(65_535));
+                if x == 0 || y == 0 || z == 0 {
+                    return Ok(());
+                }
+                if u64::from(x) * u64::from(y) * u64::from(z) > 4_194_304 {
+                    self.note("a DispatchMesh past the device's group limit is left out");
+                    return Ok(());
+                }
                 self.prepare_draw(false)?;
                 // SAFETY: a mesh pipeline is bound and rendering is open.
-                unsafe { mesh.cmd_draw_mesh_tasks(cb, groups[0], groups[1], groups[2]) };
+                unsafe { mesh.cmd_draw_mesh_tasks(cb, x, y, z) };
                 self.report.draws += 1;
             }
             Command::ExecuteIndirect {
