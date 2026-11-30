@@ -310,6 +310,11 @@ impl Replayer<'_> {
                 ) {
                     records = clamped;
                     self.forget_applied();
+                } else if max > 0 {
+                    self.note(
+                        "an indirect mesh dispatch whose records could not be clamped is left out",
+                    );
+                    return Ok(());
                 }
                 self.prepare_draw(false)?;
             }

@@ -382,6 +382,7 @@ impl Emitter {
         let zero = self.u32c(0);
         let ptr = self.element(table, zero)?;
         let mask = self.load(ptr)?;
+        let length = self.words_in(table)?;
         let (header, body, cont, merge) = (self.b.id(), self.b.id(), self.b.id(), self.b.id());
         let (next, result) = (self.b.id(), self.b.id());
         ok(self.b.branch(header))?;
@@ -397,6 +398,10 @@ impl Emitter {
         let base = ok(self.b.i_mul(u32_, None, at, stride))?;
         let one = self.u32c(1);
         let base = ok(self.b.i_add(u32_, None, base, one))?;
+        let last = self.u32c(images::ENTRY_WORDS as u32 - 1);
+        let end = ok(self.b.i_add(u32_, None, base, last))?;
+        let in_table = ok(self.b.u_less_than(bool_, None, end, length))?;
+        let base = ok(self.b.select(u32_, None, in_table, base, zero))?;
         let word = |e: &mut Self, offset: u32| -> Result<Word, EmitError> {
             let offset = e.u32c(offset);
             let index = ok(e.b.i_add(u32_, None, base, offset))?;
@@ -414,11 +419,14 @@ impl Emitter {
         let empty = ok(self.b.i_equal(bool_, None, stored, empty_word))?;
         let occupied = ok(self.b.logical_not(bool_, None, empty))?;
         let hit = ok(self.b.logical_and(bool_, None, matches, occupied))?;
+        let hit = ok(self.b.logical_and(bool_, None, hit, in_table))?;
         ok(self.b.select(u32_, Some(result), hit, stored, current))?;
         ok(self.b.i_add(u32_, Some(next), probe, one))?;
         let probes = self.u32c(images::PROBES);
         let spent = ok(self.b.u_greater_than_equal(bool_, None, next, probes))?;
+        let outside = ok(self.b.logical_not(bool_, None, in_table))?;
         let stop = ok(self.b.logical_or(bool_, None, empty, hit))?;
+        let stop = ok(self.b.logical_or(bool_, None, stop, outside))?;
         let stop = ok(self.b.logical_or(bool_, None, stop, spent))?;
         ok(self.b.branch(cont))?;
         ok(self.b.begin_block(Some(cont)))?;
@@ -451,10 +459,22 @@ impl Emitter {
         let thirty = self.u32c(30);
         let number = ok(self.b.shift_right_logical(u32_, None, entry, thirty))?;
         let feedback = self.image_types().feedback;
+        let index = self.slot_in_range(index)?;
         let used = self.element(feedback, index)?;
         let one = self.u32c(1);
         ok(self.b.store(used, one, None, []))?;
         Ok((index, number))
+    }
+
+    /// `slot`, or 0 when it is past the descriptor arrays, which all have as many entries as the feedback buffer has
+    /// words: an index past an array's end reads whatever descriptor memory holds there and the GPU faults on it.
+    fn slot_in_range(&mut self, slot: Word) -> Result<Word, EmitError> {
+        let (u32_, bool_) = (self.t.u32_, self.t.bool_);
+        let feedback = self.image_types().feedback;
+        let count = self.words_in(feedback)?;
+        let inside = ok(self.b.u_less_than(bool_, None, slot, count))?;
+        let zero = self.u32c(0);
+        ok(self.b.select(u32_, None, inside, slot, zero))
     }
 
     fn sampler_handle(&mut self, words: [u32; 4], compare: bool) -> Result<Word, EmitError> {
@@ -469,6 +489,7 @@ impl Emitter {
         let entry = self.descriptor(1, key)?;
         let mask = self.u32c(images::SLOT_MASK);
         let slot = ok(self.b.bitwise_and(u32_, None, entry, mask))?;
+        let slot = self.slot_in_range(slot)?;
         let array = if compare {
             self.compare_samplers()
         } else {
