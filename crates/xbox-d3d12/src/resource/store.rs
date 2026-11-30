@@ -334,6 +334,7 @@ impl Resources {
             return Ok(false);
         }
         let (memory, desc) = (r.memory, r.desc);
+        let started = std::time::Instant::now();
         let image = match self.placed_image_of(memory, &desc) {
             Some(image) => image,
             None => {
@@ -342,6 +343,10 @@ impl Resources {
                 image
             }
         };
+        IMAGE_NANOS.fetch_add(
+            started.elapsed().as_nanos() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         if let Some(r) = self.items.get_mut(&id) {
             r.image = Some(image);
             r.deferred = false;
@@ -850,6 +855,16 @@ impl Resources {
     /// formats only.
     pub fn upload_texture(&self, id: ResourceId) -> Result<(), ResourceError> {
         TEXTURE_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let started = std::time::Instant::now();
+        let result = self.upload_texture_now(id);
+        READ_NANOS.fetch_add(
+            started.elapsed().as_nanos() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        result
+    }
+
+    fn upload_texture_now(&self, id: ResourceId) -> Result<(), ResourceError> {
         let r = self.texture(id)?;
         let (desc, image) = (&r.desc, r.image.as_ref().expect("checked"));
         if r.origin != Origin::Placed {
@@ -1375,6 +1390,16 @@ impl Batch {
 }
 
 static TEXTURE_READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static IMAGE_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static READ_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Time spent making images of deferred textures and reading textures from memory since the last call.
+pub fn take_texture_times() -> (std::time::Duration, std::time::Duration) {
+    let take = |a: &std::sync::atomic::AtomicU64| {
+        std::time::Duration::from_nanos(a.swap(0, std::sync::atomic::Ordering::Relaxed))
+    };
+    (take(&IMAGE_NANOS), take(&READ_NANOS))
+}
 
 /// Textures read from game memory into their images since the last call, for the submission timings.
 pub fn take_texture_reads() -> u64 {

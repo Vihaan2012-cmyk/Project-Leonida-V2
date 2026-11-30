@@ -196,10 +196,11 @@ impl ExecTimings {
     /// Each part's average time per submission, in milliseconds.
     pub fn summary(&self) -> String {
         let n = self.submissions.max(1);
+        let (made, read) = crate::resource::store::take_texture_times();
         let ms = |d: Duration| d.as_secs_f64() * 1000.0 / f64::from(n);
         format!(
             "{} submissions, ms each: prepare {:.2}, convert {:.2}, bindless {:.2}, memory {:.2}, record {:.2}, \
-             end {:.2}, submit {:.2}, gpu {:.2}, finish {:.2}, total {:.2}; uploads {:.1} MiB each; textures read from memory {:.1} each;              of prepare: pipeline waits {:.2}, placing {:.2}, making images {:.2}, written textures {:.2}, executor lock {:.2}, resources lock {:.2}, host writes {:.2};              of finish: feedback {:.2}, stale texels {:.2}, reclaim {:.2}",
+             end {:.2}, submit {:.2}, gpu {:.2}, finish {:.2}, total {:.2}; uploads {:.1} MiB each; textures read from memory {:.1} each;              of prepare: pipeline waits {:.2}, placing {:.2}, making images {:.2}, written textures {:.2}, executor lock {:.2}, resources lock {:.2}, host writes {:.2};              of finish: feedback {:.2}, stale texels {:.2}, reclaim {:.2};              texture images made {:.2}, texels read {:.2}",
             self.submissions,
             ms(self.prepare),
             ms(self.convert),
@@ -223,6 +224,8 @@ impl ExecTimings {
             ms(self.feedback),
             ms(self.stale),
             ms(self.reclaim),
+            ms(made),
+            ms(read),
         )
     }
 }
