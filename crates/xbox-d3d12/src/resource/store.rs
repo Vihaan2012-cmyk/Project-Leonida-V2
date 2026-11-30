@@ -172,8 +172,17 @@ pub struct Resources {
     at_memory: HashMap<u64, Vec<ResourceId>>,
 }
 
-/// Bytes of evicted images `Resources::parked` keeps at most.
-const PARKED_BYTES: u64 = 768 << 20;
+/// Bytes of evicted images `Resources::parked` keeps at most: 768 MiB, or `LEONIDA_PARKED_MB`.
+fn parked_bytes_most() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("LEONIDA_PARKED_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(768)
+            << 20
+    })
+}
 
 impl Resources {
     pub fn new(space: AddressSpace) -> Resources {
@@ -784,7 +793,7 @@ impl Resources {
         if self.images.release(handle) {
             self.parked_bytes += image.grant.size;
             self.parked.push_back((desc, image));
-            while self.parked_bytes > PARKED_BYTES
+            while self.parked_bytes > parked_bytes_most()
                 && let Some((_, old)) = self.parked.pop_front()
             {
                 self.parked_bytes -= old.grant.size;
