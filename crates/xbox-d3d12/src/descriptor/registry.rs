@@ -253,7 +253,7 @@ impl Registry {
         mut each: impl FnMut(Registration),
         mut released: impl FnMut(u32),
     ) {
-        if stride != SLOT_WORDS || base % (SLOT_WORDS as u64 * 4) != 0 {
+        if stride != SLOT_WORDS || !base.is_multiple_of(SLOT_WORDS as u64 * 4) {
             self.scan_textures_with(heap, stride, |_, r| each(r));
             return;
         }

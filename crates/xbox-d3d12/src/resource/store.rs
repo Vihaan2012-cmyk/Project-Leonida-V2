@@ -125,8 +125,22 @@ const KEY_END: u64 = 1 << 45;
 /// The first part of the window, under 4 GiB, kept for what must be there (descriptor heaps).
 const LOW_SIZE: u64 = 256 << 20;
 
-/// Host `(address, length)` runs behind each texture, by resource.
-type HostBehind = HashMap<ResourceId, Vec<(u64, u64)>>;
+mod sampled;
+
+/// Textures `HostIndex::fresh` holds at most.
+const FRESH_LIMIT: usize = 1 << 16;
+
+use self::sampled::{Spans, content_hash};
+
+/// The host memory behind the sampled placed textures (`AddressSpace::host_pieces`), as of the binding change
+/// count it was taken at: asking the address space again for every texture at every submission that wrote
+/// anything took milliseconds once a game held tens of thousands of textures.
+struct HostIndex {
+    changes: u64,
+    spans: Spans,
+    /// Sampled textures made since the pieces were taken, to be added.
+    fresh: Vec<ResourceId>,
+}
 
 pub struct Resources {
     space: Arc<Mutex<AddressSpace>>,
@@ -141,10 +155,12 @@ pub struct Resources {
     next: ResourceId,
     /// Placed textures whose image was made from their memory, by the game address of that memory.
     detiled: Mutex<BTreeSet<(u64, ResourceId)>>,
-    /// The host memory behind each sampled placed texture (`AddressSpace::host_pieces`), as of the binding change
-    /// count it was taken at: asking the address space again for every texture at every submission that wrote
-    /// anything took milliseconds once a game held tens of thousands of textures.
-    host_behind: Mutex<(u64, HostBehind)>,
+    host_behind: Mutex<HostIndex>,
+    /// Placed textures only sampled that have an image, by their memory.
+    sampled: Spans,
+    /// What the bytes of a sampled texture hashed to when its image was last made from them, for the ones it was
+    /// checked for: a rewrite of the same bytes does not make the image again.
+    content: Mutex<HashMap<ResourceId, u64>>,
     images: SharedImages,
     /// Images of evicted textures kept for the next texture made with the same description, oldest first: the
     /// world streams the same sizes and formats back in, and making an image took a millisecond.
@@ -184,7 +200,13 @@ impl Resources {
             items: HashMap::new(),
             next: 1,
             detiled: Mutex::new(BTreeSet::new()),
-            host_behind: Mutex::new((u64::MAX, HashMap::new())),
+            host_behind: Mutex::new(HostIndex {
+                changes: u64::MAX,
+                spans: Spans::default(),
+                fresh: Vec::new(),
+            }),
+            sampled: Spans::default(),
+            content: Mutex::new(HashMap::new()),
             images: SharedImages::default(),
             parked: std::collections::VecDeque::new(),
             parked_bytes: 0,
@@ -337,7 +359,42 @@ impl Resources {
                 gpu_written: false,
             },
         );
+        self.track_sampled(id);
         id
+    }
+
+    /// Keeps `sampled` right for `id` after its image came or went.
+    fn track_sampled(&mut self, id: ResourceId) {
+        self.forget_content(id);
+        let Some(r) = self.items.get(&id) else {
+            return;
+        };
+        if r.origin == Origin::Placed && r.image.is_some() && r.desc.detiles_for_sampling() {
+            let (memory, size) = (r.memory, r.size);
+            self.sampled.insert(memory, id, size);
+            let behind = self
+                .host_behind
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner);
+            if behind.fresh.len() >= FRESH_LIMIT {
+                // Nobody asked for the pieces for a long while: they are taken whole at the next ask.
+                behind.fresh.clear();
+                behind.changes = u64::MAX;
+            }
+            behind.fresh.push(id);
+        }
+    }
+
+    fn untrack_sampled(&mut self, memory: u64, id: ResourceId) {
+        self.sampled.remove(memory, id);
+        self.forget_content(id);
+    }
+
+    fn forget_content(&mut self, id: ResourceId) {
+        self.content
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&id);
     }
 
     /// Makes the image of a texture whose image was deferred, and reads its texels from memory. True when it made
@@ -374,6 +431,7 @@ impl Resources {
             r.image = Some(image);
             r.deferred = false;
         }
+        self.track_sampled(id);
         match self.upload_texture(id) {
             Ok(()) | Err(ResourceError::Unmapped(_)) => {}
             Err(e) => crate::com::note_once(format!(
@@ -690,6 +748,7 @@ impl Resources {
         let image = r.image.take()?;
         r.deferred = true;
         let (memory, handle, desc) = (r.memory, image.image, r.desc);
+        self.untrack_sampled(memory, id);
         if self.images.release(handle) {
             self.parked_bytes += image.grant.size;
             self.parked.push_back((desc, image));
@@ -778,6 +837,7 @@ impl Resources {
 
     pub fn destroy(&mut self, id: ResourceId) -> Result<(), ResourceError> {
         let r = self.items.remove(&id).ok_or(ResourceError::Unknown(id))?;
+        self.untrack_sampled(r.memory, id);
         self.unindex(id, r.address, r.memory);
         super::stale::forget(id);
         if self.inside.get(&r.address) == Some(&id) {
@@ -1018,10 +1078,7 @@ impl Resources {
             space.watch_writes(r.memory, r.size);
             space.mark_cold(r.memory, r.size);
             drop(space);
-            self.detiled
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert((r.memory, id));
+            self.note_detiled(r.memory, id);
         }
         Ok(())
     }
@@ -1130,26 +1187,19 @@ impl Resources {
         if !written.is_empty() {
             let detiled = self.detiled.lock().unwrap_or_else(PoisonError::into_inner);
             hit.extend(
-                detiled
-                    .iter()
-                    .filter(|(memory, id)| {
-                        let size = self.items.get(id).map_or(0, |r| r.size);
-                        overlaps(&written, *memory, memory + size)
-                    })
-                    .map(|&(_, id)| id),
+                self.sampled
+                    .overlapping(&written)
+                    .filter(|key| detiled.contains(key))
+                    .map(|(_, id)| id),
             );
         }
         GPU_HITS.fetch_add(hit.len() as u64, std::sync::atomic::Ordering::Relaxed);
         if !host_written.is_empty() {
             let host_written = merged_ranges(host_written.to_vec());
-            let sampled = || {
-                self.items.values().filter(|r| {
-                    r.origin == Origin::Placed && r.image.is_some() && r.desc.detiles_for_sampling()
-                })
-            };
-            let mut from_host: BTreeSet<ResourceId> = sampled()
-                .filter(|r| overlaps(&host_written, r.memory, r.memory + r.size))
-                .map(|r| r.id)
+            let mut from_host: BTreeSet<ResourceId> = self
+                .sampled
+                .overlapping(&host_written)
+                .map(|(_, id)| id)
                 .collect();
             let space = self.space();
             let changes = space.binding_changes();
@@ -1157,27 +1207,42 @@ impl Resources {
                 .host_behind
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            if behind.0 != changes {
-                *behind = (changes, HashMap::new());
-            }
-            for r in sampled() {
-                if from_host.contains(&r.id) {
-                    continue;
+            let pieces = |r: &Resource| -> Vec<(u64, u64)> {
+                space
+                    .host_pieces(r.memory, r.size)
+                    .into_iter()
+                    .map(|(_, host, len)| (host, len))
+                    .collect()
+            };
+            if behind.changes != changes {
+                behind.changes = changes;
+                behind.spans.clear();
+                behind.fresh.clear();
+                for (memory, id) in self.sampled.keys() {
+                    if let Some(r) = self.items.get(&id).filter(|r| r.memory == memory) {
+                        for (host, len) in pieces(r) {
+                            behind.spans.insert(host, id, len);
+                        }
+                    }
                 }
-                let pieces = behind.1.entry(r.id).or_insert_with(|| {
-                    space
-                        .host_pieces(r.memory, r.size)
-                        .into_iter()
-                        .map(|(_, host, len)| (host, len))
-                        .collect()
-                });
-                if pieces
-                    .iter()
-                    .any(|&(host, len)| overlaps(&host_written, host, host + len))
-                {
-                    from_host.insert(r.id);
+            } else {
+                for id in std::mem::take(&mut behind.fresh) {
+                    if let Some(r) = self.items.get(&id) {
+                        for (host, len) in pieces(r) {
+                            behind.spans.insert(host, id, len);
+                        }
+                    }
                 }
             }
+            from_host.extend(
+                behind
+                    .spans
+                    .overlapping(&host_written)
+                    .filter_map(|(_, id)| {
+                        let r = self.items.get(&id)?;
+                        self.sampled.contains(r.memory, id).then_some(id)
+                    }),
+            );
             drop(behind);
             drop(space);
             let host_written = &host_written[..];
@@ -1189,8 +1254,8 @@ impl Resources {
             hit.extend(from_host);
         }
         hit.into_iter()
-            .filter(|&id| match self.upload_texture(id) {
-                Ok(()) => true,
+            .filter(|&id| match self.refresh_texture(id) {
+                Ok(made) => made,
                 Err(e) => {
                     crate::com::note_once(format!(
                         "a texture whose memory was written could not be made again: {e}"
@@ -1199,6 +1264,78 @@ impl Resources {
                 }
             })
             .count()
+    }
+
+    /// Records that the image of `id` was made from the texels at `memory`.
+    fn note_detiled(&self, memory: u64, id: ResourceId) {
+        self.detiled
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert((memory, id));
+        self.content
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&id);
+    }
+
+    /// A hash of the bytes of a sampled texture's memory, `None` when they cannot be read whole.
+    fn memory_hash(&self, r: &Resource) -> Option<u64> {
+        if super::host::backed(r.memory, r.size, false) {
+            // SAFETY: checked to be committed, readable host memory, `size` bytes long.
+            Some(content_hash(unsafe {
+                std::slice::from_raw_parts(r.memory as *const u8, r.size as usize)
+            }))
+        } else {
+            self.gather(r.memory, r.size)
+                .map(|bytes| content_hash(&bytes))
+        }
+    }
+
+    /// Makes the image of `id` again from its memory, unless the image was made from the very bytes that are there
+    /// now: a rewrite of the same texels, or a write over memory beside the texture in the same page, costs a hash
+    /// and not a detile and an upload. True when it was made again.
+    fn refresh_texture(&self, id: ResourceId) -> Result<bool, ResourceError> {
+        let Some(r) = self.items.get(&id) else {
+            return self.upload_texture(id).map(|()| true);
+        };
+        if r.origin != Origin::Placed
+            || r.image.is_none()
+            || r.gpu_written
+            || !r.desc.detiles_for_sampling()
+        {
+            return self.upload_texture(id).map(|()| true);
+        }
+        // Writes after this point are news at the next refresh, as they are after a read for an upload.
+        self.space().rebase_writes(r.memory, r.size);
+        let Some(hash) = self.memory_hash(r) else {
+            return self.upload_texture(id).map(|()| true);
+        };
+        let same = self
+            .content
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&id)
+            == Some(&hash);
+        if same {
+            let mut space = self.space();
+            space.watch_writes(r.memory, r.size);
+            space.mark_cold(r.memory, r.size);
+            return Ok(false);
+        }
+        self.upload_texture(id)?;
+        // The memory is only taken as what the image holds if it did not change while the image was made.
+        let after = self
+            .items
+            .get(&id)
+            .filter(|r| r.image.is_some())
+            .and_then(|r| self.memory_hash(r));
+        let mut content = self.content.lock().unwrap_or_else(PoisonError::into_inner);
+        if after == Some(hash) {
+            content.insert(id, hash);
+        } else {
+            content.remove(&id);
+        }
+        Ok(true)
     }
 
     /// The first few times host writes arrive, notes every texture over them and whether it is made again, so a
@@ -1500,6 +1637,7 @@ fn merged_ranges(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
 }
 
 /// Whether `lo..hi` overlaps any of `sorted` (from `merged_ranges`).
+#[cfg(test)]
 fn overlaps(sorted: &[(u64, u64)], lo: u64, hi: u64) -> bool {
     let at = sorted.partition_point(|&(_, end)| end <= lo);
     sorted.get(at).is_some_and(|&(start, _)| start < hi)
@@ -1527,3 +1665,6 @@ mod overlap_tests {
         assert!(!overlaps(&[], 0, 1));
     }
 }
+
+#[cfg(test)]
+mod refresh_tests;
