@@ -334,37 +334,63 @@ impl Assembly {
         }
     }
 
+    /// The title let `id` go: it goes at the start of the next submission, when no earlier one is running. Waiting
+    /// on the title's thread for the submission running then held the submitting thread ~80 ms a submission while
+    /// the world streamed, as each release took the submission lock in turn.
     pub(super) fn release_resource(&self, id: ResourceId) {
-        // Waits for a submission that may still be using the resource.
-        let _exec = self.exec.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(filter) = hooks::content_filter() {
-            filter.on_release(FilterId(u64::from(id)));
+        self.pending_releases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(id);
+    }
+
+    /// Lets go every resource released since the last call. The caller holds the submission lock.
+    pub(super) fn drain_releases(&self) {
+        let ids = std::mem::take(
+            &mut *self
+                .pending_releases
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        if ids.is_empty() {
+            return;
         }
-        let image: Option<vk::Image> = self
-            .resources()
-            .get(id)
-            .and_then(|r| r.image.as_ref().map(|i| i.image));
+        if let Some(filter) = hooks::content_filter() {
+            for &id in &ids {
+                filter.on_release(FilterId(u64::from(id)));
+            }
+        }
         let mut resources = self.resources();
-        if image.is_some() {
-            // Bindless slots written from the title's descriptors keep naming the texture after the title lets it go;
-            // on the console a stale descriptor reads whatever memory is there, here it read the destroyed image
-            // (READ_INVALID in a mesh shader) and the device was lost. They hold the fallbacks until written again.
-            // A texture that shares its image with another gives its slots up too: they stay this one's, and when
-            // the other lets the image go it finds only its own.
-            let slots = self
-                .bindless
-                .slots_of(&std::collections::HashSet::from([id]));
+        let images: Vec<(ResourceId, vk::Image)> = ids
+            .iter()
+            .filter_map(|&id| {
+                resources
+                    .get(id)
+                    .and_then(|r| r.image.as_ref().map(|i| (id, i.image)))
+            })
+            .collect();
+        // Bindless slots written from the title's descriptors keep naming the texture after the title lets it go;
+        // on the console a stale descriptor reads whatever memory is there, here it read the destroyed image
+        // (READ_INVALID in a mesh shader) and the device was lost. They hold the fallbacks until written again.
+        // A texture that shares its image with another gives its slots up too: they stay this one's, and when
+        // the other lets the image go it finds only its own.
+        let with_images: std::collections::HashSet<ResourceId> =
+            images.iter().map(|&(id, _)| id).collect();
+        if !with_images.is_empty() {
+            let slots = self.bindless.slots_of(&with_images);
             if !slots.is_empty() {
                 self.bindless.evict_slots(&slots);
             }
         }
-        if let Some(image) = image
-            && !resources.image_is_shared(id)
-        {
-            self.bindless.audit_destroyed(image, "released");
-            self.views.forget(image);
+        for (id, image) in images {
+            if !resources.image_is_shared(id) {
+                self.bindless.audit_destroyed(image, "released");
+                self.views.forget(image);
+            }
         }
-        let _ = resources.destroy(id);
+        for id in ids {
+            let _ = resources.destroy(id);
+        }
     }
 
     /// A one-texel grey texture standing in for a texture the content filter hides.

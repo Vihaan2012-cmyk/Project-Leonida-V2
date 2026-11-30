@@ -969,6 +969,7 @@ impl Assembly {
         };
         let mut exec = self.exec.lock().unwrap_or_else(PoisonError::into_inner);
         let locked = begun.elapsed();
+        self.drain_releases();
         exec.spill.reset();
         let filter = hooks::content_filter();
         let mut resources = self.resources();

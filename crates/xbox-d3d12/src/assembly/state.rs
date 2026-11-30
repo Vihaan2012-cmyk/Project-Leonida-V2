@@ -307,6 +307,8 @@ pub struct Assembly {
     /// Game memory Leonida's own code wrote for the title since the last submission (`host_wrote`), marked dirty
     /// by the next one before the images of detiled textures there are made again.
     pub(super) pending_writes: Mutex<Vec<(u64, u64)>>,
+    /// Resources the title let go, let go at the start of the next submission (`release_resource`).
+    pub(super) pending_releases: Mutex<Vec<ResourceId>>,
     /// The textures views from addresses named (`place_address_texture`), by address: the description seen there
     /// and the texture this layer placed for it, or none when a resource of the title's covers the address.
     pub(super) address_textures: Mutex<AddressTextures>,
@@ -497,6 +499,7 @@ impl Assembly {
             pending_hot: Mutex::new(Vec::new()),
             pending_transitions: Mutex::new(Vec::new()),
             pending_writes: Mutex::new(Vec::new()),
+            pending_releases: Mutex::new(Vec::new()),
             address_textures: Mutex::new(AddressTextures::default()),
             pending_uploads: Mutex::new(Vec::new()),
             latest_token: std::sync::atomic::AtomicU64::new(0),
