@@ -273,6 +273,9 @@ pub struct Assembly {
     /// resource lock they would otherwise take is held through each submission's GPU wait, and the title makes
     /// views on its UI and render threads every frame.
     pub(super) pending_hot: Mutex<Vec<(u64, u64)>>,
+    /// The initial states of images made since the last submission, recorded at its start: each took a submission
+    /// and a wait of its own under the executor's lock, and the world's streaming made thousands.
+    pub(super) pending_transitions: Mutex<Vec<(ResourceId, crate::execute::ImageRef, u32)>>,
     /// Game memory Leonida's own code wrote for the title since the last submission (`host_wrote`), marked dirty
     /// by the next one before the images of detiled textures there are made again.
     pub(super) pending_writes: Mutex<Vec<(u64, u64)>>,
@@ -464,6 +467,7 @@ impl Assembly {
             neutral: Mutex::new(None),
             uploaded: Mutex::new(std::collections::HashSet::new()),
             pending_hot: Mutex::new(Vec::new()),
+            pending_transitions: Mutex::new(Vec::new()),
             pending_writes: Mutex::new(Vec::new()),
             address_textures: Mutex::new(AddressTextures::default()),
             pending_uploads: Mutex::new(Vec::new()),

@@ -622,21 +622,6 @@ fn merge_ranges(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
 }
 
 impl Assembly {
-    /// Records `record` into a command buffer, submits it on the main queue and waits for it.
-    pub(super) fn run_commands<R>(
-        &self,
-        pool: vk::CommandPool,
-        fence: vk::Fence,
-        record: impl FnOnce(vk::CommandBuffer) -> R,
-    ) -> Result<R, vk::Result> {
-        let mut submission = Submission::new(self, pool);
-        let cb = submission.begin()?;
-        let value = record(cb);
-        submission.finish(cb, fence)?;
-        submission.wait(fence)?;
-        Ok(value)
-    }
-
     /// Texels the title wrote into placed texture memory reach the image before the GPU reads it: at each
     /// transition out of a copy destination or an undefined state.
     /// Makes the deferred images of the textures this submission uses: those its copies and barriers name and
@@ -1055,6 +1040,7 @@ impl Assembly {
         let recording = Instant::now();
         let sent = (|| -> Result<(), vk::Result> {
             let mut cb = submission.begin()?;
+            self.record_initial_states(&resources, cb);
             crate::execute::gpu_timer::start(&self.gpu.ctx.device, &self.gpu.ctx.properties, cb);
             let at = crate::execute::gpu_timer::begin(&self.gpu.ctx.device, cb, || {
                 "uploads of game memory".to_string()

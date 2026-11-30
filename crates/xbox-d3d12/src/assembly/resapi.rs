@@ -179,26 +179,46 @@ impl Assembly {
             && state != 0
             && state != 0xFFFF_FFFF
         {
-            self.transition_to(image, state);
+            // A new image is in `GENERAL`; the title's initial state may mean another layout, set at the start of
+            // the next submission.
+            self.pending_transitions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((id, image, state));
         }
         Ok(id)
     }
 
-    /// A new image is in `GENERAL`; the title's initial state may mean another layout.
-    fn transition_to(&self, image: ImageRef, state: u32) {
-        let barriers = [Barrier::Transition {
-            resource: ReplayResource::Image(image),
-            subresource: None,
-            before: 0,
-            after: super::bridge::adjust_state(state),
-        }];
-        let exec = self.exec.lock().unwrap_or_else(|e| e.into_inner());
-        let result = self.run_commands(exec.pool, exec.fence, |cb| {
-            // SAFETY: `cb` is recording and outside a rendering scope.
+    /// Records the initial states of the images made since the last submission whose resources still hold them.
+    pub(super) fn record_initial_states(
+        &self,
+        resources: &crate::resource::Resources,
+        cb: vk::CommandBuffer,
+    ) {
+        let pending = std::mem::take(
+            &mut *self
+                .pending_transitions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        let barriers: Vec<Barrier> = pending
+            .into_iter()
+            .filter(|(id, image, _)| {
+                resources
+                    .get(*id)
+                    .and_then(|r| r.image.as_ref())
+                    .is_some_and(|i| i.image == image.image)
+            })
+            .map(|(_, image, state)| Barrier::Transition {
+                resource: ReplayResource::Image(image),
+                subresource: None,
+                before: 0,
+                after: super::bridge::adjust_state(state),
+            })
+            .collect();
+        if !barriers.is_empty() {
+            // SAFETY: `cb` is recording and outside a rendering scope; the images are alive.
             unsafe { barrier::record(&self.gpu.ctx.device, cb, &barriers) };
-        });
-        if let Err(e) = result {
-            crate::com::note_once(format!("an initial resource state could not be set: {e}"));
         }
     }
 
