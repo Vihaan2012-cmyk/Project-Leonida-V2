@@ -67,3 +67,28 @@ fn render_targets_and_depth_buffers_are_created() {
         c.destroy(h);
     }
 }
+
+#[test]
+fn gathered_uploads_reach_every_image() {
+    for gpu in &TestGpu::open_all() {
+        let h = &gpu.handles;
+        let desc = ResourceDesc::texture_2d(dxgi::R8G8B8A8_UNORM, 19, 7, 2);
+        let (a, b) = (GpuImage::create(h, &desc).unwrap(), GpuImage::create(h, &desc).unwrap());
+        let rows = |seed: u32, mip: u32| -> Vec<u8> {
+            let (w, hgt) = ((19 >> mip).max(1), (7 >> mip).max(1));
+            (0..w * hgt * 4).map(|i| (i * 7 + seed * 31 + mip) as u8).collect()
+        };
+        gather_uploads();
+        a.upload_all(h, &[(0, 0, rows(1, 0)), (1, 0, rows(1, 1))]).unwrap();
+        b.upload_all(h, &[(0, 0, rows(2, 0)), (1, 0, rows(2, 1))]).unwrap();
+        flush_uploads(h).unwrap();
+        for (image, seed) in [(&a, 1), (&b, 2)] {
+            for mip in 0..2 {
+                let want = rows(seed, mip);
+                assert_eq!(image.download(h, mip, 0, want.len()).unwrap(), want, "{}", gpu.name());
+            }
+        }
+        a.destroy(h);
+        b.destroy(h);
+    }
+}

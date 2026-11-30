@@ -16,9 +16,12 @@ const ALIGN: usize = 48;
 const DEFERRED_BYTES: usize = 256 << 20;
 
 /// Texel uploads gathered on this thread to go up in one submission (`gather_uploads`, `flush_uploads`).
+/// The texel bytes go straight into the staging buffer they are copied to the images from: gathered in memory of
+/// our own first, they were copied once more into it at every submission.
 #[derive(Default)]
 struct Deferred {
-    bytes: Vec<u8>,
+    staging: Option<Staging>,
+    len: usize,
     copies: Vec<(vk::Image, Vec<vk::BufferImageCopy>)>,
     /// New images to take from `UNDEFINED` to `GENERAL` before the copies.
     layouts: Vec<(vk::Image, vk::ImageSubresourceRange)>,
@@ -38,6 +41,8 @@ pub fn gather_uploads() {
 /// A host-visible buffer texel uploads are copied from, kept between submissions: making and freeing one for
 /// every submission was most of the time a submission spent on the textures it read.
 pub struct Staging {
+    /// The device the buffer belongs to: a kept one is only handed to the same device.
+    device: vk::Device,
     buffer: vk::Buffer,
     memory: vk::DeviceMemory,
     mapped: *mut u8,
@@ -59,14 +64,17 @@ impl Staging {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
         if let Some(kept) = kept {
-            if kept.size >= size {
+            if kept.device == h.device.handle() && kept.size >= size {
                 return Ok(kept);
             }
-            GpuImage::drop_staging(h, kept.buffer, kept.memory);
+            if kept.device == h.device.handle() {
+                GpuImage::drop_staging(h, kept.buffer, kept.memory);
+            }
         }
         let size = size.max(16 << 20).next_power_of_two();
         let (buffer, memory, mapped) = GpuImage::staging(h, size)?;
         Ok(Staging {
+            device: h.device.handle(),
             buffer,
             memory,
             mapped,
@@ -81,7 +89,9 @@ impl Staging {
             return;
         }
         let mut kept = STAGING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(old) = kept.replace(self) {
+        if let Some(old) = kept.replace(self)
+            && old.device == h.device.handle()
+        {
             GpuImage::drop_staging(h, old.buffer, old.memory);
         }
     }
@@ -91,11 +101,21 @@ impl Staging {
 pub struct Gathered(Option<Deferred>);
 
 pub fn take_gathered() -> Gathered {
-    Gathered(
-        DEFERRED
-            .with(|d| d.borrow_mut().take())
-            .filter(|d| !(d.copies.is_empty() && d.layouts.is_empty())),
-    )
+    Gathered(DEFERRED.with(|d| d.borrow_mut().take()))
+}
+
+impl Gathered {
+    /// Gives the staging buffer back when nothing was gathered into it.
+    fn nothing(self, h: &Handles) -> Option<Deferred> {
+        let deferred = self.0?;
+        if deferred.copies.is_empty() && deferred.layouts.is_empty() {
+            if let Some(staging) = deferred.staging {
+                staging.give_back(h);
+            }
+            return None;
+        }
+        Some(deferred)
+    }
 }
 
 /// Records the gathered uploads at the start of `command`, before anything that samples the images. The staging
@@ -105,13 +125,12 @@ pub fn record_gathered(
     command: vk::CommandBuffer,
     gathered: Gathered,
 ) -> Result<Option<Staging>, ImageError> {
-    let Some(deferred) = gathered.0 else {
+    let Some(mut deferred) = gathered.nothing(h) else {
         return Ok(None);
     };
-    let staging = Staging::take(h, deferred.bytes.len().max(1) as u64)?;
-    // SAFETY: `mapped` is a mapping of at least `bytes.len()` bytes, not in use by the GPU.
-    unsafe {
-        std::ptr::copy_nonoverlapping(deferred.bytes.as_ptr(), staging.mapped, deferred.bytes.len())
+    let staging = match deferred.staging.take() {
+        Some(staging) => staging,
+        None => Staging::take(h, 1)?,
     };
     record_copies(&h.device, command, staging.buffer, &deferred);
     // SAFETY: as in `record_copies`; makes the copies visible to the commands after them.
@@ -181,13 +200,12 @@ fn record_copies(
 
 /// Sends the uploads gathered since `gather_uploads` in one submission, waits for it, and stops gathering.
 pub fn flush_uploads(h: &Handles) -> Result<(), ImageError> {
-    let Gathered(Some(deferred)) = take_gathered() else {
+    let Some(mut deferred) = take_gathered().nothing(h) else {
         return Ok(());
     };
-    let staging = Staging::take(h, deferred.bytes.len().max(1) as u64)?;
-    // SAFETY: `mapped` is a mapping of at least `bytes.len()` bytes, not in use by the GPU.
-    unsafe {
-        std::ptr::copy_nonoverlapping(deferred.bytes.as_ptr(), staging.mapped, deferred.bytes.len())
+    let staging = match deferred.staging.take() {
+        Some(staging) => staging,
+        None => Staging::take(h, 1)?,
     };
     let result = submit_on(h, |device, command| {
         record_copies(device, command, staging.buffer, &deferred)
@@ -711,10 +729,15 @@ impl GpuImage {
         parts: &[(u32, u32, Vec<u8>)],
         total: usize,
     ) -> Result<bool, ImageError> {
+        // Room for every part at its aligned offset.
+        let room = total + parts.len() * ALIGN;
+        if room > DEFERRED_BYTES {
+            return Ok(false);
+        }
         let full = DEFERRED.with(|d| {
             d.borrow()
                 .as_ref()
-                .map(|d| !d.copies.is_empty() && d.bytes.len() + total > DEFERRED_BYTES)
+                .map(|d| !d.copies.is_empty() && d.len + room > DEFERRED_BYTES)
         });
         match full {
             None => return Ok(false),
@@ -724,14 +747,26 @@ impl GpuImage {
             }
             Some(false) => {}
         }
+        let needs_staging = DEFERRED.with(|d| d.borrow().as_ref().is_some_and(|d| d.staging.is_none()));
+        if needs_staging {
+            let staging = Staging::take(h, DEFERRED_BYTES as u64)?;
+            DEFERRED.with(|d| {
+                if let Some(d) = d.borrow_mut().as_mut() {
+                    d.staging = Some(staging);
+                }
+            });
+        }
         DEFERRED.with(|d| {
             let mut d = d.borrow_mut();
             let d = d.as_mut().expect("gathering");
+            let mapped = d.staging.as_ref().expect("taken above").mapped;
             let mut regions = Vec::with_capacity(parts.len());
             for (mip, layer, rows) in parts {
-                let at = d.bytes.len();
-                d.bytes.extend_from_slice(rows);
-                d.bytes.resize(d.bytes.len().next_multiple_of(ALIGN), 0);
+                let at = d.len;
+                // SAFETY: the staging buffer holds `DEFERRED_BYTES`, past `at + rows.len()` (checked above), and
+                // the GPU reads none of it until the gathered copies are recorded.
+                unsafe { std::ptr::copy_nonoverlapping(rows.as_ptr(), mapped.add(at), rows.len()) };
+                d.len = (at + rows.len()).next_multiple_of(ALIGN);
                 regions.push(
                     vk::BufferImageCopy::default()
                         .buffer_offset(at as u64)
