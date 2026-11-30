@@ -679,6 +679,7 @@ impl Assembly {
         static TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         static QUEUE: std::sync::Mutex<SweepQueue> = std::sync::Mutex::new(SweepQueue::new());
         let tick = TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        resources.set_tick(tick);
         let used = self.bindless.take_feedback();
         for id in self.bindless.owners_of(&used) {
             resources.mark_used(id, tick);

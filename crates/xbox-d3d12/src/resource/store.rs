@@ -158,6 +158,12 @@ pub struct Resources {
     /// Textures read while only part of their memory was mapped, with the bytes mapped then: read again once more
     /// is. The loading screen's layers were read as their tiles streamed in and kept the zeros of the rest.
     partial: Mutex<(BTreeMap<ResourceId, u64>, ResourceId)>,
+    /// Textures whose memory was written while no program had used them for a while: read again once one does.
+    /// Reading every written texture at once cost the world's submissions 30-45 ms each, movie planes no frame
+    /// showed among them.
+    stale: Mutex<BTreeSet<ResourceId>>,
+    /// The submission count `mark_used` stamps textures with (`set_tick`).
+    tick: std::sync::atomic::AtomicU64,
     host_behind: Mutex<HostIndex>,
     /// Placed textures only sampled that have an image, by their memory.
     sampled: Spans,
@@ -213,6 +219,8 @@ impl Resources {
             next: 1,
             detiled: Mutex::new(BTreeSet::new()),
             partial: Mutex::new((BTreeMap::new(), 0)),
+            stale: Mutex::new(BTreeSet::new()),
+            tick: std::sync::atomic::AtomicU64::new(0),
             host_behind: Mutex::new(HostIndex {
                 changes: u64::MAX,
                 spans: Spans::default(),
@@ -749,6 +757,11 @@ impl Resources {
         if let Some(r) = self.items.get_mut(&id) {
             r.gpu_written = true;
         }
+    }
+
+    /// The submission count textures are stamped with as programs use them.
+    pub fn set_tick(&self, tick: u64) {
+        self.tick.store(tick, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn mark_used(&mut self, id: ResourceId, tick: u64) {
@@ -1380,7 +1393,9 @@ impl Resources {
             );
             hit.extend(from_host);
         }
-        hit.into_iter()
+        let ready = self.split_stale(hit);
+        ready
+            .into_iter()
             .filter(|&id| match self.refresh_texture(id) {
                 Ok(made) => made,
                 Err(e) => {
@@ -1391,6 +1406,38 @@ impl Resources {
                 }
             })
             .count()
+    }
+
+    /// Of the textures whose memory was written, those to read now: every one a program used in the last few
+    /// submissions or that no feedback covers, and those left stale earlier that a program used since. The others
+    /// wait in `stale`.
+    fn split_stale(&self, written: BTreeSet<ResourceId>) -> Vec<ResourceId> {
+        const RECENT: u64 = 2;
+        let now = self.tick.load(std::sync::atomic::Ordering::Relaxed);
+        let idle = |r: &Resource| r.last_used != 0 && now.saturating_sub(r.last_used) > RECENT;
+        let mut stale = self.stale.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut ready = Vec::with_capacity(written.len());
+        for id in written {
+            match self.items.get(&id) {
+                Some(r) if idle(r) => {
+                    stale.insert(id);
+                }
+                _ => {
+                    stale.remove(&id);
+                    ready.push(id);
+                }
+            }
+        }
+        stale.retain(|id| match self.items.get(id) {
+            Some(r) if idle(r) => true,
+            Some(_) => {
+                ready.push(*id);
+                false
+            }
+            None => false,
+        });
+        STALE_LEFT.store(stale.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        ready
     }
 
     /// Records that the image of `id` was made from the texels at `memory`.
@@ -1735,6 +1782,14 @@ impl Batch {
 }
 
 static TEXTURE_READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Textures left stale after the last refresh, waiting for a program to use them.
+static STALE_LEFT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many textures wait stale for a program to use them.
+pub fn stale_left() -> u64 {
+    STALE_LEFT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Textures made again for memory the GPU wrote, and for memory the host wrote.
 static GPU_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static HOST_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
