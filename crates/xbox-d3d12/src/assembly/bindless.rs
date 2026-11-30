@@ -11,16 +11,25 @@ use std::sync::Mutex;
 use ash::vk;
 use shader_translate::images::{self, Number, View};
 
+use self::ledger::{Bindings, Ledger};
 use super::gpu::Gpu;
 use super::views::ViewCache;
 use crate::com;
 use crate::descriptor::Descriptors;
+use crate::descriptor::fasthash::FastSet;
 use crate::descriptor::gfx10::ImageType;
 use crate::descriptor::registry::TextureEntry;
 use crate::descriptor::vulkan::{SamplerParams, ViewInfo, sampler_params};
 use crate::pipeline::bindless_bindings;
 use crate::resource::image::GpuImage;
 use crate::resource::{Resource, ResourceId, Resources, desc};
+
+/// A descriptor write: binding, array element, type, and what it holds.
+type Info = (u32, u32, vk::DescriptorType, vk::DescriptorImageInfo);
+
+mod ledger;
+#[cfg(test)]
+mod ledger_tests;
 
 struct TableBuffer {
     buffer: vk::Buffer,
@@ -95,6 +104,9 @@ fn note_unresolved(resources: &Resources, entry: &TextureEntry) {
     ));
 }
 
+/// Feedback words tested together for being all zero.
+const FEEDBACK_BLOCK: usize = 64;
+
 /// Unplaced descriptors kept between updates at most (`Bindless::take_unplaced`).
 const UNPLACED_LIMIT: usize = 4096;
 
@@ -111,11 +123,8 @@ struct State {
     feedback: Option<TableBuffer>,
     /// Slots whose texture's image was let go (`evict_slots`): they show the fallback and are not made again until
     /// a program uses them (`revive`).
-    evicted: std::collections::HashSet<u32>,
-    /// The resource whose image each written slot holds. Feedback marks it, and eviction resets exactly its slots:
-    /// the title places textures again over the same memory, so the resource an address finds now is not always the
-    /// one a slot was written with.
-    owners: std::collections::HashMap<u32, ResourceId>,
+    evicted: FastSet<u32>,
+    ledger: Ledger,
     made_samplers: Vec<vk::Sampler>,
 }
 
@@ -232,21 +241,40 @@ impl Bindless {
     /// Points `slots` at the fallbacks now, before their texture's image is let go; once a program uses one again
     /// (`revive`) it is pending and written again when its texture has an image.
     pub fn evict_slots(&self, slots: &[u32]) {
-        self.write_fallbacks(slots);
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        for &slot in slots {
-            state.owners.remove(&slot);
-            state.evicted.insert(slot);
-        }
+        self.give_back(&mut state, slots);
+        state.evicted.extend(slots.iter().copied());
     }
 
-    fn write_fallbacks(&self, slots: &[u32]) {
+    /// Sets the bindings `slots` hold real views in back to the fallbacks. Bindings never written hold them
+    /// already.
+    fn give_back(&self, state: &mut State, slots: &[u32]) {
+        let mut infos = Vec::new();
+        for &slot in slots {
+            let bindings = state.ledger.clear(slot);
+            self.fallbacks_for(slot, &bindings, &mut infos);
+        }
+        self.write_infos(&infos);
+    }
+
+    fn fallbacks_for(&self, slot: u32, bindings: &Bindings, out: &mut Vec<Info>) {
         let Some(fallback) = &self.fallback else {
             return;
         };
-        let mut infos = Vec::new();
-        for &slot in slots {
-            fallback.writes_at(slot, &mut infos);
+        if bindings.as_slice().is_empty() {
+            return;
+        }
+        let mut all = Vec::new();
+        fallback.writes_at(slot, &mut all);
+        out.extend(
+            all.into_iter()
+                .filter(|(binding, ..)| bindings.contains(*binding)),
+        );
+    }
+
+    fn write_infos(&self, infos: &[Info]) {
+        if infos.is_empty() {
+            return;
         }
         let image_infos: Vec<[vk::DescriptorImageInfo; 1]> =
             infos.iter().map(|(_, _, _, i)| [*i]).collect();
@@ -271,10 +299,9 @@ impl Bindless {
     /// that takes one may leave it unwritten while its texture has no image, and the image the slot held before is
     /// let go without the slot being known to name it.
     pub fn forget_textures(&self, slots: &[u32]) {
-        self.write_fallbacks(slots);
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.give_back(&mut state, slots);
         for slot in slots {
-            state.owners.remove(slot);
             state.evicted.remove(slot);
         }
     }
@@ -282,21 +309,13 @@ impl Bindless {
     /// The resources whose images `slots` hold.
     pub fn owners_of(&self, slots: &[u32]) -> Vec<ResourceId> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        slots
-            .iter()
-            .filter_map(|s| state.owners.get(s).copied())
-            .collect()
+        state.ledger.owners_of(slots)
     }
 
     /// The slots that hold the image of one of `ids`.
     pub fn slots_of(&self, ids: &std::collections::HashSet<ResourceId>) -> Vec<u32> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state
-            .owners
-            .iter()
-            .filter(|(_, owner)| ids.contains(owner))
-            .map(|(slot, _)| *slot)
-            .collect()
+        state.ledger.slots_of(ids)
     }
 
     /// Lets evicted slots that programs used be made again.
@@ -322,10 +341,15 @@ impl Bindless {
         // SAFETY: the mapping holds `capacity` bytes of host-coherent memory, and no submitted work writes it now.
         let words = unsafe { std::slice::from_raw_parts_mut(table.ptr as *mut u32, count) };
         let mut used = Vec::new();
-        for (index, word) in words.iter_mut().enumerate() {
-            if *word != 0 {
-                used.push(index as u32);
-                *word = 0;
+        for (chunk, block) in words.chunks_mut(FEEDBACK_BLOCK).enumerate() {
+            if block.iter().fold(0, |any, &word| any | word) == 0 {
+                continue;
+            }
+            for (offset, word) in block.iter_mut().enumerate() {
+                if *word != 0 {
+                    used.push((chunk * FEEDBACK_BLOCK + offset) as u32);
+                    *word = 0;
+                }
             }
         }
         used
@@ -530,7 +554,7 @@ impl Bindless {
         stand_in: &dyn Fn(&Resource) -> Option<ResourceId>,
     ) -> Result<(), vk::Result> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let mut infos: Vec<(u32, u32, vk::DescriptorType, vk::DescriptorImageInfo)> = Vec::new();
+        let mut infos: Vec<Info> = Vec::new();
         let pending = std::mem::take(&mut state.pending_textures);
         let mut retry = Vec::new();
         for index in pending {
@@ -641,11 +665,8 @@ impl Bindless {
                     continue;
                 }
             };
-            if let Some(fallback) = &self.fallback {
-                fallback.writes_at(index, &mut infos);
-            }
-            state.owners.insert(index, resource.id);
-            infos.push((
+            let mut real: Vec<Info> = Vec::with_capacity(3);
+            real.push((
                 images::binding(view_kind, entry.number),
                 index,
                 vk::DescriptorType::SAMPLED_IMAGE,
@@ -657,7 +678,7 @@ impl Bindless {
                 && resource.desc.has_flag(desc::ALLOW_UNORDERED_ACCESS)
                 && let Some(storage) = self.storage_view(views, gpu_image, &info, aspect)
             {
-                infos.push((
+                real.push((
                     images::storage_binding(view_kind, entry.number),
                     index,
                     vk::DescriptorType::STORAGE_IMAGE,
@@ -681,7 +702,7 @@ impl Bindless {
                         vk::Format::R32_UINT
                     };
                     if let Some(view) = self.storage_view(views, gpu_image, &atomic, aspect) {
-                        infos.push((
+                        real.push((
                             images::atomic_binding(view_kind, wide),
                             index,
                             vk::DescriptorType::STORAGE_IMAGE,
@@ -692,6 +713,13 @@ impl Bindless {
                     }
                 }
             }
+            let mut bindings = Bindings::default();
+            for (binding, ..) in &real {
+                bindings.push(*binding);
+            }
+            let stale = state.ledger.write(index, resource.id, bindings);
+            self.fallbacks_for(index, &stale, &mut infos);
+            infos.extend(real);
         }
         retry.truncate(1 << 16);
         state.pending_textures = retry;
