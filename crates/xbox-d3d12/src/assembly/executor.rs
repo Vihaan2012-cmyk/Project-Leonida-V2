@@ -921,11 +921,13 @@ impl Assembly {
         exec.spill.reset();
         let filter = hooks::content_filter();
         let mut resources = self.resources();
+        let locking = begun.elapsed() - waits - placing;
         let materializing = Instant::now();
         crate::resource::image::gather_uploads();
         self.materialize_used(&mut resources, lists);
         self.refresh_placed_textures(&resources, lists);
         let materialize = materializing.elapsed();
+        let hosting = Instant::now();
         let mut host_writes = std::mem::take(
             &mut *self
                 .pending_writes
@@ -972,6 +974,7 @@ impl Assembly {
                 ));
             }
         }
+        let host = hosting.elapsed();
         let rewriting = Instant::now();
         resources.refresh_written_in(&ranges);
         resources.refresh_small();
@@ -1148,6 +1151,8 @@ impl Assembly {
         t.placing += placing;
         t.materialize += materialize;
         t.rewritten += rewritten;
+        t.locking += locking;
+        t.host += host;
         t.feedback += feedback;
         t.stale += stale;
         t.reclaim += reclaim;
