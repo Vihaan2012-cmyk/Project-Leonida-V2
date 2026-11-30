@@ -40,26 +40,21 @@ fn plane_at(set: u32, plane: usize) -> usize {
 }
 
 /// Tells the device of a plane written, at its address and at the other views of the same memory the GPU reads
-/// it from (the buffer the title registers is its CPU view of the frame texture). The lookup is cached, as the
-/// same few buffers are written every frame.
-type Aliases = std::collections::HashMap<(usize, usize), Vec<usize>>;
-
+/// it from (the buffer the title registers is its CPU view of the frame texture). The views are looked up every
+/// time: the title may map the texture's view after it registered the buffers, and a lookup kept from before
+/// would never report a write there.
 fn wrote(buffer: usize, len: usize) {
-    use std::sync::Mutex;
-    static SEEN: Mutex<Option<Aliases>> = Mutex::new(None);
-    let aliases = {
-        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-        let seen = seen.get_or_insert_with(Aliases::new);
-        if seen.len() > 256 {
-            seen.clear();
-        }
-        seen.entry((buffer, len))
-            .or_insert_with(|| crate::xmem::aliases(buffer, len))
-            .clone()
-    };
-    for at in std::iter::once(buffer).chain(aliases) {
-        xbox_d3d12::assembly::state::host_wrote(at as u64, len as u64);
+    for (at, len) in written_views(buffer, len) {
+        xbox_d3d12::assembly::state::host_wrote(at, len);
     }
+}
+
+/// The ranges `wrote` reports for a write of `len` bytes at `buffer`: the buffer, then its other views.
+fn written_views(buffer: usize, len: usize) -> Vec<(u64, u64)> {
+    std::iter::once((buffer, len))
+        .chain(crate::xmem::aliases(buffer, len))
+        .map(|(at, len)| (at as u64, len as u64))
+        .collect()
 }
 
 /// The size of the chroma planes of a `width` x `height` movie.
@@ -477,5 +472,60 @@ mod tests {
             );
             fill_black(desc.as_mut_ptr() as *mut u8);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_write_is_reported_at_views_mapped_after_the_buffers_were_first_written() {
+        use std::ffi::c_void;
+        type Reserve = unsafe extern "win64" fn(*mut c_void, usize, u32, u64, u32) -> *mut c_void;
+        type Allocate = unsafe extern "win64" fn(usize, *mut usize, *mut usize) -> i32;
+        type Map = unsafe extern "win64" fn(*mut c_void, usize, *const usize) -> i32;
+        fn shim<T: Copy>(name: &str) -> T {
+            let address = crate::builtin()
+                .into_iter()
+                .find(|s| s.name == name)
+                .unwrap_or_else(|| panic!("{name} registered"))
+                .address;
+            // SAFETY: `T` is the function pointer type of the shim's measured shape.
+            unsafe { std::mem::transmute_copy(&address) }
+        }
+        let (reserve, allocate, map): (Reserve, Allocate, Map) = (
+            shim("XMemVirtualAlloc"),
+            shim("XMemAllocatePhysicalPages"),
+            shim("XMemMapPhysicalPages"),
+        );
+        const PAGE: usize = 64 * 1024;
+        // SAFETY: the shapes the executable uses; every pointer is valid.
+        let (cpu, texture, pages) = unsafe {
+            let cpu = reserve(std::ptr::null_mut(), 3 * PAGE, 0x2040_2000, 0x23, 0x2004) as usize;
+            let texture =
+                reserve(std::ptr::null_mut(), 3 * PAGE, 0x2040_2000, 0x23, 0x2004) as usize;
+            let (mut count, mut pages) = (3usize, [0usize; 3]);
+            assert_eq!(allocate(0x280, &mut count, pages.as_mut_ptr()), 1);
+            assert_eq!(map(cpu as *mut c_void, 3, pages.as_ptr()), 1);
+            (cpu, texture, pages)
+        };
+        let len = 2 * PAGE + 0x4000;
+        assert_eq!(
+            written_views(cpu, len),
+            [(cpu as u64, len as u64)],
+            "no other view yet"
+        );
+        // SAFETY: as above; the texture's view holds only the first and last page, the last one first.
+        unsafe {
+            assert_eq!(map(texture as *mut c_void, 1, &pages[2]), 1);
+            assert_eq!(map((texture + PAGE) as *mut c_void, 1, &pages[0]), 1);
+        }
+        let seen = written_views(cpu, len);
+        assert_eq!(seen[0], (cpu as u64, len as u64));
+        assert_eq!(
+            &seen[1..],
+            [
+                (texture as u64, 0x4000),
+                ((texture + PAGE) as u64, PAGE as u64)
+            ],
+            "the pages the texture's view holds are reported where it holds them"
+        );
     }
 }

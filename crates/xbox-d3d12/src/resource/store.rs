@@ -351,12 +351,14 @@ impl Resources {
         }
         let (memory, desc) = (r.memory, r.desc);
         let started = std::time::Instant::now();
+        let mut parked = false;
         let image = match self.placed_image_of(memory, &desc) {
             Some(image) => image,
             None => match self.parked.iter().position(|(d, _)| *d == desc) {
                 Some(at) => {
                     let (_, image) = self.parked.remove(at).expect("found");
                     self.parked_bytes -= image.grant.size;
+                    parked = true;
                     image
                 }
                 None => {
@@ -375,12 +377,33 @@ impl Resources {
             r.deferred = false;
         }
         match self.upload_texture(id) {
-            Ok(()) | Err(ResourceError::Unmapped(_)) => {}
+            Ok(()) => {}
+            Err(ResourceError::Unmapped(_)) => {
+                if parked {
+                    self.replace_parked_image(id, &desc);
+                }
+            }
             Err(e) => crate::com::note_once(format!(
                 "a deferred texture's texels were not read when its image was made: {e}"
             )),
         }
         Ok(true)
+    }
+
+    /// A texture given an evicted image of another texture whose own memory could not be read keeps that other
+    /// texture's texels on screen: it gets a new image instead, and the evicted one is let go.
+    fn replace_parked_image(&mut self, id: ResourceId, desc: &ResourceDesc) {
+        let handles = self.handles();
+        let Ok(fresh) = GpuImage::create_with(&handles, desc, target_use(desc)) else {
+            return;
+        };
+        self.images.note_made();
+        let Some(old) = self.items.get_mut(&id).and_then(|r| r.image.replace(fresh)) else {
+            return;
+        };
+        if self.images.release(old.image) {
+            old.destroy(&handles);
+        }
     }
 
     /// Reads a placed texture's texels into its image, making the image first when it was deferred.
@@ -939,9 +962,18 @@ impl Resources {
             // SAFETY: checked to be committed, readable host memory, `size` bytes long.
             unsafe { std::slice::from_raw_parts(r.memory as *const u8, r.size as usize) }
         } else {
-            gathered = self
-                .gather(r.memory, r.size)
-                .ok_or(ResourceError::Unmapped(id))?;
+            let (bytes, mapped) = self.gather_partial(r.memory, r.size);
+            if mapped == 0 {
+                return Err(ResourceError::Unmapped(id));
+            }
+            static PARTIAL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if mapped < r.size && PARTIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                crate::com::note(format!(
+                    "a texture is read with only part of its memory mapped ({mapped} of {} bytes of {:?}, {}x{} format {}); the rest reads as zero",
+                    r.size, id, desc.width, desc.height, desc.format
+                ));
+            }
+            gathered = bytes;
             &gathered
         };
         let sampled = desc.detiles_for_sampling();
@@ -1099,19 +1131,21 @@ impl Resources {
     /// bound to committed host memory.
     fn gather(&self, va: u64, len: u64) -> Option<Vec<u8>> {
         let pieces = self.space().host_pieces(va, len);
-        let mut bytes = Vec::with_capacity(len as usize);
-        let mut at = va;
-        for (from, host, part) in pieces {
-            if from != at || !super::host::backed(host, part, false) {
-                return None;
-            }
-            // SAFETY: checked to be committed, readable host memory, `part` bytes long.
-            bytes.extend_from_slice(unsafe {
-                std::slice::from_raw_parts(host as *const u8, part as usize)
-            });
-            at += part;
+        if pieces.iter().map(|p| p.2).sum::<u64>() != len {
+            return None;
         }
-        (at == va + len).then_some(bytes)
+        let (bytes, mapped) = stitch(va, len, &pieces);
+        (mapped == len).then_some(bytes)
+    }
+
+    /// `gather`, but a range only partly bound still gives the bound parts: the bytes (zero where nothing is bound)
+    /// and how many of them came from memory.
+    fn gather_partial(&self, va: u64, len: u64) -> (Vec<u8>, u64) {
+        let pieces = self.space().host_pieces(va, len);
+        if pieces.is_empty() {
+            return (Vec::new(), 0);
+        }
+        stitch(va, len, &pieces)
     }
 
     /// Makes the image of every detiled texture again whose memory the title wrote since it was made (the host's
@@ -1413,6 +1447,25 @@ fn note_separate_alias(va: u64, old: &ResourceDesc, new: &ResourceDesc) {
     }
 }
 
+/// `pieces` (`(va, host, len)` as `AddressSpace::host_pieces` gives them) laid over `va..va + len`: the bytes, zero
+/// where no piece lies or its host memory is not committed, and how many came from memory.
+fn stitch(va: u64, len: u64, pieces: &[(u64, u64, u64)]) -> (Vec<u8>, u64) {
+    let mut bytes = vec![0u8; len as usize];
+    let mut mapped = 0;
+    for &(from, host, part) in pieces {
+        if from < va || from - va + part > len || !super::host::backed(host, part, false) {
+            continue;
+        }
+        let at = (from - va) as usize;
+        // SAFETY: checked to be committed, readable host memory, `part` bytes long.
+        bytes[at..at + part as usize].copy_from_slice(unsafe {
+            std::slice::from_raw_parts(host as *const u8, part as usize)
+        });
+        mapped += part;
+    }
+    (bytes, mapped)
+}
+
 /// How many bytes of detiled texels one upload holds at most before they are sent: a whole mip chain of a large
 /// array or volume, held with its staging copy, took gigabytes at once.
 const BIG_UPLOAD: u64 = 256 << 20;
@@ -1525,5 +1578,44 @@ mod overlap_tests {
         assert!(overlaps(&ranges, 0x0, 0x1001));
         assert!(!overlaps(&ranges, 0x9000, 0xa000));
         assert!(!overlaps(&[], 0, 1));
+    }
+}
+
+#[cfg(test)]
+mod stitch_tests {
+    use super::stitch;
+
+    #[test]
+    fn bound_parts_land_where_they_lie_and_the_rest_reads_as_zero() {
+        let (a, b) = (vec![1u8; 16], vec![2u8; 8]);
+        let pieces = [
+            (0x1000, a.as_ptr() as u64, 16),
+            (0x1020, b.as_ptr() as u64, 8),
+        ];
+        let (bytes, mapped) = stitch(0x1000, 0x30, &pieces);
+        assert_eq!(mapped, 24);
+        assert_eq!(bytes.len(), 0x30);
+        assert!(bytes[..16].iter().all(|&x| x == 1));
+        assert!(bytes[16..0x20].iter().all(|&x| x == 0));
+        assert!(bytes[0x20..0x28].iter().all(|&x| x == 2));
+        assert!(bytes[0x28..].iter().all(|&x| x == 0));
+    }
+
+    #[test]
+    fn a_piece_outside_the_range_or_over_unbacked_memory_is_skipped() {
+        let a = [7u8; 16];
+        let pieces = [
+            (0x0ff8, a.as_ptr() as u64, 16),
+            (0x1010, 0, 16),
+            (0x1000, a.as_ptr() as u64, 4),
+        ];
+        let (bytes, mapped) = stitch(0x1000, 0x20, &pieces);
+        assert_eq!(mapped, 4);
+        assert_eq!(&bytes[..5], [7, 7, 7, 7, 0]);
+    }
+
+    #[test]
+    fn nothing_bound_maps_nothing() {
+        assert_eq!(stitch(0x1000, 8, &[]), (vec![0; 8], 0));
     }
 }
