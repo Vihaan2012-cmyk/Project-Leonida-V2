@@ -911,6 +911,18 @@ impl Presentation {
         let Some(source) = chosen.source.clone() else {
             return E_INVALIDARG;
         };
+        self.note_once(
+            "shown plane",
+            &format!(
+                "PresentX shows a {}x{} {:?} plane in colour space {} ({} planes), {} output",
+                source.extent.0,
+                source.extent.1,
+                source.format,
+                chosen.color_space,
+                planes.len(),
+                if hdr_out { "an HDR10" } else { "an SDR" }
+            ),
+        );
         self.events
             .with(|s, now| s.present(now, token, immediate_threshold));
         let draw = Draw {
