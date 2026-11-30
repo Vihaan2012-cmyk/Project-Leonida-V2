@@ -36,11 +36,20 @@ pub struct PipelineCache {
 impl PipelineCache {
     /// Opens the cache, starting from the file at `path` when it holds data for this device and driver.
     pub fn open(ctx: &VkContext, path: Option<&Path>) -> Result<PipelineCache, PipelineError> {
-        let data = path
-            .and_then(|p| std::fs::read(p).ok())
+        // The file is mapped, not read: a copy of gigabytes of cache in private memory sat beside the driver's own
+        // until the driver had taken it in.
+        let mapped = path
+            .and_then(|p| std::fs::File::open(p).ok())
+            .and_then(|file| {
+                // SAFETY: the mapping is only read, and dropped before this function returns; nothing else writes the
+                // file meanwhile but `save`, which replaces it through a rename.
+                unsafe { memmap2::Mmap::map(&file).ok() }
+            });
+        let data: &[u8] = mapped
+            .as_deref()
             .filter(|d| header_matches(d, &ctx.properties))
             .unwrap_or_default();
-        let info = vk::PipelineCacheCreateInfo::default().initial_data(&data);
+        let info = vk::PipelineCacheCreateInfo::default().initial_data(data);
         // SAFETY: the create info borrows `data` for the call.
         let handle = unsafe { ctx.device.create_pipeline_cache(&info, None)? };
         Ok(PipelineCache {

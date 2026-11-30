@@ -3365,6 +3365,7 @@ dependencies = [
  "ash",
  "content-filter",
  "flate2",
+ "memmap2",
  "naga",
  "rdna",
  "sha2",

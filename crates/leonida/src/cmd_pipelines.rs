@@ -454,6 +454,7 @@ fn used_pass(args: &PipelinesArgs, env: &GameEnv) -> Result<bool> {
             std::thread::sleep(std::time::Duration::from_millis(250));
         }
     };
+    let mut saved = Instant::now();
     for batch in wanted.chunks((jobs * 8).max(32)) {
         let base = next.load(std::sync::atomic::Ordering::Relaxed);
         let taken = std::sync::atomic::AtomicUsize::new(0);
@@ -493,7 +494,11 @@ fn used_pass(args: &PipelinesArgs, env: &GameEnv) -> Result<bool> {
         });
         next.fetch_add(batch.len(), std::sync::atomic::Ordering::Relaxed);
         env.forget_libraries();
-        env.save()?;
+        // Each save copies the whole cache, gigabytes of it, so a run saves now and then and at its end.
+        if saved.elapsed() >= SAVE_EVERY {
+            env.save()?;
+            saved = Instant::now();
+        }
         println!(
             "{}/{total} done, {} failed, {:.0} s",
             next.load(std::sync::atomic::Ordering::Relaxed),
@@ -501,6 +506,7 @@ fn used_pass(args: &PipelinesArgs, env: &GameEnv) -> Result<bool> {
             started.elapsed().as_secs_f64()
         );
     }
+    env.save()?;
     let (built, failed) = (built.into_inner(), failed.into_inner());
     println!("{built} built, {failed} failed");
     Ok(failed == 0)
