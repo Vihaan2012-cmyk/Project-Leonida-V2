@@ -454,57 +454,72 @@ fn used_pass(args: &PipelinesArgs, env: &GameEnv) -> Result<bool> {
             std::thread::sleep(std::time::Duration::from_millis(250));
         }
     };
-    let mut saved = Instant::now();
-    for batch in wanted.chunks((jobs * 8).max(32)) {
-        let base = next.load(std::sync::atomic::Ordering::Relaxed);
-        let taken = std::sync::atomic::AtomicUsize::new(0);
-        std::thread::scope(|scope| {
-            for _ in 0..jobs.min(batch.len()) {
-                scope.spawn(|| {
-                    loop {
-                        let i = taken.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let Some(entry) = batch.get(i) else {
-                            return;
-                        };
-                        admit();
-                        let one = Instant::now();
-                        let outcome = entry
-                            .load(&*seen.bytecode)
-                            .map_err(|e| e.to_string())
-                            .and_then(|pso| env.build_pso(&pso).map_err(|e| e.to_string()));
-                        running.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-                        match outcome {
-                            Ok(()) => built.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-                            Err(e) => {
-                                println!("pipeline {}: {e}", key_hex(&entry.key));
-                                failed.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                            }
-                        };
-                        if args.each {
-                            println!(
-                                "{}/{total} {} in {:.2} s",
-                                base + i + 1,
-                                key_hex(&entry.key),
-                                one.elapsed().as_secs_f64()
-                            );
-                        }
-                    }
-                });
+    // One queue for every worker: batches that waited for their slowest build left the others idle for minutes.
+    let saving = std::sync::Mutex::new(Instant::now());
+    let done = std::sync::atomic::AtomicUsize::new(0);
+    let finish = |entry: &xbox_d3d12::compile_queue::SeenEntry| -> Result<()> {
+        let one = Instant::now();
+        let outcome = entry
+            .load(&*seen.bytecode)
+            .map_err(|e| e.to_string())
+            .and_then(|pso| env.build_pso(&pso).map_err(|e| e.to_string()));
+        running.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        match outcome {
+            Ok(()) => built.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            Err(e) => {
+                println!("pipeline {}: {e}", key_hex(&entry.key));
+                failed.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             }
-        });
-        next.fetch_add(batch.len(), std::sync::atomic::Ordering::Relaxed);
-        env.forget_libraries();
-        // Each save copies the whole cache, gigabytes of it, so a run saves now and then and at its end.
-        if saved.elapsed() >= SAVE_EVERY {
-            env.save()?;
-            saved = Instant::now();
+        };
+        let count = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if args.each {
+            println!(
+                "{count}/{total} {} in {:.2} s",
+                key_hex(&entry.key),
+                one.elapsed().as_secs_f64()
+            );
         }
-        println!(
-            "{}/{total} done, {} failed, {:.0} s",
-            next.load(std::sync::atomic::Ordering::Relaxed),
-            failed.load(std::sync::atomic::Ordering::Relaxed),
-            started.elapsed().as_secs_f64()
-        );
+        if count.is_multiple_of(32) || count == total {
+            println!(
+                "{count}/{total} done, {} failed, {:.0} s",
+                failed.load(std::sync::atomic::Ordering::Relaxed),
+                started.elapsed().as_secs_f64()
+            );
+        }
+        // Each save copies the whole cache, gigabytes of it, so a run saves now and then and at its end.
+        if let Ok(mut saved) = saving.try_lock()
+            && saved.elapsed() >= SAVE_EVERY
+        {
+            env.save()?;
+            *saved = Instant::now();
+        }
+        Ok(())
+    };
+    let error = std::sync::Mutex::new(None);
+    std::thread::scope(|scope| {
+        for _ in 0..jobs.min(total.max(1)) {
+            scope.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(entry) = wanted.get(i) else {
+                        return;
+                    };
+                    admit();
+                    if let Err(e) = finish(entry) {
+                        *error
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(e);
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    if let Some(e) = error
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    {
+        return Err(e);
     }
     env.save()?;
     let (built, failed) = (built.into_inner(), failed.into_inner());

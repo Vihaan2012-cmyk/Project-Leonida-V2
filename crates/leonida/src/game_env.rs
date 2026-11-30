@@ -95,11 +95,6 @@ impl GameEnv {
         }
     }
 
-    /// Lets go of the shader libraries built so far, which the cache holds too. No build may be running.
-    pub fn forget_libraries(&self) {
-        self.env.forget_libraries();
-    }
-
     /// How the driver's creation feedback sorted the pipelines built so far into cache hits and misses.
     pub fn creation_stats(&self) -> CreationStats {
         self.env.creation_stats()
