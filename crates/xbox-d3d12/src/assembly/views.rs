@@ -18,9 +18,11 @@ struct ViewKey {
     usage: u32,
 }
 
+/// Views by image, so an image going lets go of its own few: a search of every view for each image let go took
+/// seconds when hundreds of idle textures were evicted at once.
 pub struct ViewCache {
     device: ash::Device,
-    views: Mutex<HashMap<(vk::Image, ViewKey), vk::ImageView>>,
+    views: Mutex<HashMap<vk::Image, Vec<(ViewKey, vk::ImageView)>>>,
 }
 
 pub fn identity() -> [vk::ComponentSwizzle; 4] {
@@ -55,7 +57,10 @@ impl ViewCache {
             usage: usage.as_raw(),
         };
         let mut views = self.views.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(view) = views.get(&(image, key)) {
+        if let Some((_, view)) = views
+            .get(&image)
+            .and_then(|of| of.iter().find(|(k, _)| *k == key))
+        {
             return Ok(*view);
         }
         let mut limit = vk::ImageViewUsageCreateInfo::default().usage(usage);
@@ -82,29 +87,29 @@ impl ViewCache {
         }
         // SAFETY: a plain create call on a live image of this device; the view is destroyed by `forget` or Drop.
         let view = unsafe { self.device.create_image_view(&create, None)? };
-        views.insert((image, key), view);
+        views.entry(image).or_default().push((key, view));
         Ok(view)
     }
 
     /// Destroys every view of `image`, which is about to be destroyed; the GPU must be done with them.
     pub fn forget(&self, image: vk::Image) {
-        let mut views = self.views.lock().unwrap_or_else(|e| e.into_inner());
-        views.retain(|(owner, _), view| {
-            if *owner == image {
-                // SAFETY: the caller promises no submitted work still uses the view.
-                unsafe { self.device.destroy_image_view(*view, None) };
-                false
-            } else {
-                true
-            }
-        });
+        let gone = self
+            .views
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&image)
+            .unwrap_or_default();
+        for (_, view) in gone {
+            // SAFETY: the caller promises no submitted work still uses the view.
+            unsafe { self.device.destroy_image_view(view, None) };
+        }
     }
 }
 
 impl Drop for ViewCache {
     fn drop(&mut self) {
         let views = self.views.get_mut().unwrap_or_else(|e| e.into_inner());
-        for (_, view) in views.drain() {
+        for (_, view) in views.drain().flat_map(|(_, of)| of) {
             // SAFETY: the cache's owner is gone, so nothing uses the views.
             unsafe { self.device.destroy_image_view(view, None) };
         }

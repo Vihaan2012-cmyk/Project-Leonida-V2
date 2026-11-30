@@ -1041,6 +1041,7 @@ impl Assembly {
         let mut report = Vec::new();
         let mut submission = Submission::new(self, pool);
         let mut uploaded = 0;
+        let (mut downloaded, mut declared) = (0u64, 0u64);
         let recording = Instant::now();
         // Taken only now: textures first named by the conversion and the descriptor tables go up with the rest.
         let gathered = crate::resource::image::take_gathered();
@@ -1083,7 +1084,8 @@ impl Assembly {
             }
             if backing == Backing::Mirrored {
                 for (start, len) in &writes {
-                    space.record_downloads(cb, *start, *len);
+                    downloaded += space.record_downloads(cb, *start, *len);
+                    declared += *len;
                 }
             }
             submission.finish(cb, fence)
@@ -1153,6 +1155,8 @@ impl Assembly {
         t.gpu += gpu;
         t.finish += finish;
         t.uploaded += uploaded;
+        t.downloaded += downloaded;
+        t.declared += declared;
         t.waits += waits;
         t.placing += placing;
         t.materialize += materialize;

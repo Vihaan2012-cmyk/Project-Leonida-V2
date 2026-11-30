@@ -196,6 +196,24 @@ fn a_texture_no_heap_slot_holds_any_longer_is_released() {
 }
 
 #[test]
+fn a_heap_scanned_again_reports_only_slots_written_since() {
+    let mut registry = Registry::new();
+    let a = texture(56, 0x1_0000_0000);
+    let b = texture(56, 0x1_0000_1000);
+    let mut heap = vec![0u32; 8 * 200];
+    heap[0..8].copy_from_slice(&a);
+    let mut seen = 0;
+    registry.track_textures_with(0x5000, &heap, 8, |_| seen += 1, |_| {});
+    assert_eq!(seen, 1);
+    registry.track_textures_with(0x5000, &heap, 8, |_| seen += 1, |_| {});
+    assert_eq!(seen, 1);
+    heap[8 * 150..8 * 151].copy_from_slice(&b);
+    registry.track_textures_with(0x5000, &heap, 8, |_| seen += 1, |_| {});
+    assert_eq!(seen, 2);
+    assert_ne!(registry.texture_slot(&b), 0);
+}
+
+#[test]
 fn patched_tables_name_the_entries_that_changed() {
     let mut registry = Registry::new();
     let a = texture(56, 0x1_0000_0000);

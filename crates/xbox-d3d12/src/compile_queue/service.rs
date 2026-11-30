@@ -156,7 +156,9 @@ impl Default for ServiceConfig {
             draw_policy: DrawPolicy::Wait,
             seen: None,
             keep_sessions: 8,
-            save_every: Duration::from_secs(120),
+            // A save copies the whole cache, gigabytes of it: every two minutes it kept a core busy in the world
+            // and its buffers took the last of the system's commit.
+            save_every: Duration::from_secs(600),
             prefetch: false,
             replay: false,
             upgrade_workers: 1,

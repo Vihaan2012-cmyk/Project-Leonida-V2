@@ -118,7 +118,15 @@ pub struct Registry {
     /// over old ones, and its bindless slot is used again. Without this the world outgrew the bindless arrays.
     held: FastMap<u64, ImageWords>,
     holders: FastMap<ImageWords, u32>,
+    /// Each scanned heap's words as last looked at, by its base: a block of slots that has not changed since is
+    /// passed over whole. Looking up every slot of a heap of a million took tens of milliseconds a scan.
+    shadows: FastMap<u64, Vec<u32>>,
+    /// Slots of each heap that held a T# that could not be registered, looked at again at every scan.
+    unregistered: FastMap<u64, Vec<usize>>,
 }
+
+/// Slots compared at once against the shadow of their heap.
+const SHADOW_BLOCK: usize = 64;
 
 impl Registry {
     pub fn new() -> Registry {
@@ -240,31 +248,79 @@ impl Registry {
         mut released: impl FnMut(u32),
     ) {
         let stride = stride.max(8);
-        for (slot, chunk) in heap.chunks_exact(stride).enumerate() {
-            let address = base + (slot * stride * 4) as u64;
-            let words: ImageWords = chunk[..8].try_into().expect("eight words");
-            if self.held.get(&address) == Some(&words) {
-                continue;
-            }
-            if let Some(old) = self.held.remove(&address)
-                && let Some(count) = self.holders.get_mut(&old)
-            {
-                *count -= 1;
-                if *count == 0 {
-                    self.holders.remove(&old);
-                    if let Some(&index) = self.textures.by_key.get(&old)
-                        && self.release_texture(&old)
-                    {
-                        released(index);
-                    }
+        let slots = heap.len() / stride;
+        let had = self
+            .shadows
+            .remove(&base)
+            .filter(|shadow| shadow.len() == heap.len());
+        let fresh = had.is_none();
+        let mut shadow = had.unwrap_or_else(|| vec![0; heap.len()]);
+        let retry = self.unregistered.remove(&base).unwrap_or_default();
+        let mut failed = Vec::new();
+        let mut first = 0;
+        while first < slots {
+            let end = (first + SHADOW_BLOCK).min(slots);
+            let words = first * stride..end * stride;
+            if fresh || shadow[words.clone()] != heap[words.clone()] {
+                // The title may write the heap meanwhile: the shadow keeps the words that were looked at.
+                shadow[words.clone()].copy_from_slice(&heap[words]);
+                for slot in first..end {
+                    let at = slot * stride;
+                    let words: ImageWords = shadow[at..at + 8].try_into().expect("eight words");
+                    self.track_slot(base, slot, stride, words, &mut each, &mut released, &mut failed);
                 }
             }
-            if gfx10::is_image(&words)
-                && let Ok(registration) = self.register_texture(&words)
-            {
-                self.held.insert(address, words);
-                *self.holders.entry(words).or_insert(0) += 1;
-                each(registration);
+            first = end;
+        }
+        for slot in retry.into_iter().filter(|&slot| slot < slots) {
+            if !failed.contains(&slot) {
+                let at = slot * stride;
+                let words: ImageWords = shadow[at..at + 8].try_into().expect("eight words");
+                self.track_slot(base, slot, stride, words, &mut each, &mut released, &mut failed);
+            }
+        }
+        if !failed.is_empty() {
+            self.unregistered.insert(base, failed);
+        }
+        self.shadows.insert(base, shadow);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn track_slot(
+        &mut self,
+        base: u64,
+        slot: usize,
+        stride: usize,
+        words: ImageWords,
+        each: &mut impl FnMut(Registration),
+        released: &mut impl FnMut(u32),
+        failed: &mut Vec<usize>,
+    ) {
+        let address = base + (slot * stride * 4) as u64;
+        if self.held.get(&address) == Some(&words) {
+            return;
+        }
+        if let Some(old) = self.held.remove(&address)
+            && let Some(count) = self.holders.get_mut(&old)
+        {
+            *count -= 1;
+            if *count == 0 {
+                self.holders.remove(&old);
+                if let Some(&index) = self.textures.by_key.get(&old)
+                    && self.release_texture(&old)
+                {
+                    released(index);
+                }
+            }
+        }
+        if gfx10::is_image(&words) {
+            match self.register_texture(&words) {
+                Ok(registration) => {
+                    self.held.insert(address, words);
+                    *self.holders.entry(words).or_insert(0) += 1;
+                    each(registration);
+                }
+                Err(_) => failed.push(slot),
             }
         }
     }
