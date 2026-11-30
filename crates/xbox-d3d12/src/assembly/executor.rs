@@ -903,10 +903,12 @@ impl Assembly {
             None
         };
         let mut exec = self.exec.lock().unwrap_or_else(PoisonError::into_inner);
+        let locked = begun.elapsed();
         exec.spill.reset();
         let filter = hooks::content_filter();
         let mut resources = self.resources();
-        let locking = begun.elapsed() - waits - placing;
+        let locking = locked - waits - placing;
+        let resource_lock = begun.elapsed() - locked;
         let materializing = Instant::now();
         crate::resource::image::gather_uploads();
         self.materialize_used(&mut resources, lists);
@@ -1138,6 +1140,7 @@ impl Assembly {
         t.materialize += materialize;
         t.rewritten += rewritten;
         t.locking += locking;
+        t.resource_lock += resource_lock;
         t.host += host;
         t.feedback += feedback;
         t.stale += stale;
