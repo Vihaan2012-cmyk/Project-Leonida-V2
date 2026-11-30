@@ -445,3 +445,48 @@ fn rehydration_builds_the_source_geometry_and_leaves_too_small_a_destination_emp
     let empty = build_blas(&[], 0, &mut Cpu).unwrap();
     assert_eq!(arena.read(small, empty.len()).unwrap(), empty);
 }
+
+#[cfg(windows)]
+#[test]
+fn many_reads_inside_one_region_ask_the_system_once() {
+    let buffer: Vec<u8> = (0..65536u32).map(|i| i as u8).collect();
+    let at = buffer.as_ptr() as u64;
+    let process = super::host::Process::default();
+    for i in 0..200u64 {
+        let got = process.read(at + i * 16, 16).expect("inside the buffer");
+        assert_eq!(got[0], (i * 16) as u8);
+    }
+    assert!(
+        process.queries.get() <= 2,
+        "{} queries",
+        process.queries.get()
+    );
+    assert!(process.read(0, 4).is_none());
+}
+
+#[cfg(windows)]
+#[test]
+fn a_read_that_leaves_the_cached_region_is_checked_again() {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc,
+        VirtualFree,
+    };
+    // SAFETY: a fresh reservation of three pages, released below.
+    let base = unsafe { VirtualAlloc(std::ptr::null(), 3 * 4096, MEM_RESERVE, PAGE_NOACCESS) };
+    assert!(!base.is_null());
+    let base = base as u64;
+    // SAFETY: commits the first and third page of the reservation; the middle one stays reserved.
+    unsafe {
+        VirtualAlloc(base as *const _, 4096, MEM_COMMIT, PAGE_READWRITE);
+        VirtualAlloc((base + 8192) as *const _, 4096, MEM_COMMIT, PAGE_READWRITE);
+    }
+    let process = super::host::Process::default();
+    assert!(process.read(base, 64).is_some());
+    assert!(process.read(base + 100, 64).is_some());
+    assert_eq!(process.queries.get(), 1);
+    assert!(process.read(base + 4096, 64).is_none());
+    assert!(process.read(base + 4000, 200).is_none());
+    assert!(process.read(base + 8192, 64).is_some());
+    // SAFETY: releases the reservation made above.
+    unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+}

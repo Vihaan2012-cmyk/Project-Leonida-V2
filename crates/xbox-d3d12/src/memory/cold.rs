@@ -94,21 +94,22 @@ impl Temperature {
     }
 
     pub(super) fn is_hot(&self, lo: u64, hi: u64) -> bool {
-        !self.hot.pieces(lo, hi).is_empty()
+        self.hot.touches(lo, hi)
     }
 
     pub(super) fn note_written(&mut self, lo: u64, hi: u64) {
-        for (a, b) in self.cold.pieces(lo, hi) {
+        for (a, b) in self.cold.pieces_iter(lo, hi) {
             self.written.add(a, b);
         }
-        for (a, b) in self.watched.pieces(lo, hi) {
+        for (a, b) in self.watched.pieces_iter(lo, hi) {
             self.written.add(a, b);
         }
     }
 }
 
 fn covers(set: &RangeSet, lo: u64, hi: u64) -> bool {
-    set.pieces(lo, hi) == [(lo, hi)]
+    let mut pieces = set.pieces_iter(lo, hi);
+    pieces.next() == Some((lo, hi)) && pieces.next().is_none()
 }
 
 /// What the game's memory holds, in bytes, mirrored in device-local memory and spilled to system memory.
@@ -258,7 +259,7 @@ impl AddressSpace {
         t.hot.add(va, hi);
         t.cold.remove(va, hi);
         t.written.remove(va, hi);
-        if !t.released.pieces(va, hi).is_empty() {
+        if t.released.touches(va, hi) {
             t.released.remove(va, hi);
             t.wake.add(va, hi);
             t.due = true;

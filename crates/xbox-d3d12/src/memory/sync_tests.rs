@@ -1,4 +1,5 @@
 use super::dirty::*;
+use super::sync::{Ask, merge_asks};
 use super::testing::*;
 use super::*;
 
@@ -344,4 +345,184 @@ fn write_watch_follows_host_memory_seen_at_another_address() {
         space.unmap(alias, 2 * PAGE).unwrap();
         space.reclaim();
     });
+}
+
+/// Small deterministic generator for the property tests.
+struct Lcg(u64);
+
+impl Lcg {
+    fn next(&mut self, below: u64) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (self.0 >> 33) % below
+    }
+}
+
+/// Disjoint, sorted, non-touching ranges inside `0..span`.
+fn random_runs(rng: &mut Lcg, count: usize, span: u64) -> Vec<(u64, u64)> {
+    let mut points: Vec<u64> = (0..count * 2).map(|_| rng.next(span)).collect();
+    points.sort_unstable();
+    points.dedup();
+    let mut runs: Vec<(u64, u64)> = points.chunks_exact(2).map(|w| (w[0], w[1])).collect();
+    coalesce(&mut runs);
+    runs
+}
+
+fn bytes_of(runs: &[(u64, u64)], span: u64) -> Vec<bool> {
+    let mut bits = vec![false; span as usize];
+    for &(lo, hi) in runs {
+        for b in &mut bits[lo as usize..hi as usize] {
+            *b = true;
+        }
+    }
+    bits
+}
+
+#[test]
+fn set_operations_agree_with_a_byte_by_byte_model() {
+    let span = 600;
+    let mut rng = Lcg(7);
+    for round in 0..300 {
+        let a = random_runs(&mut rng, 1 + round % 12, span);
+        let b = random_runs(&mut rng, round % 9, span);
+        let mut set = RangeSet::default();
+        for &(lo, hi) in &b {
+            set.add(lo, hi);
+        }
+        let (bits_a, bits_b) = (bytes_of(&a, span), bytes_of(&b, span));
+        let minus = subtract(&a, &set);
+        let both = intersect(&a, &set);
+        for i in 0..span as usize {
+            assert_eq!(bytes_of(&minus, span)[i], bits_a[i] && !bits_b[i]);
+            assert_eq!(bytes_of(&both, span)[i], bits_a[i] && bits_b[i]);
+        }
+        let (lo, hi) = (rng.next(span), rng.next(span - 1));
+        let (lo, hi) = (lo.min(hi), lo.max(hi) + 1);
+        let model: Vec<(u64, u64)> = {
+            let mut m = Vec::new();
+            for &(s, e) in &b {
+                let (s, e) = (s.max(lo), e.min(hi));
+                if s < e {
+                    m.push((s, e));
+                }
+            }
+            m
+        };
+        assert_eq!(set.pieces(lo, hi), model, "pieces {lo}..{hi} of {b:?}");
+        assert_eq!(
+            set.pieces_iter(lo, hi).collect::<Vec<_>>(),
+            model,
+            "pieces_iter"
+        );
+        assert_eq!(set.touches(lo, hi), !model.is_empty());
+        set.remove(lo, hi);
+        let mut kept = bits_b.clone();
+        for b in &mut kept[lo as usize..hi as usize] {
+            *b = false;
+        }
+        let after: Vec<(u64, u64)> = set.0.iter().map(|(s, e)| (*s, *e)).collect();
+        assert_eq!(bytes_of(&after, span), kept, "remove {lo}..{hi} of {b:?}");
+        assert!(
+            after.windows(2).all(|w| w[0].1 < w[1].0),
+            "disjoint after remove"
+        );
+    }
+}
+
+#[test]
+fn asks_of_one_extent_that_touch_are_one_call() {
+    let ask = |a, b| Ask {
+        a,
+        b,
+        host: 1000,
+        start: 50,
+        len: 9000,
+    };
+    let other = Ask {
+        host: 90000,
+        ..ask(100, 200)
+    };
+    let mut asks = vec![
+        ask(4096, 8192),
+        other,
+        ask(0, 4096),
+        ask(12288, 16384),
+        ask(6000, 7000),
+        ask(5, 5),
+    ];
+    let merged = merge_asks(&mut asks);
+    let spans: Vec<(u64, u64, u64)> = merged.iter().map(|(k, a, b)| (k.host, *a, *b)).collect();
+    assert_eq!(
+        spans,
+        vec![(1000, 0, 8192), (1000, 12288, 16384), (90000, 100, 200)]
+    );
+}
+
+#[test]
+fn a_quiet_tile_is_found_within_the_rounds_it_is_promised_and_neighbours_share_a_round() {
+    let tiles = 40;
+    let len = tiles * TILE;
+    let region = Region::new(len, true);
+    let at = region.address;
+    let mut state = Tiles::default();
+    let mut scanner = Scanner::default();
+    scanner.quiet = true;
+    let mut scan = |state: &mut Tiles| {
+        let mut out = Vec::new();
+        scanner.round += 1;
+        assert!(scanner.scan(state, at, len, 0, &mut out));
+        coalesce(&mut out);
+        out
+    };
+    for _ in 0..40 {
+        scan(&mut state);
+    }
+    for tile in 0..tiles {
+        region.touch(tile * TILE + 8, 1);
+    }
+    let mut found = vec![None; tiles as usize];
+    for round in 0..8 {
+        for (lo, hi) in scan(&mut state) {
+            for tile in (lo - at) / TILE..(hi - at).div_ceil(TILE) {
+                found[tile as usize].get_or_insert(round);
+            }
+        }
+    }
+    let found: Vec<i32> = found
+        .into_iter()
+        .map(|f| f.expect("found within eight scans"))
+        .collect();
+    for (a, &round_a) in found.iter().enumerate() {
+        for (b, &round_b) in found.iter().enumerate() {
+            let group = |tile: usize| (at / TILE + tile as u64) / 16;
+            if group(a) == group(b) {
+                assert_eq!(round_a, round_b, "tiles {a} and {b}: {found:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn watch_queries_report_each_written_page_once_and_in_order() {
+    let region = Region::new(64 * 4096, true);
+    let at = region.address;
+    let _ = fetch(at, at + region.len);
+    for page in [3u64, 4, 9, 40, 41, 63] {
+        region.touch(page * 4096, 1);
+    }
+    let pages: Vec<u64> = fetch(at, at + region.len)
+        .unwrap()
+        .into_iter()
+        .map(|p| (p as u64 - at) / 4096)
+        .collect();
+    assert_eq!(pages, vec![3, 4, 9, 40, 41, 63]);
+    assert!(fetch(at, at + region.len).unwrap().is_empty());
+    let mut seen = Vec::new();
+    region.touch(7 * 4096 + 12, 1);
+    assert!(for_each_page(at + 4096, at + 20 * 4096, |p| seen.push(p)));
+    assert_eq!(seen, vec![(at + 7 * 4096) as usize]);
+    let plain = Region::new(4096, false);
+    assert!(fetch(plain.address, plain.address + 4096).is_none());
 }
