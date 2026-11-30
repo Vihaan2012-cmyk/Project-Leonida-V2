@@ -1279,14 +1279,15 @@ impl Assembly {
     }
 }
 
-/// How long a submission waits for its compute pipelines: `LEONIDA_COMPUTE_WAIT_MS` (default 250, which a quick
-/// build of most programs fits in), or `wait` for as long as they take.
+/// How long a submission waits for its compute pipelines: `LEONIDA_COMPUTE_WAIT_MS` (default 50), or `wait` for as
+/// long as they take. With the pipeline cache warm a build is a load of tens of milliseconds; 250 let a submission
+/// stand a quarter of a second for one, and the world's frames stalled on them.
 fn compute_wait() -> Option<Duration> {
     static WAIT: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
     *WAIT.get_or_init(|| match std::env::var("LEONIDA_COMPUTE_WAIT_MS") {
         Ok(v) if v.trim() == "wait" => None,
-        Ok(v) => Some(Duration::from_millis(v.trim().parse().unwrap_or(250))),
-        Err(_) => Some(Duration::from_millis(250)),
+        Ok(v) => Some(Duration::from_millis(v.trim().parse().unwrap_or(50))),
+        Err(_) => Some(Duration::from_millis(50)),
     })
 }
 
