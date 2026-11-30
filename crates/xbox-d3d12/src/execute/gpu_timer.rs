@@ -144,13 +144,23 @@ pub fn finish(device: &ash::Device, gpu_ms: f64) {
             return;
         }
     }
+    let mut timed = 0.0;
+    let mut calls = 0;
     for (i, label) in s.labels.drain(..).enumerate() {
         let (a, b) = (stamps[2 * i], stamps[2 * i + 1]);
         let ns = b.saturating_sub(a) as f64 * s.period_ns;
         let entry = s.totals.entry(label).or_insert((0, 0.0));
         entry.0 += 1;
         entry.1 += ns;
+        timed += ns;
+        calls += 1;
     }
+    let all = s
+        .totals
+        .entry("(every timed command; the rest of the fence wait is between them)".into())
+        .or_insert((0, 0.0));
+    all.0 += calls;
+    all.1 += timed;
     let total = s
         .totals
         .entry("(whole submissions, fence wait)".into())
