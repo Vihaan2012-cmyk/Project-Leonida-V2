@@ -230,6 +230,18 @@ impl Bindless {
     /// Points `slots` at the fallbacks now, before their texture's image is let go, and keeps them pending so they
     /// are written again once the texture has an image; until a program uses them they are not made again.
     pub fn evict_slots(&self, slots: &[u32]) {
+        self.write_fallbacks(slots);
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        for &slot in slots {
+            state.owners.remove(&slot);
+            state.evicted.insert(slot);
+            if !state.pending_textures.contains(&slot) {
+                state.pending_textures.push(slot);
+            }
+        }
+    }
+
+    fn write_fallbacks(&self, slots: &[u32]) {
         let Some(fallback) = &self.fallback else {
             return;
         };
@@ -254,19 +266,13 @@ impl Bindless {
         // SAFETY: no submitted work uses the set while the executor holds it between submissions; the infos outlive
         // the call.
         unsafe { self.device.update_descriptor_sets(&writes, &[]) };
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        for &slot in slots {
-            state.owners.remove(&slot);
-            state.evicted.insert(slot);
-            if !state.pending_textures.contains(&slot) {
-                state.pending_textures.push(slot);
-            }
-        }
     }
 
-    /// Texture slots whose descriptors were released: nothing they held is kept for them, and a later registration
-    /// makes them again.
+    /// Texture slots whose descriptors were released: they hold the fallbacks again, since a later registration
+    /// that takes one may leave it unwritten while its texture has no image, and the image the slot held before is
+    /// let go without the slot being known to name it.
     pub fn forget_textures(&self, slots: &[u32]) {
+        self.write_fallbacks(slots);
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         for slot in slots {
             state.owners.remove(slot);
