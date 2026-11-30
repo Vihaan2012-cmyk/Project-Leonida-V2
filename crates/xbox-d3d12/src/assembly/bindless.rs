@@ -370,10 +370,14 @@ impl Bindless {
             .push(index);
     }
 
+    /// A host-visible storage buffer holding `words`, made or grown in `slot`. `read_back` asks for memory the CPU
+    /// reads fast (host cached, where there is such): the feedback words read from write-combined memory took five
+    /// milliseconds a submission.
     fn table_buffer(
         &self,
         slot: &mut Option<TableBuffer>,
         words: &[u32],
+        read_back: bool,
     ) -> Result<vk::Buffer, vk::Result> {
         let bytes = (words.len() * 4) as u64;
         if slot.as_ref().is_none_or(|t| t.capacity < bytes) {
@@ -393,12 +397,17 @@ impl Bindless {
                     .get_physical_device_memory_properties(self.physical);
                 let want =
                     vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
-                let Some(kind) = (0..types.memory_type_count).find(|i| {
+                let fits = |i: &u32, want: vk::MemoryPropertyFlags| {
                     needs.memory_type_bits & (1 << i) != 0
                         && types.memory_types[*i as usize]
                             .property_flags
                             .contains(want)
-                }) else {
+                };
+                let cached = want | vk::MemoryPropertyFlags::HOST_CACHED;
+                let Some(kind) = (0..types.memory_type_count)
+                    .find(|i| read_back && fits(i, cached))
+                    .or_else(|| (0..types.memory_type_count).find(|i| fits(i, want)))
+                else {
                     self.device.destroy_buffer(buffer, None);
                     return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
                 };
@@ -722,10 +731,10 @@ impl Bindless {
             };
             let (textures, samplers) = (&tables.textures, &tables.samplers);
             let mut slot = state.textures.take();
-            let first = self.table_buffer(&mut slot, textures);
+            let first = self.table_buffer(&mut slot, textures, false);
             state.textures = slot;
             let mut slot = state.samplers.take();
-            let second = self.table_buffer(&mut slot, samplers);
+            let second = self.table_buffer(&mut slot, samplers, false);
             state.samplers = slot;
             buffers.push((images::TEXTURE_TABLE, first?, (textures.len() * 4) as u64));
             buffers.push((images::SAMPLER_TABLE, second?, (samplers.len() * 4) as u64));
@@ -734,7 +743,7 @@ impl Bindless {
         if state.feedback.is_none() {
             let mut slot = None;
             let zeros = vec![0u32; self.count as usize];
-            let made = self.table_buffer(&mut slot, &zeros)?;
+            let made = self.table_buffer(&mut slot, &zeros, true)?;
             state.feedback = slot;
             buffers.push((images::FEEDBACK, made, u64::from(self.count) * 4));
         }
