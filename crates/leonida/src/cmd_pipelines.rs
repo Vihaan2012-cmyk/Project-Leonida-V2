@@ -447,7 +447,7 @@ fn used_pass(args: &PipelinesArgs, env: &GameEnv) -> Result<bool> {
         loop {
             let busy = running.load(std::sync::atomic::Ordering::Acquire) as u64;
             let free = xbox_d3d12::compile_queue::free_ram();
-            if busy == 0 || free >= 10 * GIB + 2 * GIB * busy {
+            if busy == 0 || free >= 10 * GIB + GIB * busy {
                 running.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 return;
             }
