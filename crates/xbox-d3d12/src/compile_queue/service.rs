@@ -332,7 +332,7 @@ impl<B: PipelineBuilder> Shared<B> {
             Wanted::Seen(entry) => entry.bytecode_len(),
         };
         let name: String = key[..8].iter().map(|b| format!("{b:02x}")).collect();
-        let _slot = (!self.tiers).then(|| wait_for_commit(&name));
+        let _slot = (!self.tiers).then(|| wait_for_commit(&name, u64::from(code)));
         if u64::from(code) >= BIG_CODE {
             crate::com::note(format!(
                 "pipeline {name}: building from {} KiB of console code, {} MiB of the process private",
@@ -821,22 +821,36 @@ const COMMIT_FLOOR: u64 = 8 << 30;
 const COMMIT_NOTE_EVERY: Duration = Duration::from_secs(60);
 /// What one build is counted to take while it runs: the driver's compiler took 1 to 4 GiB a large program.
 const COMMIT_PER_BUILD: u64 = 3 << 30;
+/// What a build of a program under [`BIG_CODE`] of console code is counted to take. Counting every build at
+/// [`COMMIT_PER_BUILD`] let one build run at a time once the world had the machine down to ten-odd GiB of commit,
+/// and 955 pipelines waited behind three while the world drew black.
+const COMMIT_PER_SMALL_BUILD: u64 = 256 << 20;
+
+/// What a build from `code` bytes of console code is counted to take.
+pub fn build_weight(code: u64) -> u64 {
+    if code >= BIG_CODE {
+        COMMIT_PER_BUILD
+    } else {
+        COMMIT_PER_SMALL_BUILD
+    }
+}
 
 /// Builds running now, each counted against the system's commit before another starts.
 static BUILDING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Waits until the system's commit covers the floor and every build already running, then counts this one in;
 /// the guard counts it out.
-fn wait_for_commit(name: &str) -> BuildSlot {
+fn wait_for_commit(name: &str, code: u64) -> BuildSlot {
+    let weight = build_weight(code);
     let mut noted: Option<Instant> = None;
     loop {
-        let running = BUILDING.load(Ordering::Acquire);
-        if commit_left() >= COMMIT_FLOOR + running * COMMIT_PER_BUILD
+        let reserved = BUILDING.load(Ordering::Acquire);
+        if commit_left() >= COMMIT_FLOOR + reserved + weight
             && BUILDING
-                .compare_exchange(running, running + 1, Ordering::AcqRel, Ordering::Acquire)
+                .compare_exchange(reserved, reserved + weight, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
         {
-            return BuildSlot;
+            return BuildSlot(weight);
         }
         if noted.is_none_or(|at| at.elapsed() >= COMMIT_NOTE_EVERY) {
             crate::com::note(format!(
@@ -849,11 +863,12 @@ fn wait_for_commit(name: &str) -> BuildSlot {
     }
 }
 
-struct BuildSlot;
+/// The commit a running build is counted to take, given back when it ends.
+struct BuildSlot(u64);
 
 impl Drop for BuildSlot {
     fn drop(&mut self) {
-        BUILDING.fetch_sub(1, Ordering::AcqRel);
+        BUILDING.fetch_sub(self.0, Ordering::AcqRel);
     }
 }
 
@@ -1132,7 +1147,11 @@ fn upgrade_thread<B: PipelineBuilder>(shared: &Shared<B>, queue: &CompileQueue<P
             return;
         };
         let name: String = key[..8].iter().map(|b| format!("{b:02x}")).collect();
-        let _slot = wait_for_commit(&name);
+        let code = match &wanted {
+            Wanted::Loaded(pso) => pso.bytecode_len(),
+            Wanted::Seen(entry) => entry.bytecode_len(),
+        };
+        let _slot = wait_for_commit(&name, u64::from(code));
         let started = Instant::now();
         let built = shared.load(&wanted).and_then(|pso| {
             Shared::<B>::build_tier(&env, &pso, Tier::Optimized)

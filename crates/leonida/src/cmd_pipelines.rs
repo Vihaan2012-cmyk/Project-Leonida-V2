@@ -504,24 +504,29 @@ fn build_all(
     // A build starts only while the machine has room for it and for the others running: parallel driver builds
     // without such a check ran a PC out of memory.
     let running = AtomicUsize::new(0);
-    let admit = || {
+    // Counted by size: 24 of the largest programs admitted together at a quarter GiB each took the process to 37 GiB.
+    let admit = |entry: &xbox_d3d12::compile_queue::SeenEntry| -> u64 {
+        let weight = match tier {
+            Tier::Quick => xbox_d3d12::compile_queue::build_weight(u64::from(entry.bytecode_len())),
+            _ => reserve,
+        };
         loop {
             let busy = running.load(Ordering::Acquire) as u64;
             let free = xbox_d3d12::compile_queue::free_ram();
-            if busy == 0 || free >= 10 * GIB + reserve * busy {
-                running.fetch_add(1, Ordering::AcqRel);
-                return;
+            if busy == 0 || free >= 10 * GIB + busy + weight {
+                running.fetch_add(weight as usize, Ordering::AcqRel);
+                return weight;
             }
             std::thread::sleep(Duration::from_millis(250));
         }
     };
-    let finish = |entry: &xbox_d3d12::compile_queue::SeenEntry| -> Result<()> {
+    let finish = |entry: &xbox_d3d12::compile_queue::SeenEntry, weight: u64| -> Result<()> {
         let one = Instant::now();
         let outcome = entry
             .load(&*seen.bytecode)
             .map_err(|e| e.to_string())
             .and_then(|pso| env.build_pso(&pso, tier).map_err(|e| e.to_string()));
-        running.fetch_sub(1, Ordering::AcqRel);
+        running.fetch_sub(weight as usize, Ordering::AcqRel);
         match outcome {
             Ok(words) => {
                 if words <= OPTIMIZE_WORDS {
@@ -561,8 +566,8 @@ fn build_all(
                     let Some(entry) = wanted.get(i) else {
                         break;
                     };
-                    admit();
-                    if let Err(e) = finish(entry) {
+                    let weight = admit(entry);
+                    if let Err(e) = finish(entry, weight) {
                         *error.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(e);
                         break;
                     }

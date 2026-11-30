@@ -1059,6 +1059,7 @@ impl Assembly {
         resources.refresh_written_in(&ranges);
         let written_in = rewriting.elapsed();
         resources.refresh_small();
+        resources.refresh_partial();
         let small = rewriting.elapsed() - written_in;
         let handles = resources.space().handles().clone();
         let rewritten = rewriting.elapsed();

@@ -21,7 +21,7 @@ pub use seen::{
 };
 pub use service::{
     PipelineBuilder, PipelineHandle, PipelineService, Resolved, ServiceConfig, ServiceStats,
-    free_ram,
+    build_weight, free_ram,
 };
 pub(crate) use service::{commit_left, private_bytes};
 

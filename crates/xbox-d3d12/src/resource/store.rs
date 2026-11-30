@@ -155,6 +155,9 @@ pub struct Resources {
     next: ResourceId,
     /// Placed textures whose image was made from their memory, by the game address of that memory.
     detiled: Mutex<BTreeSet<(u64, ResourceId)>>,
+    /// Textures read while only part of their memory was mapped, with the bytes mapped then: read again once more
+    /// is. The loading screen's layers were read as their tiles streamed in and kept the zeros of the rest.
+    partial: Mutex<(BTreeMap<ResourceId, u64>, ResourceId)>,
     host_behind: Mutex<HostIndex>,
     /// Placed textures only sampled that have an image, by their memory.
     sampled: Spans,
@@ -172,14 +175,14 @@ pub struct Resources {
     at_memory: HashMap<u64, Vec<ResourceId>>,
 }
 
-/// Bytes of evicted images `Resources::parked` keeps at most: 768 MiB, or `LEONIDA_PARKED_MB`.
+/// Bytes of evicted images `Resources::parked` keeps at most: 256 MiB, or `LEONIDA_PARKED_MB`.
 fn parked_bytes_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
         std::env::var("LEONIDA_PARKED_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(768)
+            .unwrap_or(256)
             << 20
     })
 }
@@ -209,6 +212,7 @@ impl Resources {
             items: HashMap::new(),
             next: 1,
             detiled: Mutex::new(BTreeSet::new()),
+            partial: Mutex::new((BTreeMap::new(), 0)),
             host_behind: Mutex::new(HostIndex {
                 changes: u64::MAX,
                 spans: Spans::default(),
@@ -1044,6 +1048,14 @@ impl Resources {
             if mapped == 0 {
                 return Err(ResourceError::Unmapped(id));
             }
+            {
+                let mut partial = self.partial.lock().unwrap_or_else(PoisonError::into_inner);
+                if mapped < r.size {
+                    partial.0.insert(id, mapped);
+                } else {
+                    partial.0.remove(&id);
+                }
+            }
             static PARTIAL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if mapped < r.size && PARTIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
                 crate::com::note(format!(
@@ -1215,6 +1227,55 @@ impl Resources {
 
     /// `gather`, but a range only partly bound still gives the bound parts: the bytes (zero where nothing is bound)
     /// and how many of them came from memory.
+    /// Reads again every texture read with part of its memory missing once more of it is mapped. Returns how many.
+    pub fn refresh_partial(&self) -> usize {
+        // A round of at most this many a submission, from where the last one stopped.
+        const ROUND: usize = 128;
+        let waiting: Vec<(ResourceId, u64)> = {
+            let mut partial = self.partial.lock().unwrap_or_else(PoisonError::into_inner);
+            let (map, cursor) = &mut *partial;
+            let round: Vec<(ResourceId, u64)> = map
+                .range(*cursor..)
+                .chain(map.range(..*cursor))
+                .take(ROUND)
+                .map(|(&id, &mapped)| (id, mapped))
+                .collect();
+            *cursor = round.last().map_or(0, |(id, _)| id + 1);
+            round
+        };
+        let mut made = 0;
+        for (id, before) in waiting {
+            let Some(r) = self.items.get(&id).filter(|r| r.image.is_some()) else {
+                self.partial
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0
+                    .remove(&id);
+                continue;
+            };
+            let now = self.mapped_bytes(r.memory, r.size);
+            if now > before && self.upload_texture(id).is_ok() {
+                made += 1;
+            }
+        }
+        made
+    }
+
+    /// The bytes of `va..va + len` bound to committed host memory.
+    fn mapped_bytes(&self, va: u64, len: u64) -> u64 {
+        if super::host::backed(va, len, false) {
+            return len;
+        }
+        self.space()
+            .host_pieces(va, len)
+            .into_iter()
+            .filter(|&(from, host, part)| {
+                from >= va && from - va + part <= len && super::host::backed(host, part, false)
+            })
+            .map(|(_, _, part)| part)
+            .sum()
+    }
+
     fn gather_partial(&self, va: u64, len: u64) -> (Vec<u8>, u64) {
         let pieces = self.space().host_pieces(va, len);
         if pieces.is_empty() {
