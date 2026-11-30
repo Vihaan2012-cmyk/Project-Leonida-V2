@@ -162,6 +162,10 @@ pub struct Resources {
     /// Reading every written texture at once cost the world's submissions 30-45 ms each, movie planes no frame
     /// showed among them.
     stale: Mutex<BTreeSet<ResourceId>>,
+    /// The submission each texture was last read again for written memory at. The world streams a texture in over
+    /// many submissions, a mip or a page at a time, and reading all of it again after each write read the same
+    /// textures dozens of times a second.
+    last_read: Mutex<HashMap<ResourceId, u64>>,
     /// The submission count `mark_used` stamps textures with (`set_tick`).
     tick: std::sync::atomic::AtomicU64,
     host_behind: Mutex<HostIndex>,
@@ -220,6 +224,7 @@ impl Resources {
             detiled: Mutex::new(BTreeSet::new()),
             partial: Mutex::new((BTreeMap::new(), 0)),
             stale: Mutex::new(BTreeSet::new()),
+            last_read: Mutex::new(HashMap::new()),
             tick: std::sync::atomic::AtomicU64::new(0),
             host_behind: Mutex::new(HostIndex {
                 changes: u64::MAX,
@@ -1418,13 +1423,21 @@ impl Resources {
     /// wait in `stale`.
     fn split_stale(&self, written: BTreeSet<ResourceId>) -> Vec<ResourceId> {
         const RECENT: u64 = 2;
+        /// Submissions between two reads of one texture while its memory keeps being written.
+        const SETTLE: u64 = 8;
         let now = self.tick.load(std::sync::atomic::Ordering::Relaxed);
-        let idle = |r: &Resource| r.last_used != 0 && now.saturating_sub(r.last_used) > RECENT;
+        let mut last_read = self.last_read.lock().unwrap_or_else(PoisonError::into_inner);
+        let idle = |r: &Resource, last_read: &HashMap<ResourceId, u64>| {
+            (r.last_used != 0 && now.saturating_sub(r.last_used) > RECENT)
+                || last_read
+                    .get(&r.id)
+                    .is_some_and(|&at| now.saturating_sub(at) < SETTLE)
+        };
         let mut stale = self.stale.lock().unwrap_or_else(PoisonError::into_inner);
         let mut ready = Vec::with_capacity(written.len());
         for id in written {
             match self.items.get(&id) {
-                Some(r) if idle(r) => {
+                Some(r) if idle(r, &last_read) => {
                     stale.insert(id);
                 }
                 _ => {
@@ -1434,7 +1447,7 @@ impl Resources {
             }
         }
         stale.retain(|id| match self.items.get(id) {
-            Some(r) if idle(r) => true,
+            Some(r) if idle(r, &last_read) => true,
             Some(_) => {
                 ready.push(*id);
                 false
@@ -1442,6 +1455,12 @@ impl Resources {
             None => false,
         });
         STALE_LEFT.store(stale.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        for &id in &ready {
+            last_read.insert(id, now);
+        }
+        if last_read.len() > 1 << 16 {
+            last_read.retain(|_, at| now.saturating_sub(*at) < SETTLE);
+        }
         ready
     }
 
