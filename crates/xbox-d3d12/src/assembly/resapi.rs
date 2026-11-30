@@ -325,19 +325,23 @@ impl Assembly {
             .get(id)
             .and_then(|r| r.image.as_ref().map(|i| i.image));
         let mut resources = self.resources();
-        if let Some(image) = image
-            && !resources.image_is_shared(id)
-        {
-            self.views.forget(image);
+        if image.is_some() {
             // Bindless slots written from the title's descriptors keep naming the texture after the title lets it go;
             // on the console a stale descriptor reads whatever memory is there, here it read the destroyed image
             // (READ_INVALID in a mesh shader) and the device was lost. They hold the fallbacks until written again.
+            // A texture that shares its image with another gives its slots up too: they stay this one's, and when
+            // the other lets the image go it finds only its own.
             let slots = self
                 .bindless
                 .slots_of(&std::collections::HashSet::from([id]));
             if !slots.is_empty() {
                 self.bindless.evict_slots(&slots);
             }
+        }
+        if let Some(image) = image
+            && !resources.image_is_shared(id)
+        {
+            self.views.forget(image);
         }
         let _ = resources.destroy(id);
     }

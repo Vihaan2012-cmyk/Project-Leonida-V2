@@ -911,7 +911,9 @@ impl Assembly {
     pub fn execute(&self, lists: &[Arc<CommandStream>]) -> Result<(), vk::Result> {
         let begun = Instant::now();
         self.wait_for_pipelines(lists);
+        let waits = begun.elapsed();
         self.place_described_textures();
+        let placing = begun.elapsed() - waits;
         let stand_in = if hooks::content_filter().is_some() && self.neutral_texture().is_some() {
             *self.neutral.lock().unwrap_or_else(PoisonError::into_inner)
         } else {
@@ -921,8 +923,10 @@ impl Assembly {
         exec.spill.reset();
         let filter = hooks::content_filter();
         let mut resources = self.resources();
+        let materializing = Instant::now();
         self.materialize_used(&mut resources, lists);
         self.refresh_placed_textures(&resources, lists);
+        let materialize = materializing.elapsed();
         let mut host_writes = std::mem::take(
             &mut *self
                 .pending_writes
@@ -969,8 +973,10 @@ impl Assembly {
                 ));
             }
         }
+        let rewriting = Instant::now();
         resources.refresh_written_in(&ranges);
         resources.refresh_small();
+        let rewritten = rewriting.elapsed();
         if let Some(filter) = &filter {
             self.filter_uploads(filter, &resources, lists);
         }
@@ -1128,6 +1134,10 @@ impl Assembly {
         t.gpu += gpu;
         t.finish += finish;
         t.uploaded += uploaded;
+        t.waits += waits;
+        t.placing += placing;
+        t.materialize += materialize;
+        t.rewritten += rewritten;
         t.total += begun.elapsed();
         let noted = *exec.timings_noted.get_or_insert_with(Instant::now);
         if noted.elapsed() >= TIMINGS_EVERY {
