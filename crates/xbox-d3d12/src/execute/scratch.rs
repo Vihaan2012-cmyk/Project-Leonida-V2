@@ -448,7 +448,18 @@ pub fn report_readbacks() -> Vec<(String, u32, u64, u64)> {
         return Vec::new();
     };
     let mut out: Vec<(String, u32, u64, u64)> = Vec::new();
+    let mut probes = 0;
     for (label, at, max, stride) in r.copies.drain(..) {
+        if label.starts_with("probe") {
+            // SAFETY: the mapping holds `READBACK` bytes and the copy that wrote these 32 finished.
+            let words =
+                unsafe { std::slice::from_raw_parts((r.ptr + at as usize) as *const u32, 8) };
+            if probes < 6 {
+                crate::com::note(format!("{label}: the GPU saw {words:08x?}"));
+            }
+            probes += 1;
+            continue;
+        }
         let mut most = 0u64;
         let mut all = 0u64;
         for i in 0..u64::from(max) {
