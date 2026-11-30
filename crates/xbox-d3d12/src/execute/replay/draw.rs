@@ -269,6 +269,8 @@ impl Replayer<'_> {
             };
             self.report.stats.push_calls += 1;
             self.report.stats.push_words += range.len() as u32;
+            self.push_trace
+                .pushed(&range, shader_translate::PUSH_HEAP as usize);
         }
         Ok(())
     }
@@ -288,6 +290,7 @@ impl Replayer<'_> {
         };
         let stride = if stride == 0 { width } else { stride };
         let mut records = (self.env.arena.buffer, args);
+        let mut clamped_records = false;
         match kind {
             IndirectKind::Dispatch => self.prepare_dispatch()?,
             IndirectKind::DispatchMesh => {
@@ -309,6 +312,7 @@ impl Replayer<'_> {
                     max,
                 ) {
                     records = clamped;
+                    clamped_records = true;
                     self.forget_applied();
                 } else if max > 0 {
                     self.note(
@@ -317,6 +321,9 @@ impl Replayer<'_> {
                     return Ok(());
                 }
                 self.prepare_draw(false)?;
+                if push_check() {
+                    self.note_push_check(clamped_records);
+                }
             }
             IndirectKind::Draw => self.prepare_draw(false)?,
             IndirectKind::DrawIndexed => self.prepare_draw(true)?,
@@ -406,6 +413,65 @@ impl Replayer<'_> {
         }
         Ok(())
     }
+}
+
+impl Replayer<'_> {
+    /// `LEONIDA_PUSH_CHECK=1`: what the command buffer holds in the heap words as an indirect mesh dispatch is
+    /// about to run, at most 32 notes.
+    fn note_push_check(&mut self, clamped: bool) {
+        static NOTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if NOTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 32 {
+            return;
+        }
+        let key = self.graphics.pipeline.as_ref().map_or_else(
+            || "none".to_string(),
+            |p| p.key[..4].iter().map(|x| format!("{x:02x}")).collect(),
+        );
+        let line = push_check_line(
+            &key,
+            self.env.arena.device_address,
+            &self.graphics.block,
+            self.pushed.words(),
+            self.pushed_by,
+            &self.push_trace,
+            clamped,
+        );
+        crate::com::note(line);
+    }
+}
+
+fn push_check() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LEONIDA_PUSH_CHECK").is_ok_and(|v| v == "1"))
+}
+
+/// The `LEONIDA_PUSH_CHECK` note: whether words 32-33 of the block in effect (what the command buffer holds, by
+/// the push shadow) and of the block about to be pushed are the current heap base, and whether a push of them was
+/// recorded since the push constants were last in doubt.
+fn push_check_line(
+    key: &str,
+    heap_base: u64,
+    block: &[u32; PUSH_WORDS],
+    held: Option<&[u32; PUSH_WORDS]>,
+    pushed_by: Option<BindPoint>,
+    trace: &crate::execute::state::PushTrace,
+    clamped: bool,
+) -> String {
+    let heap = shader_translate::PUSH_HEAP as usize;
+    let read =
+        |words: &[u32; PUSH_WORDS]| u64::from(words[heap]) | u64::from(words[heap + 1]) << 32;
+    let in_effect = held.map(read);
+    let verdict = if in_effect == Some(heap_base) && read(block) == heap_base {
+        "OK"
+    } else {
+        "WRONG"
+    };
+    format!(
+        "LEONIDA_PUSH_CHECK {key}: {verdict}: heap base {heap_base:#x}; words 32-33 held by the command buffer {in_effect:#x?}, in the block {:#x};          pushed since the last layout change: heap words {} ({}); pushed for {pushed_by:?}; records clamped first: {clamped}",
+        read(block),
+        trace.heap_pushed(),
+        trace.describe(),
+    )
 }
 
 /// The first draws and dispatches whose pipeline reads a root view the list never set: its address is 0, and a
@@ -518,4 +584,51 @@ fn probe_mesh(bound: &super::Bound) -> Option<(String, u64)> {
 fn skip_indirect_mesh() -> bool {
     static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *SKIP.get_or_init(|| std::env::var("LEONIDA_SKIP_INDIRECT_MESH").is_ok_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::execute::state::PushTrace;
+
+    const HEAP: u64 = 0x16_7ff1_0000;
+
+    fn block(heap: u64) -> [u32; PUSH_WORDS] {
+        let mut words = [0; PUSH_WORDS];
+        words[32] = heap as u32;
+        words[33] = (heap >> 32) as u32;
+        words
+    }
+
+    #[test]
+    fn a_held_block_with_the_heap_base_is_ok() {
+        let mut trace = PushTrace::default();
+        trace.pushed(&(0..PUSH_WORDS), 32);
+        let words = block(HEAP);
+        let line = push_check_line(
+            "e2883470",
+            HEAP,
+            &words,
+            Some(&words),
+            Some(BindPoint::Graphics),
+            &trace,
+            true,
+        );
+        assert!(line.contains("e2883470: OK"), "{line}");
+        assert!(line.contains("heap words true"), "{line}");
+    }
+
+    #[test]
+    fn zero_heap_words_in_the_command_buffer_or_nothing_pushed_is_wrong() {
+        let trace = PushTrace::default();
+        let words = block(HEAP);
+        let zero = block(0);
+        let line = push_check_line("k", HEAP, &words, Some(&zero), None, &trace, false);
+        assert!(line.contains("k: WRONG"), "{line}");
+        assert!(line.contains("heap words false"), "{line}");
+        let line = push_check_line("k", HEAP, &words, None, None, &trace, false);
+        assert!(line.contains("k: WRONG"), "{line}");
+        let line = push_check_line("k", HEAP, &zero, Some(&words), None, &trace, false);
+        assert!(line.contains("k: WRONG"), "{line}");
+    }
 }

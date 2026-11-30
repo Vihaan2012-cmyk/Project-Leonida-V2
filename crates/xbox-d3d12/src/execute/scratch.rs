@@ -51,6 +51,11 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 ";
 
+/// The kernel's layout has the push range of the pipelines' shared layout (every stage, the whole block), so the
+/// two are compatible for push constants and what a draw pushed stays in the command buffer across the kernel.
+const PUSH_STAGES: vk::ShaderStageFlags = vk::ShaderStageFlags::ALL;
+const PUSH_BYTES: u32 = shader_translate::PUSH_WORDS * 4;
+
 struct Clamp {
     layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
@@ -137,8 +142,8 @@ fn clamp_made(ctx: &VkContext, buffer: vk::Buffer) -> Option<Clamp> {
             )
             .ok()?;
         let push = [vk::PushConstantRange::default()
-            .stage_flags(vk::ShaderStageFlags::COMPUTE)
-            .size(16)];
+            .stage_flags(PUSH_STAGES)
+            .size(PUSH_BYTES)];
         let set_layouts = [set_layout];
         let layout = device
             .create_pipeline_layout(
@@ -240,7 +245,8 @@ fn barrier(
 /// Copies the `max` records of an indirect mesh dispatch at `args` in `source`, `stride` bytes apart, into the
 /// scratch ring and zeroes those whose counts Vulkan does not allow; returns the buffer and offset to dispatch
 /// from. Records commands on `cb`, which must be outside a rendering scope, and binds a compute pipeline and
-/// descriptor set of its own: the caller binds its own again. `None` when the records do not fit the ring or the
+/// descriptor set of its own, and writes the first four words of the push block: the caller binds and pushes its own
+/// again. `None` when the records do not fit the ring or the
 /// kernel could not be made; the caller then dispatches from `args` as it is.
 pub fn clamp_mesh_records(
     ctx: &VkContext,
@@ -316,7 +322,7 @@ pub fn clamp_mesh_records(
             &[clamp.set],
             &[],
         );
-        device.cmd_push_constants(cb, clamp.layout, vk::ShaderStageFlags::COMPUTE, 0, &push);
+        device.cmd_push_constants(cb, clamp.layout, PUSH_STAGES, 0, &push);
         device.cmd_dispatch(cb, max.div_ceil(64), 1, 1);
         barrier(
             ctx,

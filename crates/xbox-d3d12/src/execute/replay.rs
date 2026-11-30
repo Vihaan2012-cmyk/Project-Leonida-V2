@@ -20,7 +20,7 @@ use ash::vk;
 
 use super::barrier;
 use super::command::*;
-use super::state::{PushShadow, VertexBinder};
+use super::state::{PushShadow, PushTrace, VertexBinder};
 use super::{ReplayError, VkContext};
 use crate::pipeline::state::dxgi_to_vk;
 use crate::pipeline::{Pipeline, PipelineKind};
@@ -185,6 +185,8 @@ pub struct Replayer<'a> {
     /// point's block it was last made equal to.
     pushed: PushShadow<PUSH_WORDS>,
     pushed_by: Option<BindPoint>,
+    /// The pushes since the push constants were last in doubt, for `LEONIDA_PUSH_CHECK`.
+    push_trace: PushTrace,
     heaps: HeapBases,
     viewports: Viewports,
     scissors: Rects,
@@ -218,6 +220,7 @@ impl<'a> Replayer<'a> {
             compute: Bound::new(),
             pushed: PushShadow::default(),
             pushed_by: None,
+            push_trace: PushTrace::default(),
             heaps: HeapBases::default(),
             viewports: Viewports::new(),
             scissors: Rects::new(),
@@ -322,6 +325,7 @@ impl<'a> Replayer<'a> {
         }
         self.pushed = PushShadow::default();
         self.pushed_by = None;
+        self.push_trace.forget();
         self.dirty = DynamicDirty::all();
         self.topology_applied = None;
         self.polygon_applied = None;

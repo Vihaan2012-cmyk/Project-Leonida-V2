@@ -21,6 +21,11 @@ impl<const N: usize> Default for PushShadow<N> {
 }
 
 impl<const N: usize> PushShadow<N> {
+    /// What the command buffer holds, or `None` when nothing was pushed to it yet.
+    pub fn words(&self) -> Option<&[u32; N]> {
+        self.valid.then_some(&self.words)
+    }
+
     /// The word range to push so the command buffer holds `block`, which is then what the shadow holds.
     /// `None` when it already does. A fresh command buffer holds nothing defined, so the first block goes whole.
     pub fn update(&mut self, block: &[u32; N]) -> Option<Range<usize>> {
@@ -38,6 +43,46 @@ impl<const N: usize> PushShadow<N> {
             .unwrap_or(first);
         self.words = *block;
         Some(first..last + 1)
+    }
+}
+
+/// Which pushes a command buffer has taken since its push constants were last in doubt (a new command buffer, or
+/// another pipeline layout used in between): for the `LEONIDA_PUSH_CHECK` notes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PushTrace {
+    pushes: u32,
+    heap_words: bool,
+    last: Option<(usize, usize)>,
+}
+
+impl PushTrace {
+    /// The push constants are no longer known to hold what was pushed.
+    pub fn forget(&mut self) {
+        *self = PushTrace::default();
+    }
+
+    /// Words `range` of the block were pushed; `heap` is the block's first heap word.
+    pub fn pushed(&mut self, range: &Range<usize>, heap: usize) {
+        self.pushes += 1;
+        self.last = Some((range.start, range.end));
+        if range.start <= heap && range.end > heap + 1 {
+            self.heap_words = true;
+        }
+    }
+
+    /// Whether the two heap words were pushed since the last `forget`.
+    pub fn heap_pushed(&self) -> bool {
+        self.heap_words
+    }
+
+    pub fn describe(&self) -> String {
+        match self.last {
+            Some((start, end)) => format!(
+                "{} pushes since, the last of words {start}..{end}",
+                self.pushes
+            ),
+            None => "no push since".to_string(),
+        }
     }
 }
 
@@ -191,6 +236,36 @@ mod tests {
         shadow.update(&a);
         assert_eq!(shadow.update(&b), Some(0..1));
         assert_eq!(shadow.update(&a), Some(0..1));
+    }
+
+    #[test]
+    fn a_forgotten_shadow_pushes_the_whole_block_again_and_holds_nothing_before() {
+        let mut shadow = PushShadow::<8>::default();
+        let block = [1, 2, 3, 4, 5, 6, 7, 8];
+        assert_eq!(shadow.words(), None);
+        shadow.update(&block);
+        assert_eq!(shadow.words(), Some(&block));
+        shadow = PushShadow::default();
+        assert_eq!(shadow.words(), None);
+        assert_eq!(shadow.update(&block), Some(0..8));
+    }
+
+    #[test]
+    fn the_trace_sees_the_heap_words_pushed_only_when_a_push_covers_both() {
+        let mut trace = PushTrace::default();
+        assert!(!trace.heap_pushed());
+        trace.pushed(&(0..33), 32);
+        assert!(!trace.heap_pushed());
+        trace.pushed(&(33..40), 32);
+        assert!(!trace.heap_pushed());
+        trace.pushed(&(32..34), 32);
+        assert!(trace.heap_pushed());
+        assert_eq!(trace.describe(), "3 pushes since, the last of words 32..34");
+        trace.forget();
+        assert!(!trace.heap_pushed());
+        assert_eq!(trace.describe(), "no push since");
+        trace.pushed(&(0..64), 32);
+        assert!(trace.heap_pushed());
     }
 
     fn bind_all(binder: &mut VertexBinder) -> Vec<(u32, usize)> {
