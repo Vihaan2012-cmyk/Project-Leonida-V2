@@ -17,7 +17,7 @@ use crate::com::{
 };
 use crate::device::DeviceCore;
 use crate::stream::CommandStream;
-use crate::wait_trace;
+use crate::wait_trace::{self, Phase};
 
 pub const TYPE_DIRECT: u32 = 0;
 pub const TYPE_COMPUTE: u32 = 2;
@@ -241,7 +241,12 @@ fn run_worker_with(
     bridge: bool,
 ) {
     let mut next = None;
-    while let Some(op) = next.take().or_else(|| rx.recv().ok()) {
+    loop {
+        let idle_from = wait_trace::now();
+        let Some(op) = next.take().or_else(|| rx.recv().ok()) else {
+            break;
+        };
+        wait_trace::queue_op(info.id, Phase::Idle, idle_from, 0, "", String::new);
         match op {
             Op::Execute(mut lists) => {
                 // Lists the title executed one call after another run as one submission: each submission waits for
@@ -264,13 +269,20 @@ fn run_worker_with(
                 }
                 let started = wait_trace::now();
                 executor.execute(&info, &lists);
-                wait_trace::slow_op(info.id, "Execute", started, || {
-                    format!(
-                        "{} lists, {} fence signals held behind them",
-                        lists.len(),
-                        signals.len()
-                    )
-                });
+                wait_trace::queue_op(
+                    info.id,
+                    Phase::Execute,
+                    started,
+                    lists.len(),
+                    "Execute",
+                    || {
+                        format!(
+                            "{} lists, {} fence signals held behind them",
+                            lists.len(),
+                            signals.len()
+                        )
+                    },
+                );
                 for (timeline, value) in signals {
                     timeline.signal(value);
                     wait_trace::signal_ran(timeline_id(&timeline), value);
@@ -285,13 +297,22 @@ fn run_worker_with(
                 if !timeline.wait(value, &abort) {
                     return;
                 }
-                wait_trace::slow_op(info.id, "Wait", started, || format!("for value {value}"));
+                wait_trace::queue_op(info.id, Phase::Fence, started, 0, "Wait", || {
+                    format!("for value {value}")
+                });
             }
             Op::Tiles(call) => executor.tile_mappings(&info, *call),
             Op::Custom(f) => {
                 let started = wait_trace::now();
                 f();
-                wait_trace::slow_op(info.id, "a queued call (PresentX)", started, String::new);
+                wait_trace::queue_op(
+                    info.id,
+                    Phase::Call,
+                    started,
+                    0,
+                    "a queued call (PresentX)",
+                    String::new,
+                );
             }
             Op::Flush(done) => {
                 let _ = done.send(());

@@ -90,8 +90,31 @@ struct SiteStat {
     last_handle: usize,
 }
 
+/// What a queue's worker spends its time on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    /// Blocked for the next operation: the title has sent none.
+    Idle,
+    Execute,
+    /// A fence wait queued on the queue (`Wait`).
+    Fence,
+    /// A call queued behind the lists, `PresentX`.
+    Call,
+}
+
+#[derive(Default)]
+struct QueueStat {
+    idle: Duration,
+    execute: Duration,
+    fence: Duration,
+    call: Duration,
+    submissions: u64,
+    lists: u64,
+}
+
 #[derive(Default)]
 pub struct Tracker {
+    queues: HashMap<u32, QueueStat>,
     fences: HashMap<usize, FenceLog>,
     armed: HashMap<usize, Armed>,
     signalled: HashMap<usize, Signalled>,
@@ -295,9 +318,63 @@ impl Tracker {
                 if more > 0 { format!("; and {more} more") } else { String::new() },
             ));
         }
-        if wait.end.saturating_sub(self.last_summary) >= SUMMARY_EVERY {
-            self.last_summary = wait.end;
-            out.extend(self.summary());
+        out.extend(self.summaries(wait.end));
+        out
+    }
+
+    /// Adds `time` to what a queue's worker spent in `phase`; `lists` counts those a submission took.
+    pub fn queue_time(
+        &mut self,
+        queue: u32,
+        phase: Phase,
+        time: Duration,
+        lists: usize,
+        now: Duration,
+    ) -> Vec<String> {
+        let stat = self.queues.entry(queue).or_default();
+        match phase {
+            Phase::Idle => stat.idle += time,
+            Phase::Execute => {
+                stat.execute += time;
+                stat.submissions += 1;
+                stat.lists += lists as u64;
+            }
+            Phase::Fence => stat.fence += time,
+            Phase::Call => stat.call += time,
+        }
+        self.summaries(now)
+    }
+
+    /// The summary lines, when ten seconds have passed since the last ones.
+    fn summaries(&mut self, now: Duration) -> Vec<String> {
+        if now.saturating_sub(self.last_summary) < SUMMARY_EVERY {
+            return Vec::new();
+        }
+        self.last_summary = now;
+        let mut out = Vec::new();
+        out.extend(self.summary());
+        let mut queues: Vec<_> = self.queues.drain().collect();
+        queues.sort_by_key(|(id, _)| *id);
+        let busy: Vec<String> = queues
+            .iter()
+            .filter(|(_, q)| q.idle + q.execute + q.fence + q.call >= Duration::from_millis(100))
+            .map(|(id, q)| {
+                format!(
+                    "queue {id}: waiting for the title {:.0} ms, in Execute {:.0} ms ({} submissions, {} lists), on fences {:.0} ms, in queued calls {:.0} ms",
+                    ms(q.idle),
+                    ms(q.execute),
+                    q.submissions,
+                    q.lists,
+                    ms(q.fence),
+                    ms(q.call)
+                )
+            })
+            .collect();
+        if !busy.is_empty() {
+            out.push(format!(
+                "queue workers since the last summary: {}",
+                busy.join("; ")
+            ));
         }
         out
     }
@@ -413,13 +490,25 @@ pub fn runtime_wait(what: &str, start: Duration, detail: impl FnOnce() -> String
     }
 }
 
-/// A queue operation that took long: a submission that kept the queue's worker busy, or a GPU-side fence wait.
-pub fn slow_op(queue: u32, what: &str, start: Duration, detail: impl FnOnce() -> String) {
+/// A queue operation that took long: a submission that kept the queue's worker busy, or a GPU-side fence wait. Every
+/// operation, and the time the worker spent waiting for the next one, also goes into the ten-second summary.
+pub fn queue_op(
+    queue: u32,
+    phase: Phase,
+    start: Duration,
+    lists: usize,
+    what: &str,
+    detail: impl FnOnce() -> String,
+) {
     if !enabled() {
         return;
     }
-    let elapsed = now().saturating_sub(start);
-    if elapsed >= Duration::from_millis(threshold_ms()) {
+    let end = now();
+    let elapsed = end.saturating_sub(start);
+    if let Some(lines) = with(|t| t.queue_time(queue, phase, elapsed, lists, end)) {
+        write(lines);
+    }
+    if phase != Phase::Idle && elapsed >= Duration::from_millis(threshold_ms()) {
         write(vec![format!(
             "queue wait: queue {queue} spent {:.1} ms in {what} ({}); operations behind it were held that long",
             ms(elapsed),
@@ -447,6 +536,31 @@ mod tests {
             site: Some(0x1234),
             thread: "main",
         }
+    }
+
+    #[test]
+    fn queue_time_is_summarised_every_ten_seconds() {
+        let mut t = Tracker::default();
+        assert!(
+            t.queue_time(1, Phase::Idle, d(4_000), 0, d(4_000))
+                .is_empty()
+        );
+        assert!(
+            t.queue_time(1, Phase::Execute, d(900), 3, d(4_900))
+                .is_empty()
+        );
+        assert!(t.queue_time(2, Phase::Call, d(50), 0, d(5_000)).is_empty());
+        let lines = t.queue_time(1, Phase::Execute, d(1_100), 2, d(10_000));
+        assert_eq!(lines.len(), 1);
+        assert!(
+            lines[0].contains(
+                "queue 1: waiting for the title 4000 ms, in Execute 2000 ms (2 submissions, 5 lists)"
+            ),
+            "{}",
+            lines[0]
+        );
+        assert!(!lines[0].contains("queue 2"), "{}", lines[0]);
+        assert!(t.queue_time(1, Phase::Idle, d(10), 0, d(10_100)).is_empty());
     }
 
     #[test]
