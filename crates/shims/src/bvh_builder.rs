@@ -548,6 +548,7 @@ fn stream_note(stream: u64, memory: &dyn Memory) {
 
 #[cfg(windows)]
 mod host {
+    use std::cell::Cell;
     use std::ffi::c_void;
 
     use windows_sys::Win32::System::Memory::{
@@ -563,48 +564,67 @@ mod host {
     use crate::Shim;
     use std::collections::HashMap;
 
-    /// The process's own address space, every range checked against the page protections first.
-    pub struct Process;
+    /// The process's own address space, every range checked against the page protections first. The region the
+    /// last check ended in is remembered for the life of the value (one shim call), so the many small reads of a
+    /// build, nearly all in one heap, ask the system once.
+    #[derive(Default)]
+    pub struct Process {
+        /// The last committed region found: its first address, its end and its protection.
+        region: Cell<(u64, u64, u32)>,
+        /// Calls to `VirtualQuery` so far.
+        pub queries: Cell<u32>,
+    }
 
-    fn accessible(address: u64, length: usize, write: bool) -> bool {
-        let Some(end) = address.checked_add(length as u64) else {
-            return false;
-        };
-        if address == 0 {
-            return false;
-        }
-        let allowed = if write {
-            PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY
-        } else {
-            PAGE_READONLY
-                | PAGE_READWRITE
-                | PAGE_WRITECOPY
-                | PAGE_EXECUTE_READ
-                | PAGE_EXECUTE_READWRITE
-                | PAGE_EXECUTE_WRITECOPY
-        };
-        let mut at = address;
-        while at < end {
-            // SAFETY: VirtualQuery only reads the address space's bookkeeping for `at`.
-            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-            let size = std::mem::size_of::<MEMORY_BASIC_INFORMATION>();
-            // SAFETY: `info` is a writable MEMORY_BASIC_INFORMATION of the size passed.
-            let got = unsafe { VirtualQuery(at as *const c_void, &mut info, size) };
-            if got == 0
-                || info.State != MEM_COMMIT
-                || info.Protect & (PAGE_NOACCESS | PAGE_GUARD) != 0
-                || info.Protect & allowed == 0
-            {
+    impl Process {
+        fn accessible(&self, address: u64, length: usize, write: bool) -> bool {
+            let Some(end) = address.checked_add(length as u64) else {
+                return false;
+            };
+            if address == 0 {
                 return false;
             }
-            at = info.BaseAddress as u64 + info.RegionSize as u64;
+            let allowed = if write {
+                PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY
+            } else {
+                PAGE_READONLY
+                    | PAGE_READWRITE
+                    | PAGE_WRITECOPY
+                    | PAGE_EXECUTE_READ
+                    | PAGE_EXECUTE_READWRITE
+                    | PAGE_EXECUTE_WRITECOPY
+            };
+            let mut at = address;
+            while at < end {
+                let (base, limit, protect) = self.region.get();
+                let (limit, protect) = if at >= base && at < limit {
+                    (limit, protect)
+                } else {
+                    // SAFETY: VirtualQuery only reads the address space's bookkeeping for `at`.
+                    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+                    let size = std::mem::size_of::<MEMORY_BASIC_INFORMATION>();
+                    self.queries.set(self.queries.get() + 1);
+                    // SAFETY: `info` is a writable MEMORY_BASIC_INFORMATION of the size passed.
+                    let got = unsafe { VirtualQuery(at as *const c_void, &mut info, size) };
+                    if got == 0 || info.State != MEM_COMMIT {
+                        return false;
+                    }
+                    let base = info.BaseAddress as u64;
+                    let limit = base + info.RegionSize as u64;
+                    self.region.set((base, limit, info.Protect));
+                    (limit, info.Protect)
+                };
+                if protect & (PAGE_NOACCESS | PAGE_GUARD) != 0 || protect & allowed == 0 {
+                    return false;
+                }
+                at = limit;
+            }
+            true
         }
-        true
     }
 
     impl Memory for Process {
         fn read(&self, address: u64, length: usize) -> Option<Vec<u8>> {
-            if !accessible(address, length, false) {
+            if !self.accessible(address, length, false) {
                 return None;
             }
             let mut out = vec![0u8; length];
@@ -616,7 +636,7 @@ mod host {
         }
 
         fn write(&self, address: u64, data: &[u8]) -> bool {
-            if !accessible(address, data.len(), true) {
+            if !self.accessible(address, data.len(), true) {
                 return false;
             }
             // SAFETY: the range was just checked committed and writable, and `data` has its own length.
@@ -655,17 +675,18 @@ mod host {
 
     pub extern "win64" fn prebuild_info(this: usize, inputs: u64, stream: u64, out: u64) {
         let _ = this;
-        stream_note(stream, &Process);
-        if let Err(failure) = prebuild(&Process, inputs, out) {
+        let process = Process::default();
+        stream_note(stream, &process);
+        if let Err(failure) = prebuild(&process, inputs, out) {
             report("GetRaytracingAccelerationStructurePrebuildInfo", &failure);
-            let _ = Process.write(out, &[0u8; 24]);
+            let _ = process.write(out, &[0u8; 24]);
         }
     }
 
     pub extern "win64" fn build_batched_2x(this: usize, _list: usize, count: u32, descs: u64) {
         let _ = this;
         let _ = BATCH_STRIDE;
-        for failure in build_batched(&Process, count, descs) {
+        for failure in build_batched(&Process::default(), count, descs) {
             report("BuildRaytracingAccelerationStructureBatched2X", &failure);
         }
     }
@@ -678,7 +699,7 @@ mod host {
         mode: u32,
     ) {
         let _ = this;
-        if let Err(failure) = copy(&Process, destination, source, mode) {
+        if let Err(failure) = copy(&Process::default(), destination, source, mode) {
             report("CopyRaytracingAccelerationStructure", &failure);
         }
     }
@@ -697,7 +718,7 @@ mod host {
         if descs == 0 {
             return E_INVALIDARG;
         }
-        for failure in rehydrate_batched(&Process, count, descs) {
+        for failure in rehydrate_batched(&Process::default(), count, descs) {
             report(
                 "RehydrateRaytracingAccelerationStructureBatched2X",
                 &failure,

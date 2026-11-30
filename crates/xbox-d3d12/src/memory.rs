@@ -48,12 +48,14 @@
 //! own host memory bound into the window, so a write by the CPU needs no copy there; `take_cold_writes` tells the
 //! resource layer which images to make again. Counters: `Counters::released`, `WindowClasses`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::ffi::{CStr, c_void};
 use std::sync::{Arc, Mutex};
 
 use ash::ext::external_memory_host;
 use ash::vk;
+
+use crate::descriptor::fasthash::FastMap;
 
 mod budget;
 mod cold;
@@ -266,6 +268,15 @@ impl Extents {
 
     /// The extents touching `lo..hi`, each with the part of it inside.
     fn overlapping(&self, lo: u64, hi: u64) -> Vec<(u64, Extent, u64, u64)> {
+        self.overlapping_iter(lo, hi).collect()
+    }
+
+    /// `overlapping` without the allocation.
+    fn overlapping_iter(
+        &self,
+        lo: u64,
+        hi: u64,
+    ) -> impl Iterator<Item = (u64, Extent, u64, u64)> + '_ {
         let start = self
             .0
             .range(..lo)
@@ -274,9 +285,8 @@ impl Extents {
             .map(|(s, _)| *s)
             .unwrap_or(lo);
         self.0
-            .range(start..hi)
-            .map(|(s, e)| (*s, *e, (*s).max(lo), (*s + e.len).min(hi)))
-            .collect()
+            .range(start..hi.max(start))
+            .map(move |(s, e)| (*s, *e, (*s).max(lo), (*s + e.len).min(hi)))
     }
 
     /// Unbinds `va..va + len`, keeping what lies outside it.
@@ -371,7 +381,7 @@ pub struct AddressSpace {
     types: vk::PhysicalDeviceMemoryProperties,
     window: Window,
     extents: Extents,
-    memories: HashMap<u64, Memory>,
+    memories: FastMap<u64, Memory>,
     next_memory: u64,
     sync: sync::SyncState,
     pending: Vec<Bind>,
@@ -472,7 +482,7 @@ impl AddressSpace {
             types,
             window,
             extents: Extents::default(),
-            memories: HashMap::new(),
+            memories: FastMap::default(),
             next_memory: 1,
             sync: sync::SyncState::default(),
             pending: Vec::new(),
@@ -1261,9 +1271,11 @@ mod budget_tests;
 #[cfg(test)]
 mod cold_tests;
 pub mod hooks;
-pub mod reaper;
+#[cfg(test)]
+mod perf_tests;
 #[cfg(test)]
 mod probe;
+pub mod reaper;
 #[cfg(test)]
 mod spill_tests;
 #[cfg(test)]

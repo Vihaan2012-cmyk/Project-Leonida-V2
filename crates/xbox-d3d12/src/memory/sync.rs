@@ -28,9 +28,10 @@
 
 use ash::vk;
 
-use super::dirty::{RangeSet, Scanner, WATCH_PAGE, coalesce, intersect, subtract};
+use super::dirty::{RangeSet, Scanner, WATCH_PAGE, coalesce, for_each_page, intersect, subtract};
 use super::transfer::Copies;
 use super::*;
+use crate::descriptor::fasthash::FastMap;
 
 /// Whether the CPU will read what the GPU wrote in a range, which decides when it is copied back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -42,6 +43,36 @@ pub enum HostAccess {
     OnDemand,
     /// Never read, and not written without `mark_dirty`: never copied back.
     Never,
+}
+
+/// How the memory behind a bound range is searched for writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Always,
+    WriteWatch,
+    Scanned,
+}
+
+/// A bound range of mirrored memory that is searched for writes at every submission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Watched {
+    va: u64,
+    len: u64,
+    memory: u64,
+    memory_offset: u64,
+    /// Where the range's first byte is in the host memory.
+    host: u64,
+    kind: Kind,
+}
+
+/// The ranges `collect_dirty` and `scan_changed` look at, kept until the bindings change: the game binds tens of
+/// thousands of 64 KiB pieces, and walking all of them with a hash lookup each at every submission cost more than
+/// the few that are searched.
+#[derive(Default)]
+struct WatchList {
+    /// `Extents` changes and `SyncState::layout` when it was made.
+    key: Option<(u64, u64)>,
+    entries: Vec<Watched>,
 }
 
 /// Dirty ranges split by the queue that will copy them.
@@ -67,9 +98,12 @@ pub(super) struct SyncState {
     plan: Option<Plan>,
     pool: Option<vk::CommandPool>,
     /// The hash of each `SCAN_PAGE` of each `SyncPolicy::Scanned` memory, by memory, as last seen.
-    scan_hashes: std::collections::HashMap<u64, Vec<u64>>,
+    scan_hashes: FastMap<u64, Vec<u64>>,
     /// The window address the next scan starts at.
     scan_cursor: u64,
+    watch: WatchList,
+    /// Counts changes of a memory object other than the ones `Extents` counts (a spilled run mirrored again).
+    pub(super) layout: u64,
 }
 
 /// Bytes hashed as one piece of `SyncPolicy::Scanned` memory; a change copies the whole piece.
@@ -101,6 +135,39 @@ fn piece_hash(bytes: &[u8]) -> u64 {
             .wrapping_mul(0x100_0000_01b3);
     }
     if h == UNSEEN { 0 } else { h }
+}
+
+/// Host pages `a..b` of the extent that starts at `start` and is `len` long, whose first byte is at `host`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Ask {
+    pub(super) a: u64,
+    pub(super) b: u64,
+    pub(super) host: u64,
+    pub(super) start: u64,
+    pub(super) len: u64,
+}
+
+/// Joins asks of the same extent that overlap or touch, in host address order: one call to the system for what
+/// would have been many, with the same pages in the answer. Returns each ask (for the extent it stands for) with
+/// the host range to query.
+pub(super) fn merge_asks(asks: &mut [Ask]) -> Vec<(Ask, u64, u64)> {
+    asks.sort_unstable_by_key(|k| (k.host, k.start, k.len, k.a, k.b));
+    let mut out: Vec<(Ask, u64, u64)> = Vec::new();
+    for &ask in asks.iter() {
+        if ask.a >= ask.b {
+            continue;
+        }
+        match out.last_mut() {
+            Some((last, _, hi))
+                if (last.host, last.start, last.len) == (ask.host, ask.start, ask.len)
+                    && ask.a <= *hi =>
+            {
+                *hi = (*hi).max(ask.b);
+            }
+            _ => out.push((ask, ask.a, ask.b)),
+        }
+    }
+    out
 }
 
 impl SyncState {
@@ -213,11 +280,14 @@ impl AddressSpace {
             return;
         }
         let mut changed = Vec::new();
+        // The pages to ask the write watch about, each with the extent it lies in: neighbouring buffers of one
+        // extent are asked about in one call.
+        let mut asks: Vec<Ask> = Vec::new();
         for &(lo, len) in ranges {
             if len == 0 {
                 continue;
             }
-            for (start, extent, from, to) in self.extents.overlapping(lo, lo + len) {
+            for (start, extent, from, to) in self.extents.overlapping_iter(lo, lo + len) {
                 let Some(memory) = self.memories.get(&extent.memory) else {
                     continue;
                 };
@@ -231,12 +301,13 @@ impl AddressSpace {
                     let a = (host + (from - start)) / WATCH_PAGE * WATCH_PAGE;
                     let b = (host + (to - start)).div_ceil(WATCH_PAGE) * WATCH_PAGE;
                     let (a, b) = (a.max(host), b.min(host + extent.len));
-                    if let Some(pages) = super::dirty::fetch(a, b) {
-                        changed.extend(pages.iter().map(|&p| {
-                            let at = start + (p as u64 - host);
-                            (at, (at + WATCH_PAGE).min(start + extent.len))
-                        }));
-                    }
+                    asks.push(Ask {
+                        a,
+                        b,
+                        host,
+                        start,
+                        len: extent.len,
+                    });
                     continue;
                 }
                 if memory.policy != SyncPolicy::Scanned || self.spill {
@@ -270,11 +341,50 @@ impl AddressSpace {
                 }
             }
         }
+        for (ask, from, to) in merge_asks(&mut asks) {
+            for_each_page(from, to, |p| {
+                let at = ask.start + (p as u64 - ask.host);
+                changed.push((at, (at + WATCH_PAGE).min(ask.start + ask.len)));
+            });
+        }
         coalesce(&mut changed);
         for (lo, hi) in changed {
             self.temp.note_written(lo, hi);
             self.sync.dirty.add(lo, hi);
         }
+    }
+
+    /// Makes `sync.watch` list the bound ranges of mirrored memory that are searched for writes.
+    fn refresh_watch(&mut self) {
+        let key = (self.extents.1, self.sync.layout);
+        if self.sync.watch.key == Some(key) {
+            return;
+        }
+        let entries = &mut self.sync.watch.entries;
+        entries.clear();
+        for (&va, e) in &self.extents.0 {
+            let Some(m) = self.memories.get(&e.memory) else {
+                continue;
+            };
+            if m.mirror.is_none() {
+                continue;
+            }
+            let kind = match m.policy {
+                SyncPolicy::Marked => continue,
+                SyncPolicy::Always => Kind::Always,
+                SyncPolicy::WriteWatch => Kind::WriteWatch,
+                SyncPolicy::Scanned => Kind::Scanned,
+            };
+            entries.push(Watched {
+                va,
+                len: e.len,
+                memory: e.memory,
+                memory_offset: e.memory_offset,
+                host: m.host + e.memory_offset,
+                kind,
+            });
+        }
+        self.sync.watch.key = Some(key);
     }
 
     /// Hashes the next part of the memory mapped with `SyncPolicy::Scanned` and returns the window ranges whose
@@ -284,37 +394,36 @@ impl AddressSpace {
         if scan_whole() || self.spill {
             return Vec::new();
         }
-        let scanned: Vec<(u64, u64, u64, u64, u64)> = self
-            .extents
-            .0
+        self.refresh_watch();
+        let scanned: Vec<Watched> = self
+            .sync
+            .watch
+            .entries
             .iter()
-            .filter_map(|(&va, e)| {
-                let m = self.memories.get(&e.memory)?;
-                (m.policy == SyncPolicy::Scanned && m.mirror.is_some()).then(|| {
-                    (
-                        va,
-                        e.len,
-                        e.memory,
-                        m.host + e.memory_offset,
-                        e.memory_offset,
-                    )
-                })
-            })
+            .filter(|w| w.kind == Kind::Scanned)
+            .copied()
             .collect();
         if scanned.is_empty() {
             return Vec::new();
         }
-        let total: u64 = scanned.iter().map(|s| s.1).sum();
+        let total: u64 = scanned.iter().map(|s| s.len).sum();
         let budget = (total / 32).max(SCAN_BUDGET);
         let cursor = self.sync.scan_cursor;
         let first = scanned
             .iter()
-            .position(|&(va, len, ..)| va + len > cursor)
+            .position(|w| w.va + w.len > cursor)
             .unwrap_or(0);
         let mut changed = Vec::new();
         let mut done = 0u64;
         for k in 0..scanned.len() {
-            let (va, len, memory, host, memory_offset) = scanned[(first + k) % scanned.len()];
+            let Watched {
+                va,
+                len,
+                memory,
+                memory_offset,
+                host,
+                ..
+            } = scanned[(first + k) % scanned.len()];
             let mut at = if k == 0 && cursor > va && cursor < va + len {
                 (cursor - va) - (cursor - va) % SCAN_PAGE
             } else {
@@ -350,44 +459,40 @@ impl AddressSpace {
     }
 
     fn collect_dirty(&mut self) -> Vec<(u64, u64)> {
+        self.refresh_watch();
         let state = &mut self.sync;
         state.scanner.quiet = !scan_every();
         state.scanner.round = state.scanner.round.wrapping_add(1);
         let mut explicit = state.dirty.take();
         let mut implicit = Vec::new();
         let mut host_runs = Vec::new();
-        for (&va, extent) in &self.extents.0 {
-            let Some(memory) = self.memories.get_mut(&extent.memory) else {
-                continue;
-            };
-            if memory.mirror.is_none() {
-                continue;
-            }
-            match memory.policy {
-                SyncPolicy::Scanned if scan_whole() => implicit.push((va, va + extent.len)),
-                SyncPolicy::Marked | SyncPolicy::Scanned => {}
-                SyncPolicy::Always => implicit.push((va, va + extent.len)),
-                SyncPolicy::WriteWatch => {
-                    let host = memory.host + extent.memory_offset;
+        for w in &state.watch.entries {
+            match w.kind {
+                Kind::Scanned if scan_whole() => implicit.push((w.va, w.va + w.len)),
+                Kind::Scanned => {}
+                Kind::Always => implicit.push((w.va, w.va + w.len)),
+                Kind::WriteWatch => {
+                    let Some(memory) = self.memories.get_mut(&w.memory) else {
+                        continue;
+                    };
                     host_runs.clear();
                     if state.scanner.scan(
                         &mut memory.tiles,
-                        host,
-                        extent.len,
-                        extent.memory_offset,
+                        w.host,
+                        w.len,
+                        w.memory_offset,
                         &mut host_runs,
                     ) {
-                        implicit.extend(host_runs.iter().map(|&(lo, hi)| {
-                            (va + (lo - host), (va + (hi - host)).min(va + extent.len))
-                        }));
                         for &(lo, hi) in &host_runs {
-                            self.temp.note_written(
-                                va + (lo - host),
-                                (va + (hi - host)).min(va + extent.len),
+                            let (lo, hi) = (
+                                w.va + (lo - w.host),
+                                (w.va + (hi - w.host)).min(w.va + w.len),
                             );
+                            implicit.push((lo, hi));
+                            self.temp.note_written(lo, hi);
                         }
                     } else {
-                        implicit.push((va, va + extent.len));
+                        implicit.push((w.va, w.va + w.len));
                     }
                 }
             }

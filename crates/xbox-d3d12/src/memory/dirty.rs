@@ -58,19 +58,17 @@ impl RangeSet {
         if lo >= hi {
             return;
         }
-        let first = self
-            .0
-            .range(..lo)
-            .next_back()
-            .filter(|(_, e)| **e > lo)
-            .map(|(s, _)| *s)
-            .unwrap_or(lo);
-        let hits: Vec<(u64, u64)> = self.0.range(first..hi).map(|(s, e)| (*s, *e)).collect();
-        for (s, e) in hits {
-            self.0.remove(&s);
-            if s < lo {
-                self.0.insert(s, lo);
+        if let Some((&s, &e)) = self.0.range(..lo).next_back()
+            && e > lo
+        {
+            self.0.insert(s, lo);
+            if e > hi {
+                self.0.insert(hi, e);
+                return;
             }
+        }
+        while let Some((&s, &e)) = self.0.range(lo..hi).next() {
+            self.0.remove(&s);
             if e > hi {
                 self.0.insert(hi, e);
             }
@@ -87,6 +85,11 @@ impl RangeSet {
 
     /// The parts of this set inside `lo..hi`, in order.
     pub(super) fn pieces(&self, lo: u64, hi: u64) -> Vec<(u64, u64)> {
+        self.pieces_iter(lo, hi).collect()
+    }
+
+    /// `pieces` without the allocation.
+    pub(super) fn pieces_iter(&self, lo: u64, hi: u64) -> impl Iterator<Item = (u64, u64)> + '_ {
         let first = self
             .0
             .range(..lo)
@@ -94,10 +97,15 @@ impl RangeSet {
             .filter(|(_, e)| **e > lo)
             .map(|(s, _)| *s)
             .unwrap_or(lo);
+        let hi = hi.max(first);
         self.0
             .range(first..hi)
-            .map(|(s, e)| ((*s).max(lo), (*e).min(hi)))
-            .collect()
+            .map(move |(s, e)| ((*s).max(lo), (*e).min(hi)))
+    }
+
+    /// Whether any of this set lies inside `lo..hi`.
+    pub(super) fn touches(&self, lo: u64, hi: u64) -> bool {
+        self.pieces_iter(lo, hi).next().is_some()
     }
 }
 
@@ -129,7 +137,7 @@ pub(super) fn subtract(runs: &[(u64, u64)], set: &RangeSet) -> Vec<(u64, u64)> {
     let mut out = Vec::with_capacity(runs.len());
     for &(lo, hi) in runs {
         let mut at = lo;
-        for (s, e) in set.pieces(lo, hi) {
+        for (s, e) in set.pieces_iter(lo, hi) {
             if s > at {
                 out.push((at, s));
             }
@@ -148,7 +156,7 @@ pub(super) fn intersect(runs: &[(u64, u64)], set: &RangeSet) -> Vec<(u64, u64)> 
         return Vec::new();
     }
     runs.iter()
-        .flat_map(|&(lo, hi)| set.pieces(lo, hi))
+        .flat_map(|&(lo, hi)| set.pieces_iter(lo, hi))
         .collect()
 }
 
@@ -170,6 +178,9 @@ const QUIET_AFTER: u8 = 16;
 /// How often a quiet tile is queried, in scans: its writes are found that many submissions late at most. What the
 /// GPU reads as buffers is asked about at every submission all the same (`AddressSpace::verify_reads`).
 const QUIET_EVERY: u32 = 8;
+/// Neighbouring quiet tiles share a round, so the ones asked about in a scan form long runs: one call over 16
+/// tiles costs the system much less than 16 calls over one tile each.
+const QUIET_GROUP: u64 = 16;
 
 /// How hot each tile of a memory object is.
 #[derive(Default)]
@@ -229,10 +240,11 @@ impl Scanner {
         self.counts.resize((last - first + 1) as usize, 0);
         let mark = out.len();
         let (quiet, round) = (self.quiet, self.round);
+        let base = host.wrapping_sub(offset) / TILE;
         let resting = |tile: u64, heat: Heat| {
             quiet
                 && matches!(heat, Heat::Idle(n) if n >= QUIET_AFTER)
-                && (round.wrapping_add(tile as u32)) % QUIET_EVERY != 0
+                && (round.wrapping_add(((base + tile) / QUIET_GROUP) as u32)) % QUIET_EVERY != 0
         };
         let skipped = |tile: u64, heat: Heat| {
             matches!(heat, Heat::Hot(age) if age < PROBE_AFTER) || resting(tile, heat)
@@ -324,14 +336,12 @@ impl Scanner {
         first_tile: u64,
         out: &mut Vec<(u64, u64)>,
     ) -> bool {
-        let Some(pages) = fetch(lo, hi) else {
-            return false;
-        };
+        let counts = &mut self.counts;
         let mut run: Option<(u64, u64)> = None;
-        for page in pages {
+        let found = for_each_page(lo, hi, |page| {
             let page = page as u64;
             let tile = (page - host + offset) / TILE;
-            self.counts[(tile - first_tile) as usize] += 1;
+            counts[(tile - first_tile) as usize] += 1;
             match &mut run {
                 Some((_, end)) if *end == page => *end = page + WATCH_PAGE,
                 _ => {
@@ -341,28 +351,49 @@ impl Scanner {
                     run = Some((page, page + WATCH_PAGE));
                 }
             }
-        }
+        });
         if let Some(done) = run {
             out.push(done);
         }
-        true
+        found
     }
+}
+
+thread_local! {
+    /// The buffer `GetWriteWatch` fills, made once: sizing it for every call zeroed 8 bytes for each page asked
+    /// about.
+    static PAGES: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Calls `each` with every page written in `lo..hi` since the last query, which are reset, in calls of at most
+/// `QUERY_PAGES` pages. `false` where the system cannot say; `each` may then have seen the pages of earlier calls.
+pub(super) fn for_each_page(lo: u64, hi: u64, mut each: impl FnMut(usize)) -> bool {
+    PAGES.with(|cell| {
+        let mut window = cell.borrow_mut();
+        if window.is_empty() {
+            window.resize(QUERY_PAGES as usize + 1, 0);
+        }
+        let mut at = lo;
+        while at < hi {
+            let part = (QUERY_PAGES * WATCH_PAGE).min(hi - at);
+            let pages = ((at + part).div_ceil(WATCH_PAGE) - at / WATCH_PAGE) as usize;
+            let Some(count) = write_watch_call(at, part, &mut window[..pages]) else {
+                return false;
+            };
+            for &page in &window[..count] {
+                each(page);
+            }
+            at += part;
+        }
+        true
+    })
 }
 
 /// The pages written in `lo..hi`, queried in calls of at most `QUERY_PAGES` pages; `None` where the system cannot
 /// say.
 pub(super) fn fetch(lo: u64, hi: u64) -> Option<Vec<usize>> {
     let mut found = Vec::new();
-    let mut window = Vec::new();
-    let mut at = lo;
-    while at < hi {
-        let part = (QUERY_PAGES * WATCH_PAGE).min(hi - at);
-        window.resize((part / WATCH_PAGE) as usize, 0);
-        let count = write_watch_call(at, part, &mut window)?;
-        found.extend_from_slice(&window[..count]);
-        at += part;
-    }
-    Some(found)
+    for_each_page(lo, hi, |page| found.push(page)).then_some(found)
 }
 
 /// `WRITE_WATCH_FLAG_RESET`, which windows-sys does not carry.

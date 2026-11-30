@@ -170,7 +170,7 @@ impl AddressSpace {
 
     /// The runs that are one memory object over their whole length, in address order.
     fn whole_runs(&self) -> Vec<Whole> {
-        let mut count: HashMap<u64, u32> = HashMap::new();
+        let mut count: FastMap<u64, u32> = FastMap::default();
         for e in self.extents.0.values() {
             *count.entry(e.memory).or_default() += 1;
         }
@@ -231,6 +231,7 @@ impl AddressSpace {
                 self.h.budget.release(&spilled);
             }
             memory.mirror = mirror;
+            self.sync.layout += 1;
             memory.tiles = Tiles::default();
             self.pending.push(Bind {
                 offset: run.va - self.window.base,
