@@ -997,6 +997,7 @@ impl Assembly {
         };
         let mut exec = self.exec.lock().unwrap_or_else(PoisonError::into_inner);
         let locked = begun.elapsed();
+        let regions = crate::resource::host::RegionCache::begin();
         self.drain_releases();
         exec.spill.reset();
         let filter = hooks::content_filter();
@@ -1134,6 +1135,7 @@ impl Assembly {
         let mut submission = Submission::new(self, pool);
         let mut uploaded = 0;
         let (mut downloaded, mut declared) = (0u64, 0u64);
+        drop(regions);
         let recording = Instant::now();
         // Taken only now: textures first named by the conversion and the descriptor tables go up with the rest.
         let gathered = crate::resource::image::take_gathered();
