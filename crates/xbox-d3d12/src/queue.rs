@@ -215,9 +215,23 @@ fn run_worker(
     info: QueueInfo,
     abort: Arc<AtomicBool>,
 ) {
-    while let Ok(op) = rx.recv() {
+    let mut next = None;
+    while let Some(op) = next.take().or_else(|| rx.recv().ok()) {
         match op {
-            Op::Execute(lists) => executor.execute(&info, &lists),
+            Op::Execute(mut lists) => {
+                // Lists the title executed one call after another with nothing between them run as one submission:
+                // each submission waits for the GPU, and the world's frames were made of a score of them.
+                while let Ok(more) = rx.try_recv() {
+                    match more {
+                        Op::Execute(further) => lists.extend(further),
+                        other => {
+                            next = Some(other);
+                            break;
+                        }
+                    }
+                }
+                executor.execute(&info, &lists)
+            }
             Op::Signal(timeline, value) => timeline.signal(value),
             Op::Wait(timeline, value) => {
                 if !timeline.wait(value, &abort) {

@@ -855,6 +855,27 @@ impl Drop for BuildSlot {
     }
 }
 
+/// Physical memory free now, in bytes.
+#[cfg(windows)]
+pub fn free_ram() -> u64 {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: a zeroed structure with its length set, which the call fills.
+    unsafe {
+        let mut status: MEMORYSTATUSEX = std::mem::zeroed();
+        status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        if GlobalMemoryStatusEx(&mut status) == 0 {
+            0
+        } else {
+            status.ullAvailPhys
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn free_ram() -> u64 {
+    u64::MAX
+}
+
 /// What is left of the system's commit limit (RAM and page file).
 #[cfg(windows)]
 pub(crate) fn commit_left() -> u64 {

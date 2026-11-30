@@ -139,6 +139,11 @@ fn fill(entries: &[([u32; 8], u32)], size: usize) -> Result<Option<Vec<u32>>, Ta
 /// Puts `key` with `slot` into a table `table` made, in place; false when no entry within `PROBES` of its hash is
 /// free or already holds it, and the table has to be made again.
 pub fn insert(table: &mut [u32], key: &[u32; 8], slot: u32) -> bool {
+    insert_at(table, key, slot).is_some()
+}
+
+/// `insert`, giving the first word of the entry it wrote.
+pub fn insert_at(table: &mut [u32], key: &[u32; 8], slot: u32) -> Option<usize> {
     let mask = table[0];
     let start = hash(key);
     for probe in 0..PROBES {
@@ -146,27 +151,33 @@ pub fn insert(table: &mut [u32], key: &[u32; 8], slot: u32) -> bool {
         if table[base + 8] == EMPTY || table[base..base + 8] == key[..] {
             table[base..base + 8].copy_from_slice(key);
             table[base + 8] = slot;
-            return true;
+            return Some(base);
         }
     }
-    false
+    None
 }
 
 /// Makes `key` read as not registered, in place. Its entry stays, with slot word 0, so the probes of the keys
 /// placed after it still reach them; making the table again drops it.
 pub fn remove(table: &mut [u32], key: &[u32; 8]) {
+    remove_at(table, key);
+}
+
+/// `remove`, giving the first word of the entry it changed.
+pub fn remove_at(table: &mut [u32], key: &[u32; 8]) -> Option<usize> {
     let mask = table[0];
     let start = hash(key);
     for probe in 0..PROBES {
         let base = 1 + (start.wrapping_add(probe) & mask) as usize * ENTRY_WORDS;
         if table[base + 8] == EMPTY {
-            return;
+            return None;
         }
         if table[base..base + 8] == key[..] {
             table[base + 8] = 0;
-            return;
+            return Some(base);
         }
     }
+    None
 }
 
 /// The entries a table has room for: past this, probes run long and `insert` is refused.

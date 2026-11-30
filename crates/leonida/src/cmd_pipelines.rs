@@ -439,6 +439,21 @@ fn used_pass(args: &PipelinesArgs, env: &GameEnv) -> Result<bool> {
     let built = std::sync::atomic::AtomicUsize::new(0);
     let failed = std::sync::atomic::AtomicUsize::new(0);
     let total = wanted.len();
+    // A build starts only while the machine has room for it and for the others running: parallel driver builds
+    // without such a check ran a PC out of memory.
+    let running = std::sync::atomic::AtomicUsize::new(0);
+    let admit = || {
+        const GIB: u64 = 1 << 30;
+        loop {
+            let busy = running.load(std::sync::atomic::Ordering::Acquire) as u64;
+            let free = xbox_d3d12::compile_queue::free_ram();
+            if busy == 0 || free >= 12 * GIB + 6 * GIB * busy {
+                running.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+    };
     for batch in wanted.chunks((jobs * 8).max(32)) {
         let base = next.load(std::sync::atomic::Ordering::Relaxed);
         let taken = std::sync::atomic::AtomicUsize::new(0);
@@ -450,11 +465,13 @@ fn used_pass(args: &PipelinesArgs, env: &GameEnv) -> Result<bool> {
                         let Some(entry) = batch.get(i) else {
                             return;
                         };
+                        admit();
                         let one = Instant::now();
                         let outcome = entry
                             .load(&*seen.bytecode)
                             .map_err(|e| e.to_string())
                             .and_then(|pso| env.build_pso(&pso).map_err(|e| e.to_string()));
+                        running.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
                         match outcome {
                             Ok(()) => built.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
                             Err(e) => {

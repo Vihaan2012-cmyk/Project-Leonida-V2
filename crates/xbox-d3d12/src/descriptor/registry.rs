@@ -110,6 +110,9 @@ pub struct Registry {
     changes: Vec<(bool, [u32; 8], u32)>,
     /// Entries the built tables hold, released ones included: they stay until the tables are made again.
     occupied: [usize; 2],
+    /// The first words of the entries patched into the texture and sampler tables since `take_dirty`; `None` when
+    /// a table was made again and is to be copied whole.
+    dirty: [Option<Vec<usize>>; 2],
     /// The T# each scanned heap slot held when last looked at, by its address, and how many slots hold each T#: a
     /// texture no slot holds any longer is released, as the title streams the world in and writes new descriptors
     /// over old ones, and its bindless slot is used again. Without this the world outgrew the bindless arrays.
@@ -328,17 +331,34 @@ impl Registry {
             } else {
                 (&mut built.textures, &mut self.occupied[0])
             };
+            let which = usize::from(sampler);
             if slot == 0 {
-                images::remove(table, &key);
+                if let Some(base) = images::remove_at(table, &key)
+                    && let Some(dirty) = self.dirty[which].as_mut()
+                {
+                    dirty.push(base);
+                }
             } else {
-                if *occupied >= images::capacity(table) || !images::insert(table, &key, slot) {
+                if *occupied >= images::capacity(table) {
                     return false;
+                }
+                let Some(base) = images::insert_at(table, &key, slot) else {
+                    return false;
+                };
+                if let Some(dirty) = self.dirty[which].as_mut() {
+                    dirty.push(base);
                 }
                 *occupied += 1;
             }
         }
         built.version = self.version;
         true
+    }
+
+    /// The entries of the texture and sampler tables changed since the last call (their first words), or `None`
+    /// for a table to copy whole. Call it after `tables`.
+    pub fn take_dirty(&mut self) -> [Option<Vec<usize>>; 2] {
+        std::mem::replace(&mut self.dirty, [Some(Vec::new()), Some(Vec::new())])
     }
 
     /// The tables as the shaders read them: changed in place when something was registered or released since,
@@ -374,6 +394,7 @@ impl Registry {
                 .map(|(key, index)| (*key, images::slot(*index, Number::Float)))
                 .collect();
             self.occupied = [textures.len(), samplers.len()];
+            self.dirty = [None, None];
             self.built = Some(Tables {
                 textures: images::table(&textures)?,
                 samplers: images::table(&samplers)?,

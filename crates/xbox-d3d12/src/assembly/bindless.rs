@@ -27,6 +27,8 @@ struct TableBuffer {
     memory: vk::DeviceMemory,
     ptr: usize,
     capacity: u64,
+    /// How many words were last copied in whole.
+    words: usize,
 }
 
 /// `LEONIDA_WATCH_ADDRESS=<hex>[,<hex>...]` and `LEONIDA_WATCH_SIZE=<w>x<h>[,...]`: notes what descriptors of
@@ -427,10 +429,12 @@ impl Bindless {
                     memory,
                     ptr,
                     capacity,
+                    words: 0,
                 });
             }
         }
-        let table = slot.as_ref().expect("made above");
+        let table = slot.as_mut().expect("made above");
+        table.words = words.len();
         // SAFETY: the mapping holds `capacity >= bytes` bytes of host-coherent memory no submitted work reads now.
         unsafe {
             std::ptr::copy_nonoverlapping(
@@ -722,22 +726,49 @@ impl Bindless {
         let version = descriptors.registry.version();
         let mut buffers = Vec::new();
         if state.tables_version != Some(version) {
-            let tables = match descriptors.tables() {
-                Ok(t) => t,
-                Err(e) => {
-                    com::note_once(format!("the descriptor lookup tables failed: {e}"));
-                    return Ok(());
-                }
-            };
+            if let Err(e) = descriptors.tables() {
+                com::note_once(format!("the descriptor lookup tables failed: {e}"));
+                return Ok(());
+            }
+            let [texture_changes, sampler_changes] = descriptors.take_table_changes();
+            let tables = descriptors.tables().expect("made above");
             let (textures, samplers) = (&tables.textures, &tables.samplers);
-            let mut slot = state.textures.take();
-            let first = self.table_buffer(&mut slot, textures, false);
-            state.textures = slot;
-            let mut slot = state.samplers.take();
-            let second = self.table_buffer(&mut slot, samplers, false);
-            state.samplers = slot;
-            buffers.push((images::TEXTURE_TABLE, first?, (textures.len() * 4) as u64));
-            buffers.push((images::SAMPLER_TABLE, second?, (samplers.len() * 4) as u64));
+            let patched =
+                |slot: &Option<TableBuffer>, words: &[u32], changes: &Option<Vec<usize>>| {
+                    let (Some(table), Some(changes)) = (slot.as_ref(), changes.as_ref()) else {
+                        return false;
+                    };
+                    if table.capacity < (words.len() * 4) as u64 || table.words != words.len() {
+                        return false;
+                    }
+                    for &base in changes {
+                        let entry = &words[base..base + images::ENTRY_WORDS];
+                        // SAFETY: the mapping holds `capacity` bytes, past the entry's end; no submitted work reads
+                        // the table now.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                entry.as_ptr(),
+                                (table.ptr as *mut u32).add(base),
+                                entry.len(),
+                            )
+                        };
+                    }
+                    true
+                };
+            // Only the entries that changed are written when the table was patched in place: copying the whole
+            // table to write-combined memory took milliseconds at every submission while the world streamed in.
+            if !patched(&state.textures, textures, &texture_changes) {
+                let mut slot = state.textures.take();
+                let first = self.table_buffer(&mut slot, textures, false);
+                state.textures = slot;
+                buffers.push((images::TEXTURE_TABLE, first?, (textures.len() * 4) as u64));
+            }
+            if !patched(&state.samplers, samplers, &sampler_changes) {
+                let mut slot = state.samplers.take();
+                let second = self.table_buffer(&mut slot, samplers, false);
+                state.samplers = slot;
+                buffers.push((images::SAMPLER_TABLE, second?, (samplers.len() * 4) as u64));
+            }
             state.tables_version = Some(version);
         }
         if state.feedback.is_none() {

@@ -194,3 +194,20 @@ fn a_texture_no_heap_slot_holds_any_longer_is_released() {
     assert_ne!(registry.texture_slot(&b), 0);
     assert_eq!(registry.texture_count(), 1);
 }
+
+#[test]
+fn patched_tables_name_the_entries_that_changed() {
+    let mut registry = Registry::new();
+    let a = texture(56, 0x1_0000_0000);
+    let b = texture(56, 0x1_0000_1000);
+    registry.register_texture(&a).unwrap();
+    registry.tables().unwrap();
+    assert!(registry.take_dirty()[0].is_none());
+    registry.register_texture(&b).unwrap();
+    let words = registry.tables().unwrap().textures.clone();
+    let [textures, samplers] = registry.take_dirty();
+    let textures = textures.expect("patched in place");
+    assert_eq!(textures.len(), 1);
+    assert_eq!(words[textures[0]..textures[0] + 8], b[..]);
+    assert_eq!(samplers, Some(Vec::new()));
+}

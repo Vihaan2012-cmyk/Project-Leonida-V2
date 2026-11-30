@@ -1019,6 +1019,82 @@ mod dump {
         }
     }
 
+    /// `LEONIDA_CENSUS=<programs> cargo test -p xbox-d3d12 --release --lib spirv_census -- --ignored --nocapture`:
+    /// translates that many distinct programs the game drew with (on the CPU only) and prints where their SPIR-V
+    /// words go, by opcode, and how many came from wave64 programs.
+    #[test]
+    #[ignore]
+    fn spirv_census() {
+        let Some(limit) = std::env::var("LEONIDA_CENSUS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+        else {
+            return;
+        };
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let entries = read_entries(&root.join("Output/pipelines-seen"));
+        let store = DirBytecode::new(root.join("Output/pipelines-seen.shaders"));
+        let mut done = std::collections::HashSet::new();
+        let mut ops: std::collections::HashMap<u32, u64> = std::collections::HashMap::new();
+        let (mut total, mut wave64_words, mut programs, mut code_bytes) =
+            (0u64, 0u64, 0usize, 0u64);
+        'entries: for entry in entries {
+            let programs_of: Vec<(Vec<u8>, Stage)> = match entry.load(&store) {
+                Ok(Pso::Graphics(desc)) => [
+                    (&desc.vs, Stage::Vertex),
+                    (&desc.ms, Stage::Mesh),
+                    (&desc.ps, Stage::Pixel),
+                ]
+                .into_iter()
+                .filter(|(b, _)| !b.is_empty())
+                .map(|(b, s)| (b.0.clone(), s))
+                .collect(),
+                Ok(Pso::Compute(desc)) => vec![(desc.cs.0.clone(), Stage::Compute)],
+                _ => continue,
+            };
+            for (bytes, stage) in programs_of {
+                let hash: [u8; 32] = Sha256::digest(&bytes).into();
+                if !done.insert(hash) {
+                    continue;
+                }
+                let Ok(translated) =
+                    translate_stage(&bytes, stage, &Link::default(), FloatMode::default(), None)
+                else {
+                    continue;
+                };
+                let wave64 = matches!(open(&bytes, stage, false), Ok(Program::Fssm { blob, .. })
+                    if Fssm::parse(&blob).is_ok_and(|f| f.wave_size() == WaveSize::Wave64));
+                let words = &translated.spirv;
+                code_bytes += bytes.len() as u64;
+                total += words.len() as u64;
+                if wave64 {
+                    wave64_words += words.len() as u64;
+                }
+                let mut at = 5;
+                while at < words.len() {
+                    let count = ((words[at] >> 16) as usize).max(1);
+                    *ops.entry(words[at] & 0xffff).or_default() += count as u64;
+                    at += count;
+                }
+                programs += 1;
+                if programs >= limit {
+                    break 'entries;
+                }
+            }
+        }
+        let mut rows: Vec<_> = ops.into_iter().collect();
+        rows.sort_by(|a, b| b.1.cmp(&a.1));
+        println!(
+            "{programs} programs, {} KiB of containers, {} MiB of SPIR-V ({} MiB from wave64 programs)",
+            code_bytes >> 10,
+            total * 4 >> 20,
+            wave64_words * 4 >> 20
+        );
+        for (op, words) in rows.iter().take(30) {
+            println!("op {op}: {:.1}%", *words as f64 * 100.0 / total as f64);
+        }
+    }
+
     #[test]
     #[ignore]
     fn dump_pipeline() {

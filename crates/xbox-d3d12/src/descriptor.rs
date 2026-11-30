@@ -177,6 +177,10 @@ impl Descriptors {
         Ok(self.registry.tables()?)
     }
 
+    pub fn take_table_changes(&mut self) -> [Option<Vec<usize>>; 2] {
+        self.registry.take_dirty()
+    }
+
     /// The slot word a shader gets for these image words (0 when not registered).
     pub fn texture_slot(&self, words: &ImageWords) -> u32 {
         self.registry.texture_slot(words)
