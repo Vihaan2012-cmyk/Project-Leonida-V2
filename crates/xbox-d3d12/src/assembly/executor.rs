@@ -722,6 +722,7 @@ impl Assembly {
             let evicted = resources.evict(id);
             queue.spent.evict += lap();
             if let Some(image) = evicted {
+                self.bindless.audit_destroyed(image, "evicted");
                 self.views.forget(image);
                 queue.spent.forget += lap();
                 queue.freed += 1;
@@ -1166,6 +1167,10 @@ impl Assembly {
             }
             return Err(e);
         }
+        let mut mark = Instant::now();
+        submission.wait(fence)?;
+        // The commands hold the pipelines they bind: the last owner of one (a quick build an optimized build
+        // replaced) destroys it when they are freed, which must wait until the GPU is done with it.
         for mut list in converted {
             list.commands.clear();
             list.writes.clear();
@@ -1175,8 +1180,6 @@ impl Assembly {
         }
         spare.truncate(MAX_SPARE);
         exec.spare = spare;
-        let mut mark = Instant::now();
-        submission.wait(fence)?;
         if let Some(staging) = staging {
             staging.give_back(&handles);
         }

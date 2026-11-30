@@ -27,6 +27,9 @@ use crate::resource::{Resource, ResourceId, Resources, desc};
 /// A descriptor write: binding, array element, type, and what it holds.
 type Info = (u32, u32, vk::DescriptorType, vk::DescriptorImageInfo);
 
+mod audit;
+#[cfg(test)]
+mod audit_tests;
 mod ledger;
 #[cfg(test)]
 mod ledger_tests;
@@ -125,6 +128,7 @@ struct State {
     /// a program uses them (`revive`).
     evicted: FastSet<u32>,
     ledger: Ledger,
+    audit: audit::Audit,
     made_samplers: Vec<vk::Sampler>,
 }
 
@@ -251,6 +255,7 @@ impl Bindless {
     fn give_back(&self, state: &mut State, slots: &[u32]) {
         let mut infos = Vec::new();
         for &slot in slots {
+            state.audit.clear(slot);
             let bindings = state.ledger.clear(slot);
             self.fallbacks_for(slot, &bindings, &mut infos);
         }
@@ -293,6 +298,24 @@ impl Bindless {
         // SAFETY: no submitted work uses the set while the executor holds it between submissions; the infos outlive
         // the call.
         unsafe { self.device.update_descriptor_sets(&writes, &[]) };
+    }
+
+    /// `LEONIDA_DESCRIPTOR_AUDIT=1`: notes the slots that still hold a view of `image`, which is about to be
+    /// destroyed (`what` says why). Call it after the slots of the image's owners were given back.
+    pub fn audit_destroyed(&self, image: vk::Image, what: &str) {
+        if !audit::enabled() {
+            return;
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let raw = vk::Handle::as_raw(image);
+        for (slot, binding) in state.audit.naming(raw) {
+            let owner = state.ledger.owner(slot);
+            if state.audit.may_note() {
+                com::note(format!(
+                    "LEONIDA_DESCRIPTOR_AUDIT: image {raw:#x} {what} while slot {slot} binding {binding} still holds a view of it (ledger owner {owner:?})"
+                ));
+            }
+        }
     }
 
     /// Texture slots whose descriptors were released: they hold the fallbacks again, since a later registration
@@ -717,6 +740,10 @@ impl Bindless {
             for (binding, ..) in &real {
                 bindings.push(*binding);
             }
+            if audit::enabled() {
+                let raw = vk::Handle::as_raw(gpu_image.image);
+                state.audit.record(index, raw, bindings.as_slice());
+            }
             let stale = state.ledger.write(index, resource.id, bindings);
             self.fallbacks_for(index, &stale, &mut infos);
             infos.extend(real);
@@ -756,6 +783,7 @@ impl Bindless {
         if state.tables_version != Some(version) {
             if let Err(e) = descriptors.tables() {
                 com::note_once(format!("the descriptor lookup tables failed: {e}"));
+                self.write_infos(&infos);
                 return Ok(());
             }
             let [texture_changes, sampler_changes] = descriptors.take_table_changes();
@@ -789,21 +817,44 @@ impl Bindless {
                 let mut slot = state.textures.take();
                 let first = self.table_buffer(&mut slot, textures, false);
                 state.textures = slot;
-                buffers.push((images::TEXTURE_TABLE, first?, (textures.len() * 4) as u64));
+                match first {
+                    Ok(buffer) => {
+                        buffers.push((images::TEXTURE_TABLE, buffer, (textures.len() * 4) as u64))
+                    }
+                    Err(e) => {
+                        self.write_infos(&infos);
+                        return Err(e);
+                    }
+                }
             }
             if !patched(&state.samplers, samplers, &sampler_changes) {
                 let mut slot = state.samplers.take();
                 let second = self.table_buffer(&mut slot, samplers, false);
                 state.samplers = slot;
-                buffers.push((images::SAMPLER_TABLE, second?, (samplers.len() * 4) as u64));
+                match second {
+                    Ok(buffer) => {
+                        buffers.push((images::SAMPLER_TABLE, buffer, (samplers.len() * 4) as u64))
+                    }
+                    Err(e) => {
+                        self.write_infos(&infos);
+                        return Err(e);
+                    }
+                }
             }
             state.tables_version = Some(version);
         }
         if state.feedback.is_none() {
             let mut slot = None;
             let zeros = vec![0u32; self.count as usize];
-            let made = self.table_buffer(&mut slot, &zeros, true)?;
+            let made = self.table_buffer(&mut slot, &zeros, true);
             state.feedback = slot;
+            let made = match made {
+                Ok(buffer) => buffer,
+                Err(e) => {
+                    self.write_infos(&infos);
+                    return Err(e);
+                }
+            };
             buffers.push((images::FEEDBACK, made, u64::from(self.count) * 4));
         }
         if infos.is_empty() && buffers.is_empty() {
