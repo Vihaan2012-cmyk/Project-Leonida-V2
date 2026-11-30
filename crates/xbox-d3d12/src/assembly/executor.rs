@@ -68,12 +68,10 @@ fn commit_line(counters: &crate::memory::Counters) -> String {
     )
 }
 
-/// Whether idle textures' images are let go: only with `LEONIDA_TEXTURE_EVICT=1`. A mesh shader read an image
-/// seven seconds after it was let go (READ_INVALID) and the device was lost: something still names an evicted
-/// image that the bindless slots it owns do not cover.
+/// Whether idle textures' images are let go; `LEONIDA_TEXTURE_EVICT=0` keeps them.
 fn texture_eviction() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LEONIDA_TEXTURE_EVICT").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var("LEONIDA_TEXTURE_EVICT").map_or(true, |v| v != "0"))
 }
 
 impl Executor for AssemblyExecutor {
