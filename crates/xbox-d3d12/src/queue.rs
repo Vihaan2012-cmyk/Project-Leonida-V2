@@ -17,6 +17,7 @@ use crate::com::{
 };
 use crate::device::DeviceCore;
 use crate::stream::CommandStream;
+use crate::wait_trace;
 
 pub const TYPE_DIRECT: u32 = 0;
 pub const TYPE_COMPUTE: u32 = 2;
@@ -190,6 +191,10 @@ impl Executor for CountingExecutor {
     }
 }
 
+fn timeline_id(timeline: &Arc<dyn Timeline>) -> usize {
+    Arc::as_ptr(timeline) as *const () as usize
+}
+
 enum Op {
     Execute(Vec<Arc<CommandStream>>),
     Signal(Arc<dyn Timeline>, u64),
@@ -230,13 +235,20 @@ fn run_worker(
                         }
                     }
                 }
-                executor.execute(&info, &lists)
+                let started = wait_trace::now();
+                executor.execute(&info, &lists);
+                wait_trace::slow_op(info.id, "Execute", started, || format!("{} lists", lists.len()));
             }
-            Op::Signal(timeline, value) => timeline.signal(value),
+            Op::Signal(timeline, value) => {
+                timeline.signal(value);
+                wait_trace::signal_ran(timeline_id(&timeline), value);
+            }
             Op::Wait(timeline, value) => {
+                let started = wait_trace::now();
                 if !timeline.wait(value, &abort) {
                     return;
                 }
+                wait_trace::slow_op(info.id, "Wait", started, || format!("for value {value}"));
             }
             Op::Tiles(call) => executor.tile_mappings(&info, *call),
             Op::Custom(f) => f(),
@@ -534,7 +546,9 @@ unsafe extern "win64" fn q_signal(this: *mut c_void, fence: *mut c_void, value: 
         let Some(fence) = fence_of(fence) else {
             return E_INVALIDARG;
         };
-        state::<Queue>(this).send(Op::Signal(fence.timeline.clone(), value));
+        let queue = state::<Queue>(this);
+        wait_trace::signal_queued(timeline_id(&fence.timeline), queue.info.id, value);
+        queue.send(Op::Signal(fence.timeline.clone(), value));
     }
     S_OK
 }
@@ -710,9 +724,25 @@ unsafe extern "win64" fn f_set_event_on_completion(
     let fence = unsafe { state::<Fence>(this) };
     if event.is_null() {
         let never = AtomicBool::new(false);
+        let started = wait_trace::now();
         fence.timeline.wait(value, &never);
+        wait_trace::runtime_wait("SetEventOnCompletion without an event", started, || {
+            format!("waited for value {value}")
+        });
     } else {
         let handle = event as usize;
+        if wait_trace::enabled() {
+            let id = timeline_id(&fence.timeline);
+            wait_trace::event_armed(handle, id, value, fence.timeline.value());
+            fence.timeline.on_reached(
+                value,
+                Box::new(move || {
+                    set_event(handle);
+                    wait_trace::fence_event_set(handle);
+                }),
+            );
+            return S_OK;
+        }
         fence
             .timeline
             .on_reached(value, Box::new(move || set_event(handle)));
