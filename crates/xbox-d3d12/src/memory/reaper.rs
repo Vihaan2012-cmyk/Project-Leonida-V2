@@ -9,6 +9,7 @@ use ash::vk;
 
 #[derive(Default)]
 pub struct Retired {
+    pub views: Vec<vk::ImageView>,
     pub images: Vec<vk::Image>,
     pub buffers: Vec<vk::Buffer>,
     pub memory: Vec<vk::DeviceMemory>,
@@ -16,7 +17,10 @@ pub struct Retired {
 
 impl Retired {
     fn is_empty(&self) -> bool {
-        self.images.is_empty() && self.buffers.is_empty() && self.memory.is_empty()
+        self.views.is_empty()
+            && self.images.is_empty()
+            && self.buffers.is_empty()
+            && self.memory.is_empty()
     }
 }
 
@@ -88,6 +92,9 @@ pub fn reap(device: &ash::Device, retired: Retired) {
 fn destroy(device: &ash::Device, retired: Retired) {
     // SAFETY: `reap`'s caller promises the GPU no longer uses them and nothing else holds them.
     unsafe {
+        for view in retired.views {
+            device.destroy_image_view(view, None);
+        }
         for image in retired.images {
             device.destroy_image(image, None);
         }

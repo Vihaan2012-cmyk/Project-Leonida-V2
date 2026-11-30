@@ -1215,6 +1215,7 @@ impl AddressSpace {
         reaper::reap(
             &self.h.device,
             reaper::Retired {
+                views: Vec::new(),
                 images: Vec::new(),
                 buffers: std::mem::take(&mut self.retired_buffers),
                 memory: std::mem::take(&mut self.retired_memory),

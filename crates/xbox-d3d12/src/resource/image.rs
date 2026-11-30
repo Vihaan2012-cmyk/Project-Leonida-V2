@@ -796,6 +796,7 @@ impl GpuImage {
         crate::memory::reaper::reap(
             &h.device,
             crate::memory::reaper::Retired {
+                views: Vec::new(),
                 images: vec![self.image],
                 buffers: Vec::new(),
                 memory: vec![self.memory],

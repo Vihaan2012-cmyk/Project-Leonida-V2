@@ -99,10 +99,15 @@ impl ViewCache {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&image)
             .unwrap_or_default();
-        for (_, view) in gone {
-            // SAFETY: the caller promises no submitted work still uses the view.
-            unsafe { self.device.destroy_image_view(view, None) };
-        }
+        // Destroyed on the reaper's thread: the driver took milliseconds a view here, behind the memory the
+        // reaper frees, and a sweep of a few thousand idle textures held the submitting thread for seconds.
+        crate::memory::reaper::reap(
+            &self.device,
+            crate::memory::reaper::Retired {
+                views: gone.into_iter().map(|(_, view)| view).collect(),
+                ..Default::default()
+            },
+        );
     }
 }
 
