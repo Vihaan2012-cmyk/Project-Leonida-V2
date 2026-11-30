@@ -1408,6 +1408,20 @@ impl Emitter {
         self.frames.iter().any(|top| top.1 == frame)
     }
 
+    /// Whether vector register `reg` is a variable of its own, not an element of the array indexed accesses
+    /// write through.
+    fn direct(&self, reg: u8) -> bool {
+        self.relative.is_none_or(|(base, _)| reg < base)
+    }
+
+    /// Stores a register and remembers the value for the reads after it that it dominates: every read of a register
+    /// was a load the driver had to take apart again, and loads were the largest share of the translated words.
+    fn store_register(&mut self, var: Word, value: Word) -> Result<(), EmitError> {
+        self.store(var, value)?;
+        self.scalar_loads.insert(var, (self.frame(), value));
+        Ok(())
+    }
+
     fn scalar_load(&mut self, var: Word) -> Result<Word, EmitError> {
         if let Some((frame, id)) = self.scalar_loads.get(&var).copied()
             && self.visible(frame)
@@ -2135,8 +2149,11 @@ impl Emitter {
                 self.active_cache = [None, None];
                 let value = v(self, tmp);
                 match reg {
-                    Reg::S(r) => self.store(self.sgpr_var(*r), value)?,
+                    Reg::S(r) => self.store_register(self.sgpr_var(*r), value)?,
                     Reg::M0 => self.store(self.sgpr_var(M0), value)?,
+                    Reg::V(r) if self.direct(*r) => {
+                        self.store_register(self.vgpr_var(*r), value)?
+                    }
                     Reg::V(r) => self.store(self.vgpr_var(*r), value)?,
                     Reg::Exec => self.set_pair(EXEC, value)?,
                     Reg::Vcc => self.set_pair(VCC, value)?,
@@ -2148,15 +2165,28 @@ impl Emitter {
                 self.set_pair(*reg, v(self, tmp))?
             }
             Stmt::SetLane(reg, tmp) if self.free_write => {
-                self.store(self.vgpr_var(*reg), v(self, tmp))?;
+                if self.direct(*reg) {
+                    self.store_register(self.vgpr_var(*reg), v(self, tmp))?;
+                } else {
+                    self.store(self.vgpr_var(*reg), v(self, tmp))?;
+                }
             }
             Stmt::SetLane(reg, tmp) => {
                 let active = self.active()?;
                 let var = self.vgpr_var(*reg);
-                let old = self.load(var)?;
+                let direct = self.direct(*reg);
+                let old = if direct {
+                    self.scalar_load(var)?
+                } else {
+                    self.load(var)?
+                };
                 let u32_ = self.t.u32_;
                 let value = ok(self.b.select(u32_, None, active, v(self, tmp), old))?;
-                self.store(var, value)?;
+                if direct {
+                    self.store_register(var, value)?;
+                } else {
+                    self.store(var, value)?;
+                }
             }
             Stmt::SetRelative(base, index, value) => {
                 let (u32_, bool_) = (self.t.u32_, self.t.bool_);
@@ -2337,6 +2367,7 @@ impl Emitter {
             Expr::Get(reg) => match reg {
                 Reg::S(r) => self.scalar_load(self.sgpr_var(*r))?,
                 Reg::M0 => self.load(self.sgpr_var(M0))?,
+                Reg::V(r) if self.direct(*r) => self.scalar_load(self.vgpr_var(*r))?,
                 Reg::V(r) => self.load(self.vgpr_var(*r))?,
                 Reg::Exec => self.get_pair(EXEC)?,
                 Reg::Vcc => self.get_pair(VCC)?,

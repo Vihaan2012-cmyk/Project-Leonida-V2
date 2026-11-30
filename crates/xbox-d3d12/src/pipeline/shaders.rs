@@ -994,6 +994,12 @@ mod dump {
                 ) {
                     Ok(stage) => {
                         let words = &stage.spirv;
+                        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                        std::fs::write(
+                            root.join(format!("target/tp-{}-{name}.spv", &hex[..8])),
+                            bytes,
+                        )
+                        .expect("written");
                         let mut at = 5;
                         let (mut switches, mut widest, mut loops) = (0, 0, 0);
                         while at < words.len() {
