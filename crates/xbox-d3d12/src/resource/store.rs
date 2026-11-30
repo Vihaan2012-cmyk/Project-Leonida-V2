@@ -472,6 +472,7 @@ impl Resources {
         let Some(old) = self.items.get_mut(&id).and_then(|r| r.image.replace(fresh)) else {
             return;
         };
+        self.track_sampled(id);
         if self.images.release(old.image) {
             old.destroy(&handles);
         }
@@ -662,6 +663,9 @@ impl Resources {
             },
         );
         self.inside.insert(va, id);
+        // In the index the refresh of written textures looks through: without it the loading screen's layers, made
+        // before the title wrote their texels, were never read again and drew black.
+        self.track_sampled(id);
         Ok(id)
     }
 
