@@ -21,6 +21,7 @@ use super::objects::{pipeline_of, resource_of, root_of, signature_of};
 use super::pipelines::PendingPipeline;
 use super::resapi::image_ref;
 use super::state::Assembly;
+use super::sweep::SweepQueue;
 use super::views::identity;
 use crate::com::{self, ComPtr, Kind};
 use crate::compile_queue::DrawPolicy;
@@ -66,6 +67,28 @@ fn commit_line(counters: &crate::memory::Counters) -> String {
         private.saturating_sub(heap) / MIB,
         crate::compile_queue::commit_left() / MIB
     )
+}
+
+fn report_sweep(queue: &SweepQueue, idle: u64, cut_short: bool) {
+    if !queue.handles.is_empty() {
+        let handles: Vec<String> = queue.handles.iter().map(|h| format!("{h:#x}")).collect();
+        com::note(format!("textures let go: {}", handles.join(" ")));
+    }
+    com::note(format!(
+        "textures: {} images no program used for {idle} submissions were let go ({} slots, {} of {} found{}); sweep took {:.1} ms in {} steps: {}",
+        queue.freed,
+        queue.slots,
+        queue.found - queue.len(),
+        queue.found,
+        if cut_short {
+            ", cut short by the next sweep"
+        } else {
+            ""
+        },
+        queue.spent.total().as_secs_f64() * 1000.0,
+        queue.steps,
+        queue.spent.describe()
+    ));
 }
 
 /// Whether idle textures' images are let go; `LEONIDA_TEXTURE_EVICT=0` keeps them.
@@ -631,45 +654,83 @@ impl Assembly {
     /// those registered for shaders since the last submission.
     /// After a submission: the textures its programs used (`Bindless::take_feedback`) are marked with this
     /// submission, evicted slots among them made again, and (unless `LEONIDA_TEXTURE_EVICT=0`) the images of placed
-    /// textures no program used for `IDLE` submissions are let go every `SWEEP`: game memory keeps their texels, as
-    /// it is the only copy on the console, and a use makes them again.
-    fn track_texture_use(&self, resources: &mut Resources) {
+    /// textures no program used for `IDLE` submissions are let go: game memory keeps their texels, as it is the only
+    /// copy on the console, and a use makes them again. Every `SWEEP` submissions finds those textures; a few go
+    /// after each submission, within a time budget (`sweep::BUDGET`). Returns the time the sweep took.
+    fn track_texture_use(&self, resources: &mut Resources) -> Duration {
         const SWEEP: u64 = 120;
         const IDLE: u64 = 600;
         static TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static QUEUE: std::sync::Mutex<SweepQueue> = std::sync::Mutex::new(SweepQueue::new());
         let tick = TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let used = self.bindless.take_feedback();
         for id in self.bindless.owners_of(&used) {
             resources.mark_used(id, tick);
         }
         self.bindless.revive(&used);
-        if !tick.is_multiple_of(SWEEP) || tick <= IDLE || !texture_eviction() {
-            return;
+        if tick <= IDLE || !texture_eviction() {
+            return Duration::ZERO;
         }
-        let idle: std::collections::HashSet<ResourceId> =
-            resources.idle_textures(tick - IDLE).into_iter().collect();
-        if idle.is_empty() {
-            return;
+        let started = Instant::now();
+        let mut queue = QUEUE.lock().unwrap_or_else(PoisonError::into_inner);
+        if tick.is_multiple_of(SWEEP) {
+            if !queue.is_empty() {
+                report_sweep(&queue, IDLE, true);
+            }
+            let scanning = Instant::now();
+            let idle = resources.idle_textures(tick - IDLE);
+            queue.refill(idle, tick - IDLE, scanning.elapsed());
         }
-        let slots = self.bindless.slots_of(&idle);
-        self.bindless.evict_slots(&slots);
-        let mut freed = 0;
-        let mut handles = Vec::new();
-        for id in idle {
-            if let Some(image) = resources.evict(id) {
-                self.views.forget(image);
-                freed += 1;
-                use ash::vk::Handle;
-                handles.push(format!("{:#x}", image.as_raw()));
+        while !queue.is_empty() {
+            let step = queue.next_step(|id, before| resources.is_idle_texture(id, before));
+            if !step.is_empty() {
+                let step: std::collections::HashSet<ResourceId> = step.into_iter().collect();
+                self.let_go(resources, &step, &mut queue);
+            }
+            if !queue.may_continue(started) {
+                break;
             }
         }
-        if crate::execute::checkpoints::enabled() && !handles.is_empty() {
-            com::note(format!("textures let go: {}", handles.join(" ")));
+        if queue.is_empty() && queue.found > 0 {
+            report_sweep(&queue, IDLE, false);
+            queue.found = 0;
         }
-        com::note(format!(
-            "textures: {freed} images no program used for {IDLE} submissions were let go ({} slots)",
-            slots.len()
-        ));
+        started.elapsed()
+    }
+
+    /// The fallbacks go into the slots that hold `step`'s images, then the images are let go.
+    fn let_go(
+        &self,
+        resources: &mut Resources,
+        step: &std::collections::HashSet<ResourceId>,
+        queue: &mut SweepQueue,
+    ) {
+        let mut mark = Instant::now();
+        let mut lap = || {
+            let spent = mark.elapsed();
+            mark = Instant::now();
+            spent
+        };
+        let slots = self.bindless.slots_of(step);
+        queue.spent.slots += lap();
+        self.bindless.evict_slots(&slots);
+        queue.spent.write += lap();
+        queue.slots += slots.len();
+        queue.steps += 1;
+        let log = crate::execute::checkpoints::enabled();
+        for &id in step {
+            let evicted = resources.evict(id);
+            queue.spent.evict += lap();
+            if let Some(image) = evicted {
+                self.views.forget(image);
+                queue.spent.forget += lap();
+                queue.freed += 1;
+                if log {
+                    use ash::vk::Handle;
+                    queue.handles.push(image.as_raw());
+                }
+            }
+        }
     }
 
     fn materialize_used(&self, resources: &mut Resources, lists: &[Arc<CommandStream>]) {
@@ -1123,7 +1184,7 @@ impl Assembly {
         crate::execute::gpu_timer::finish(&self.gpu.ctx.device, gpu.as_secs_f64() * 1e3);
         drop(space);
         let finishing = Instant::now();
-        self.track_texture_use(&mut resources);
+        let sweep = self.track_texture_use(&mut resources);
         let feedback = finishing.elapsed();
         crate::resource::dump::maybe(&resources);
         resources.check_stale();
@@ -1165,6 +1226,7 @@ impl Assembly {
         t.resource_lock += resource_lock;
         t.host += host;
         t.feedback += feedback;
+        t.sweep += sweep;
         t.stale += stale;
         t.reclaim += reclaim;
         t.written_in += written_in;

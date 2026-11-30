@@ -745,16 +745,25 @@ impl Resources {
     pub fn idle_textures(&self, before: u64) -> Vec<ResourceId> {
         self.items
             .values()
-            .filter(|r| {
-                r.origin == Origin::Placed
-                    && r.image.is_some()
-                    && r.last_used < before
-                    && !r.gpu_written
-                    && r.desc.detiles_for_sampling()
-            })
+            .filter(|r| Self::is_idle_candidate(r, before))
             .filter(|r| !self.image_is_shared(r.id))
             .map(|r| r.id)
             .collect()
+    }
+
+    /// Whether `id` would be one of `idle_textures(before)` now.
+    pub fn is_idle_texture(&self, id: ResourceId, before: u64) -> bool {
+        self.items
+            .get(&id)
+            .is_some_and(|r| Self::is_idle_candidate(r, before) && !self.image_is_shared(id))
+    }
+
+    fn is_idle_candidate(r: &Resource, before: u64) -> bool {
+        r.origin == Origin::Placed
+            && r.image.is_some()
+            && r.last_used < before
+            && !r.gpu_written
+            && r.desc.detiles_for_sampling()
     }
 
     /// Lets the image of `id` go and makes it deferred again: the next use makes it from game memory. Returns the

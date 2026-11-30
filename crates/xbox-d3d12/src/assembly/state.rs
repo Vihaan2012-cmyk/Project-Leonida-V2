@@ -188,6 +188,8 @@ pub struct ExecTimings {
     /// The parts of `finish`: reading which textures programs used, checking textures for stale texels, and
     /// releasing what the submission no longer needs.
     pub feedback: Duration,
+    /// Also in `feedback`: finding idle textures and letting their images go.
+    pub sweep: Duration,
     pub stale: Duration,
     pub reclaim: Duration,
     /// The parts of `rewritten`: textures over written memory, small textures whose texels changed, and the
@@ -212,7 +214,7 @@ impl ExecTimings {
         let ms = |d: Duration| d.as_secs_f64() * 1000.0 / f64::from(n);
         format!(
             "{} submissions, ms each: prepare {:.2}, convert {:.2}, bindless {:.2}, memory {:.2}, record {:.2}, \
-             end {:.2}, submit {:.2}, gpu {:.2}, finish {:.2}, total {:.2}; uploads {:.1} MiB each, copied back {:.1} MiB of {:.1} MiB views written through; textures read from memory {:.1} each;              of prepare: pipeline waits {:.2}, placing {:.2}, making images {:.2}, written textures {:.2}, executor lock {:.2}, resources lock {:.2}, host writes {:.2};              of finish: feedback {:.2}, stale texels {:.2}, reclaim {:.2};              texture images made {:.2}, texels read {:.2};              of written textures: over written memory {:.2}, small {:.2}, uploads {:.2}; textures made again over GPU writes {:.1} and host writes {:.1} each; {:.0} commands each",
+             end {:.2}, submit {:.2}, gpu {:.2}, finish {:.2}, total {:.2}; uploads {:.1} MiB each, copied back {:.1} MiB of {:.1} MiB views written through; textures read from memory {:.1} each;              of prepare: pipeline waits {:.2}, placing {:.2}, making images {:.2}, written textures {:.2}, executor lock {:.2}, resources lock {:.2}, host writes {:.2};              of finish: feedback {:.2} (of it sweep {:.2}), stale texels {:.2}, reclaim {:.2};              texture images made {:.2}, texels read {:.2};              of written textures: over written memory {:.2}, small {:.2}, uploads {:.2}; textures made again over GPU writes {:.1} and host writes {:.1} each; {:.0} commands each",
             self.submissions,
             ms(self.prepare),
             ms(self.convert),
@@ -236,6 +238,7 @@ impl ExecTimings {
             ms(self.resource_lock),
             ms(self.host),
             ms(self.feedback),
+            ms(self.sweep),
             ms(self.stale),
             ms(self.reclaim),
             ms(made),
