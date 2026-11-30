@@ -150,6 +150,10 @@ pub struct Resources {
     /// world streams the same sizes and formats back in, and making an image took a millisecond.
     parked: std::collections::VecDeque<(ResourceDesc, GpuImage)>,
     parked_bytes: u64,
+    /// Every resource by its address and by its memory: looking through all of them for the ones at one place took
+    /// milliseconds at each texture made and each resource let go once the world held a hundred thousand.
+    at_address: HashMap<u64, Vec<ResourceId>>,
+    at_memory: HashMap<u64, Vec<ResourceId>>,
 }
 
 /// Bytes of evicted images `Resources::parked` keeps at most.
@@ -184,6 +188,8 @@ impl Resources {
             images: SharedImages::default(),
             parked: std::collections::VecDeque::new(),
             parked_bytes: 0,
+            at_address: HashMap::new(),
+            at_memory: HashMap::new(),
         }
     }
 
@@ -313,6 +319,7 @@ impl Resources {
         self.next += 1;
         // Aliasing buffers may start at the same address; the first one keeps the entry.
         self.by_address.entry(address).or_insert(id);
+        self.index(id, address, memory);
         self.items.insert(
             id,
             Resource {
@@ -542,6 +549,7 @@ impl Resources {
         self.images.note_made();
         let id = self.next;
         self.next += 1;
+        self.index(id, va, va);
         self.items.insert(
             id,
             Resource {
@@ -572,10 +580,32 @@ impl Resources {
 
     /// The image of a live texture placed at `va` with this very description, shared with a resource made now: the
     /// title places its targets again over the same memory and the console keeps no new memory for it.
+    fn index(&mut self, id: ResourceId, address: u64, memory: u64) {
+        self.at_address.entry(address).or_default().push(id);
+        self.at_memory.entry(memory).or_default().push(id);
+    }
+
+    fn unindex(&mut self, id: ResourceId, address: u64, memory: u64) {
+        for (map, key) in [
+            (&mut self.at_address, address),
+            (&mut self.at_memory, memory),
+        ] {
+            if let Some(ids) = map.get_mut(&key) {
+                ids.retain(|&i| i != id);
+                if ids.is_empty() {
+                    map.remove(&key);
+                }
+            }
+        }
+    }
+
     fn placed_image_of(&mut self, va: u64, desc: &ResourceDesc) -> Option<GpuImage> {
         let image = self
-            .items
-            .values()
+            .at_memory
+            .get(&va)
+            .into_iter()
+            .flatten()
+            .filter_map(|id| self.items.get(id))
             .filter(|r| r.origin == Origin::Placed && r.memory == va)
             .filter(|r| {
                 r.desc == *desc || r.image.as_ref().is_some_and(|i| aliases(&r.desc, i, desc))
@@ -748,6 +778,7 @@ impl Resources {
 
     pub fn destroy(&mut self, id: ResourceId) -> Result<(), ResourceError> {
         let r = self.items.remove(&id).ok_or(ResourceError::Unknown(id))?;
+        self.unindex(id, r.address, r.memory);
         super::stale::forget(id);
         if self.inside.get(&r.address) == Some(&id) {
             self.inside.remove(&r.address);
@@ -755,8 +786,11 @@ impl Resources {
         if self.by_address.get(&r.address) == Some(&id) {
             self.by_address.remove(&r.address);
             if let Some(alias) = self
-                .items
-                .values()
+                .at_address
+                .get(&r.address)
+                .into_iter()
+                .flatten()
+                .filter_map(|other| self.items.get(other))
                 .find(|other| {
                     other.address == r.address && self.inside.get(&other.address) != Some(&other.id)
                 })
