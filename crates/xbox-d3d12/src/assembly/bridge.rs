@@ -610,6 +610,9 @@ fn convert_into(
                     }
                     continue;
                 }
+                if !compute && left_out(state) {
+                    continue;
+                }
                 if kind == IndirectKind::DispatchMesh && compute_dropped_lately() {
                     r.note("mesh ExecuteIndirects are dropped while compute work they may read from is");
                     continue;
