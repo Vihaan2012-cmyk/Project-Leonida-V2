@@ -3379,10 +3379,22 @@ impl Lifter {
                     let (base, words) = self.descriptor(arg(1)?, inst)?;
                     // A load past the buffer's size reads zero on the console, and titles rely on it: the world's
                     // light-list mesh shaders took a loop count from past the end of a small buffer, and with
-                    // what memory held there instead they ran every loop to its cap. Scalar loads take the size in
-                    // bytes whatever the stride; scaling it by the stride wrapped the all-ones size of unbounded
-                    // buffers to a few bytes, and their loads read zero addresses.
-                    (base, Some(words[2]))
+                    // what memory held there instead they ran every loop to its cap. The size counts records of
+                    // the stride when there is one; the product saturates, as the all-ones size of an unbounded
+                    // buffer times its stride wrapped to a few bytes and its loads read zero addresses.
+                    let sixteen = self.c(16);
+                    let stride = self.bin(Bin::ShrU, words[1], sixteen);
+                    let field = self.c(0x3FFF);
+                    let stride = self.bin(Bin::And, stride, field);
+                    let zero = self.c(0);
+                    let raw = self.cmp(Cmp::Eq, stride, zero);
+                    let low = self.bin(Bin::Mul, words[2], stride);
+                    let high = self.bin(Bin::MulHiU, words[2], stride);
+                    let wrapped = self.cmp(Cmp::Ne, high, zero);
+                    let all = self.c(u32::MAX);
+                    let strided = self.value(Expr::Select(wrapped, all, low));
+                    let limit = self.value(Expr::Select(raw, words[2], strided));
+                    (base, Some(limit))
                 } else {
                     (self.scalar64(arg(1)?, inst)?, None)
                 };

@@ -428,6 +428,18 @@ fn used_pass(args: &PipelinesArgs, env: &GameEnv) -> Result<bool> {
     if let Some(limit) = args.limit {
         wanted.truncate(limit);
     }
+    // The largest programs first: the driver takes minutes over a few of them, and started last they left one
+    // worker building alone at the end of a run while the others had nothing to do.
+    let size = |entry: &xbox_d3d12::compile_queue::SeenEntry| match entry.load(&*seen.bytecode) {
+        Ok(xbox_d3d12::compile_queue::Pso::Graphics(desc)) => {
+            desc.vs.0.len() + desc.ps.0.len() + desc.gs.0.len() + desc.ms.0.len()
+        }
+        Ok(xbox_d3d12::compile_queue::Pso::Compute(desc)) => desc.cs.0.len(),
+        Err(_) => 0,
+    };
+    let mut sized: Vec<(usize, _)> = wanted.into_iter().map(|e| (size(&e), e)).collect();
+    sized.sort_by_key(|(bytes, _)| std::cmp::Reverse(*bytes));
+    let wanted: Vec<_> = sized.into_iter().map(|(_, e)| e).collect();
     println!(
         "{} pipelines the game drew with, {} of them described in the log",
         used.len(),

@@ -567,7 +567,12 @@ fn scalar_load(name: &str, inst: &Inst, wave: &mut Wave, memory: &Memory) -> Res
     let base_arg = arg(inst, 1)?;
     let (base, limit) = if name.starts_with("s_buffer") {
         let d = descriptor(wave, base_arg, inst)?;
-        (d.base, Some(d.records))
+        let limit = if d.stride == 0 {
+            d.records
+        } else {
+            (d.records * d.stride).min(u64::from(u32::MAX))
+        };
+        (d.base, Some(limit))
     } else {
         (wave.read_scalar64(base_arg, inst)?, None)
     };
