@@ -1397,7 +1397,12 @@ impl Resources {
         ready
             .into_iter()
             .filter(|&id| match self.refresh_texture(id) {
-                Ok(made) => made,
+                Ok(made) => {
+                    if made {
+                        self.count_remade(id);
+                    }
+                    made
+                }
                 Err(e) => {
                     crate::com::note_once(format!(
                         "a texture whose memory was written could not be made again: {e}"
@@ -1438,6 +1443,26 @@ impl Resources {
         });
         STALE_LEFT.store(stale.len() as u64, std::sync::atomic::Ordering::Relaxed);
         ready
+    }
+
+    fn count_remade(&self, id: ResourceId) {
+        let Some(r) = self.items.get(&id) else {
+            return;
+        };
+        let key = format!(
+            "{}x{}x{} format {} flags {:#x}, {} KiB",
+            r.desc.width,
+            r.desc.height,
+            r.desc.depth_or_array_size,
+            r.desc.format,
+            r.desc.flags,
+            r.size >> 10
+        );
+        *REMADE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(key)
+            .or_insert(0) += 1;
     }
 
     /// Records that the image of `id` was made from the texels at `memory`.
@@ -1782,6 +1807,22 @@ impl Batch {
 }
 
 static TEXTURE_READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Textures read again for written memory since the last `take_remade`, by description.
+static REMADE: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
+
+/// The descriptions of the textures read again most since the last call, with how many times.
+pub fn take_remade() -> String {
+    let mut all: Vec<(String, u64)> = std::mem::take(&mut *REMADE.lock().unwrap_or_else(PoisonError::into_inner))
+        .into_iter()
+        .collect();
+    all.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+    all.iter()
+        .take(8)
+        .map(|(key, n)| format!("{n} x {key}"))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 /// Textures left stale after the last refresh, waiting for a program to use them.
 static STALE_LEFT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
