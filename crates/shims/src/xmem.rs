@@ -922,41 +922,40 @@ mod imp {
 
     /// Where else `va..va + len` is seen when the title mapped its physical pages more than once (it maps the
     /// pages of a texture it fills from the CPU in a CPU reservation and in the reservations its descriptors name,
-    /// some made before the memory hooks were installed): the addresses of the other views that hold every page of
-    /// the range in the same order.
-    pub fn aliases(va: usize, len: usize) -> Vec<usize> {
+    /// some made before the memory hooks were installed): the other views of each mapped page of the range, as
+    /// `(address, length)` runs. Pages are followed one by one, so a view that holds only some of the pages, or
+    /// holds them in another order, still gets the runs it shares; the answer changes as pages are mapped, so it
+    /// is not worth keeping.
+    pub fn aliases(va: usize, len: usize) -> Vec<(usize, usize)> {
         if len == 0 {
             return Vec::new();
         }
         let Ok(state) = STATE.lock() else {
             return Vec::new();
         };
-        let base = va - va % PAGE;
-        let Some(&page) = state.views.get(&base) else {
-            return Vec::new();
-        };
-        let last = (va + len - 1) - (va + len - 1) % PAGE;
-        let whole = |alias: usize| {
-            let mut at = base;
-            while at <= last {
-                match state.views.get(&at) {
-                    Some(here) if state.views.get(&(alias + (at - base))) == Some(here) => {}
-                    _ => return false,
+        let end = va + len;
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        let mut at = va - va % PAGE;
+        while at < end {
+            if let Some(page) = state.views.get(&at) {
+                let (from, to) = (va.max(at), end.min(at + PAGE));
+                for &alias in state.by_page.get(page).into_iter().flatten() {
+                    if alias != at {
+                        runs.push((alias + (from - at), alias + (to - at)));
+                    }
                 }
-                at += PAGE;
             }
-            true
-        };
-        state
-            .by_page
-            .get(&page)
-            .into_iter()
-            .flatten()
-            .copied()
-            .filter(|&at| at != base)
-            .filter(|&alias| whole(alias))
-            .map(|alias| alias + (va - base))
-            .collect()
+            at += PAGE;
+        }
+        runs.sort_unstable();
+        let mut joined: Vec<(usize, usize)> = Vec::new();
+        for (lo, hi) in runs {
+            match joined.last_mut() {
+                Some(last) if lo <= last.1 => last.1 = last.1.max(hi),
+                _ => joined.push((lo, hi)),
+            }
+        }
+        joined.into_iter().map(|(lo, hi)| (lo, hi - lo)).collect()
     }
 
     /// The page a DirectStorage page-table entry names: the address of a mapped view of a page, else an entry
