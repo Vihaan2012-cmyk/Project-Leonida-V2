@@ -146,7 +146,14 @@ pub struct Resources {
     /// anything took milliseconds once a game held tens of thousands of textures.
     host_behind: Mutex<(u64, HostBehind)>,
     images: SharedImages,
+    /// Images of evicted textures kept for the next texture made with the same description, oldest first: the
+    /// world streams the same sizes and formats back in, and making an image took a millisecond.
+    parked: std::collections::VecDeque<(ResourceDesc, GpuImage)>,
+    parked_bytes: u64,
 }
+
+/// Bytes of evicted images `Resources::parked` keeps at most.
+const PARKED_BYTES: u64 = 768 << 20;
 
 impl Resources {
     pub fn new(space: AddressSpace) -> Resources {
@@ -175,6 +182,8 @@ impl Resources {
             detiled: Mutex::new(BTreeSet::new()),
             host_behind: Mutex::new((u64::MAX, HashMap::new())),
             images: SharedImages::default(),
+            parked: std::collections::VecDeque::new(),
+            parked_bytes: 0,
         }
     }
 
@@ -337,11 +346,18 @@ impl Resources {
         let started = std::time::Instant::now();
         let image = match self.placed_image_of(memory, &desc) {
             Some(image) => image,
-            None => {
-                let image = GpuImage::create_with(&self.handles(), &desc, target_use(&desc))?;
-                self.images.note_made();
-                image
-            }
+            None => match self.parked.iter().position(|(d, _)| *d == desc) {
+                Some(at) => {
+                    let (_, image) = self.parked.remove(at).expect("found");
+                    self.parked_bytes -= image.grant.size;
+                    image
+                }
+                None => {
+                    let image = GpuImage::create_with(&self.handles(), &desc, target_use(&desc))?;
+                    self.images.note_made();
+                    image
+                }
+            },
         };
         IMAGE_NANOS.fetch_add(
             started.elapsed().as_nanos() as u64,
@@ -643,9 +659,16 @@ impl Resources {
         }
         let image = r.image.take()?;
         r.deferred = true;
-        let (memory, handle) = (r.memory, image.image);
+        let (memory, handle, desc) = (r.memory, image.image, r.desc);
         if self.images.release(handle) {
-            image.destroy(&handles);
+            self.parked_bytes += image.grant.size;
+            self.parked.push_back((desc, image));
+            while self.parked_bytes > PARKED_BYTES
+                && let Some((_, old)) = self.parked.pop_front()
+            {
+                self.parked_bytes -= old.grant.size;
+                old.destroy(&handles);
+            }
         }
         self.detiled
             .lock()
