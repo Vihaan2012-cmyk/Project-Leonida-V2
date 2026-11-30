@@ -54,7 +54,7 @@ fn a_texture_whose_bytes_did_not_change_is_not_made_again() {
     each_gpu(|resources| {
         let desc = texture();
         let size = desc.allocation_info().unwrap().size.next_multiple_of(PAGE);
-        let region = Region::new_in(size + PAGE, false, 5 << 30, 1 << 26, 28);
+        let region = Region::new(size + PAGE, false);
         resources
             .space_mut()
             .map_host(region.address, region.len, SyncPolicy::Always)
