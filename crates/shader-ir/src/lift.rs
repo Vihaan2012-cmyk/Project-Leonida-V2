@@ -3375,28 +3375,50 @@ impl Lifter {
                     Operand::Named(_) if name.ends_with("dwordx2") => (None, 2),
                     _ => return Err(unsupported(inst)),
                 };
-                let base = if name.starts_with("s_buffer") {
-                    self.descriptor(arg(1)?, inst)?.0
+                let (base, limit) = if name.starts_with("s_buffer") {
+                    let (base, words) = self.descriptor(arg(1)?, inst)?;
+                    // A load past the buffer's size reads zero on the console, and titles rely on it: the world's
+                    // light-list mesh shaders took a loop count from past the end of a small buffer, and with
+                    // what memory held there instead they ran every loop to its cap.
+                    let sixteen = self.c(16);
+                    let stride = self.bin(Bin::ShrU, words[1], sixteen);
+                    let field = self.c(0x3FFF);
+                    let stride = self.bin(Bin::And, stride, field);
+                    let zero = self.c(0);
+                    let raw = self.cmp(Cmp::Eq, stride, zero);
+                    let strided = self.bin(Bin::Mul, words[2], stride);
+                    let limit = self.value(Expr::Select(raw, words[2], strided));
+                    (base, Some(limit))
                 } else {
-                    self.scalar64(arg(1)?, inst)?
+                    (self.scalar64(arg(1)?, inst)?, None)
                 };
-                let displacement = match inst.args.get(2).map(|a| &a.operand) {
-                    Some(Operand::Int(value)) => self.c64(*value as u64),
-                    Some(Operand::Named(null)) if null == "null" => self.c64(0),
-                    None => self.c64(0),
+                let offset32 = match inst.args.get(2).map(|a| &a.operand) {
+                    Some(Operand::Int(value)) => self.c(*value as u32),
+                    Some(Operand::Named(null)) if null == "null" => self.c(0),
+                    None => self.c(0),
                     Some(_) => {
                         let register = self.scalar(arg(2)?, inst)?;
-                        let register = self.un(Un::Zext, register);
-                        let extra = self.c64(offset as u64);
-                        self.bin(Bin::Add64, register, extra)
+                        let extra = self.c(offset as u32);
+                        self.bin(Bin::Add, register, extra)
                     }
                 };
+                let displacement = self.un(Un::Zext, offset32);
                 let start = self.bin(Bin::Add64, base, displacement);
                 let mut words = Vec::new();
                 for dword in 0..count {
                     let step = self.c64(4 * u64::from(dword));
                     let address = self.bin(Bin::Add64, start, step);
-                    words.push(self.value(Expr::ScalarLoad(address)));
+                    let loaded = self.value(Expr::ScalarLoad(address));
+                    words.push(match limit {
+                        Some(limit) => {
+                            let step = self.c(4 * u32::from(dword));
+                            let at = self.bin(Bin::Add, offset32, step);
+                            let inside = self.cmp(Cmp::LtU, at, limit);
+                            let zero = self.c(0);
+                            self.value(Expr::Select(inside, loaded, zero))
+                        }
+                        None => loaded,
+                    });
                 }
                 match (target, words.as_slice()) {
                     (Some(target), _) => {

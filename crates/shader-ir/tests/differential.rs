@@ -132,6 +132,21 @@ fn memory_programs() {
 }
 
 #[test]
+fn scalar_buffer_loads_past_the_size_read_zero() {
+    assert!(check(
+        "s_mov_b32 s27, 0x10
+         s_buffer_load_dword s10, s[20:23], 0x8
+         s_buffer_load_dword s11, s[20:23], s27
+         s_buffer_load_dwordx2 s[12:13], s[20:23], 0x3c
+         s_mov_b32 s22, 0x8
+         s_buffer_load_dwordx2 s[14:15], s[20:23], 0x4
+         s_endpgm",
+        start(false, 6),
+        memory(6),
+    ));
+}
+
+#[test]
 fn wave64_lane_operations() {
     assert!(check(
         "v_mbcnt_lo_u32_b32 v5, -1, 0

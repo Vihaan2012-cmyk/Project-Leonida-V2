@@ -565,20 +565,32 @@ fn scalar_load(name: &str, inst: &Inst, wave: &mut Wave, memory: &Memory) -> Res
     let target = arg(inst, 0)?;
     let slot = sgpr_slot(target).ok_or_else(|| bad(inst))?;
     let base_arg = arg(inst, 1)?;
-    let base = if name.starts_with("s_buffer") {
-        descriptor(wave, base_arg, inst)?.base
+    let (base, limit) = if name.starts_with("s_buffer") {
+        let d = descriptor(wave, base_arg, inst)?;
+        let limit = if d.stride == 0 {
+            d.records
+        } else {
+            d.records.wrapping_mul(d.stride) & 0xFFFF_FFFF
+        };
+        (d.base, Some(limit))
     } else {
-        wave.read_scalar64(base_arg, inst)?
+        (wave.read_scalar64(base_arg, inst)?, None)
     };
     let offset = match inst.args.get(2).map(|a| &a.operand) {
-        Some(Operand::Int(value)) => *value as u64,
+        Some(Operand::Int(value)) => *value as u32,
         Some(Operand::Named(name)) if name == "null" => 0,
-        Some(_) => u64::from(wave.read_scalar(arg(inst, 2)?, inst)?)
-            .wrapping_add(offset_mod(inst, "offset") as u64),
+        Some(_) => wave
+            .read_scalar(arg(inst, 2)?, inst)?
+            .wrapping_add(offset_mod(inst, "offset") as u32),
         None => 0,
     };
     for dword in 0..count(target) {
-        wave.sgpr[slot + dword] = memory.read(base.wrapping_add(offset) + 4 * dword as u64)?;
+        let at = offset.wrapping_add(4 * dword as u32);
+        // A buffer load past the buffer's size reads zero.
+        wave.sgpr[slot + dword] = match limit {
+            Some(limit) if u64::from(at) >= limit => 0,
+            _ => memory.read(base.wrapping_add(u64::from(offset)) + 4 * dword as u64)?,
+        };
     }
     Ok(())
 }
