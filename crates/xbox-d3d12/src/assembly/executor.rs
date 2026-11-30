@@ -91,12 +91,26 @@ fn report_sweep(queue: &SweepQueue, idle: u64, cut_short: bool) {
     ));
 }
 
-/// Whether idle textures' images are let go: only with `LEONIDA_TEXTURE_EVICT=1`. With it, every boot that reached
-/// the world lost the device in an indirect mesh dispatch within minutes (boots 45-56), even with the views and
-/// images let go kept alive; without it a boot ran on past them.
-fn texture_eviction() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LEONIDA_TEXTURE_EVICT").is_ok_and(|v| v == "1"))
+/// Which idle textures' images are let go (`LEONIDA_TEXTURE_EVICT`). Letting go of textures a bindless slot holds
+/// lost the device in the world's indirect mesh dispatches within minutes in every boot (45-56), even with the views
+/// and images let go kept alive; a boot without it ran on past them, but its textures grew by 9 GB in nine minutes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Eviction {
+    /// `0`: none.
+    Off,
+    /// The default: only textures no bindless slot holds, so no descriptor is written.
+    Unslotted,
+    /// `1`: every idle texture, its slots given fallbacks.
+    All,
+}
+
+fn texture_eviction() -> Eviction {
+    static MODE: std::sync::OnceLock<Eviction> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("LEONIDA_TEXTURE_EVICT").as_deref() {
+        Ok("0") => Eviction::Off,
+        Ok("1") => Eviction::All,
+        _ => Eviction::Unslotted,
+    })
 }
 
 impl Executor for AssemblyExecutor {
@@ -670,7 +684,8 @@ impl Assembly {
             resources.mark_used(id, tick);
         }
         self.bindless.revive(&used);
-        if tick <= IDLE || !texture_eviction() {
+        let mode = texture_eviction();
+        if tick <= IDLE || mode == Eviction::Off {
             return Duration::ZERO;
         }
         let started = Instant::now();
@@ -680,11 +695,21 @@ impl Assembly {
                 report_sweep(&queue, IDLE, true);
             }
             let scanning = Instant::now();
-            let idle = resources.idle_textures(tick - IDLE);
+            let mut idle = resources.idle_textures(tick - IDLE);
+            if mode == Eviction::Unslotted {
+                idle.retain(|id| self.bindless.slots_of(&std::collections::HashSet::from([*id])).is_empty());
+            }
             queue.refill(idle, tick - IDLE, scanning.elapsed());
         }
         while !queue.is_empty() {
-            let step = queue.next_step(|id, before| resources.is_idle_texture(id, before));
+            let step = queue.next_step(|id, before| {
+                resources.is_idle_texture(id, before)
+                    && (mode != Eviction::Unslotted
+                        || self
+                            .bindless
+                            .slots_of(&std::collections::HashSet::from([id]))
+                            .is_empty())
+            });
             if !step.is_empty() {
                 let step: std::collections::HashSet<ResourceId> = step.into_iter().collect();
                 self.let_go(resources, &step, &mut queue);
