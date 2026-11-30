@@ -1113,21 +1113,26 @@ impl Assembly {
         let gpu = lap(&mut mark);
         crate::execute::gpu_timer::finish(&self.gpu.ctx.device, gpu.as_secs_f64() * 1e3);
         drop(space);
+        let finishing = Instant::now();
         self.track_texture_use(&mut resources);
+        let feedback = finishing.elapsed();
         crate::resource::dump::maybe(&resources);
         resources.check_stale();
+        let stale = finishing.elapsed() - feedback;
         drop(resources);
         for note in report {
             com::note_once(note);
         }
         let (ended, submitted) = (submission.end, submission.submit);
         drop(submission);
+        let reclaiming = Instant::now();
         {
             let resources = self.resources();
             resources.release_detiled();
             resources.space().reclaim();
         }
         self.gpu.handles.budget.tick();
+        let reclaim = reclaiming.elapsed();
         let finish = lap(&mut mark);
         let t = &mut exec.timings;
         t.submissions += 1;
@@ -1145,6 +1150,9 @@ impl Assembly {
         t.placing += placing;
         t.materialize += materialize;
         t.rewritten += rewritten;
+        t.feedback += feedback;
+        t.stale += stale;
+        t.reclaim += reclaim;
         t.total += begun.elapsed();
         let noted = *exec.timings_noted.get_or_insert_with(Instant::now);
         if noted.elapsed() >= TIMINGS_EVERY {

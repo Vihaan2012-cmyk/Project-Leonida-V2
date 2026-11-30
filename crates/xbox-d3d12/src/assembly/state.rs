@@ -176,6 +176,11 @@ pub struct ExecTimings {
     pub placing: Duration,
     pub materialize: Duration,
     pub rewritten: Duration,
+    /// The parts of `finish`: reading which textures programs used, checking textures for stale texels, and
+    /// releasing what the submission no longer needs.
+    pub feedback: Duration,
+    pub stale: Duration,
+    pub reclaim: Duration,
 }
 
 impl ExecTimings {
@@ -189,7 +194,7 @@ impl ExecTimings {
         let ms = |d: Duration| d.as_secs_f64() * 1000.0 / f64::from(n);
         format!(
             "{} submissions, ms each: prepare {:.2}, convert {:.2}, bindless {:.2}, memory {:.2}, record {:.2}, \
-             end {:.2}, submit {:.2}, gpu {:.2}, finish {:.2}, total {:.2}; uploads {:.1} MiB each; textures read from memory {:.1} each;              of prepare: pipeline waits {:.2}, placing {:.2}, making images {:.2}, written textures {:.2}",
+             end {:.2}, submit {:.2}, gpu {:.2}, finish {:.2}, total {:.2}; uploads {:.1} MiB each; textures read from memory {:.1} each;              of prepare: pipeline waits {:.2}, placing {:.2}, making images {:.2}, written textures {:.2};              of finish: feedback {:.2}, stale texels {:.2}, reclaim {:.2}",
             self.submissions,
             ms(self.prepare),
             ms(self.convert),
@@ -207,6 +212,9 @@ impl ExecTimings {
             ms(self.placing),
             ms(self.materialize),
             ms(self.rewritten),
+            ms(self.feedback),
+            ms(self.stale),
+            ms(self.reclaim),
         )
     }
 }
