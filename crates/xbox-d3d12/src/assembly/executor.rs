@@ -91,10 +91,12 @@ fn report_sweep(queue: &SweepQueue, idle: u64, cut_short: bool) {
     ));
 }
 
-/// Whether idle textures' images are let go; `LEONIDA_TEXTURE_EVICT=0` keeps them.
+/// Whether idle textures' images are let go: only with `LEONIDA_TEXTURE_EVICT=1`. With it, every boot that reached
+/// the world lost the device in an indirect mesh dispatch within minutes (boots 45-56), even with the views and
+/// images let go kept alive; without it a boot ran on past them.
 fn texture_eviction() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LEONIDA_TEXTURE_EVICT").map_or(true, |v| v != "0"))
+    *ON.get_or_init(|| std::env::var("LEONIDA_TEXTURE_EVICT").is_ok_and(|v| v == "1"))
 }
 
 impl Executor for AssemblyExecutor {
