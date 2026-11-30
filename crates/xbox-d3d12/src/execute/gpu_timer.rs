@@ -24,6 +24,8 @@ struct State {
     started: Instant,
     profiled: u32,
     totals: HashMap<String, (u32, f64)>,
+    /// Indirect mesh dispatches by pipeline: calls, the most groups a record asked for, groups in all.
+    mesh_groups: HashMap<String, (u32, u64, u64)>,
     done: bool,
 }
 
@@ -68,6 +70,7 @@ pub fn start(
             started: Instant::now(),
             profiled: 0,
             totals: HashMap::new(),
+            mesh_groups: HashMap::new(),
             done: false,
         });
     }
@@ -155,6 +158,12 @@ pub fn finish(device: &ash::Device, gpu_ms: f64) {
         timed += ns;
         calls += 1;
     }
+    for (label, calls, most, groups) in super::scratch::report_readbacks() {
+        let entry = s.mesh_groups.entry(label).or_insert((0, 0, 0));
+        entry.0 += calls;
+        entry.1 = entry.1.max(most);
+        entry.2 += groups;
+    }
     let all = s
         .totals
         .entry("(every timed command; the rest of the fence wait is between them)".into())
@@ -189,5 +198,20 @@ pub fn finish(device: &ash::Device, gpu_ms: f64) {
             s.profiled,
             lines.join("; ")
         ));
+        let mut groups: Vec<_> = s.mesh_groups.iter().collect();
+        groups.sort_by(|a, b| b.1.2.cmp(&a.1.2));
+        let groups: Vec<String> = groups
+            .iter()
+            .take(16)
+            .map(|(label, (calls, most, all))| {
+                format!("{label}: {calls} calls, at most {most} groups in a record, {all} in all")
+            })
+            .collect();
+        if !groups.is_empty() {
+            crate::com::note(format!(
+                "LEONIDA_GPU_PROFILE indirect mesh groups: {}",
+                groups.join("; ")
+            ));
+        }
     }
 }

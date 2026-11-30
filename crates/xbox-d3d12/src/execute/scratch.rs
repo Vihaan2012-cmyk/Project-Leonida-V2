@@ -334,6 +334,145 @@ pub fn clamp_mesh_records(
     Some((scratch.buffer, target))
 }
 
+/// Host-visible bytes the records of profiled indirect mesh dispatches are copied to (`LEONIDA_GPU_PROFILE`), with
+/// what each copy was: the pipeline's label, where its records start, how many and how far apart.
+struct Readback {
+    buffer: vk::Buffer,
+    ptr: usize,
+    cursor: u64,
+    copies: Vec<(String, u64, u32, u32)>,
+}
+
+const READBACK: u64 = 1 << 20;
+
+static READBACKS: Mutex<Option<Readback>> = Mutex::new(None);
+
+fn readback_made(ctx: &VkContext) -> Option<Readback> {
+    let device = &ctx.device;
+    // SAFETY: a new buffer and its memory on `device`, mapped and kept for the life of the process.
+    unsafe {
+        let buffer = device
+            .create_buffer(
+                &vk::BufferCreateInfo::default()
+                    .size(READBACK)
+                    .usage(vk::BufferUsageFlags::TRANSFER_DST),
+                None,
+            )
+            .ok()?;
+        let needs = device.get_buffer_memory_requirements(buffer);
+        let memory = &ctx.memory;
+        let want = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let index = (0..memory.memory_type_count).find(|&i| {
+            needs.memory_type_bits & (1 << i) != 0
+                && memory.memory_types[i as usize]
+                    .property_flags
+                    .contains(want)
+        })?;
+        let allocated = device
+            .allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(needs.size)
+                    .memory_type_index(index),
+                None,
+            )
+            .ok()?;
+        device.bind_buffer_memory(buffer, allocated, 0).ok()?;
+        let ptr = device
+            .map_memory(allocated, 0, READBACK, vk::MemoryMapFlags::empty())
+            .ok()? as usize;
+        Some(Readback {
+            buffer,
+            ptr,
+            cursor: 0,
+            copies: Vec::new(),
+        })
+    }
+}
+
+/// Copies the `max` records of an indirect mesh dispatch at `offset` in `source` (after it ran) to host memory, to
+/// be read by `report_readbacks` once the submission is done. Records commands on `cb` outside a rendering scope.
+pub fn read_back_records(
+    ctx: &VkContext,
+    cb: vk::CommandBuffer,
+    label: String,
+    (source, offset): (vk::Buffer, u64),
+    stride: u32,
+    max: u32,
+) {
+    if max == 0 {
+        return;
+    }
+    let bytes = u64::from(max - 1) * u64::from(stride) + 12;
+    let mut slot = READBACKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if slot.is_none() {
+        *slot = readback_made(ctx);
+    }
+    let Some(r) = slot.as_mut() else {
+        return;
+    };
+    if r.cursor + bytes > READBACK {
+        return;
+    }
+    let at = r.cursor;
+    r.cursor = (at + bytes).next_multiple_of(16);
+    r.copies.push((label, at, max, stride));
+    barrier(
+        ctx,
+        cb,
+        (
+            vk::PipelineStageFlags2::ALL_COMMANDS,
+            vk::AccessFlags2::MEMORY_WRITE,
+        ),
+        (
+            vk::PipelineStageFlags2::ALL_TRANSFER,
+            vk::AccessFlags2::TRANSFER_READ,
+        ),
+    );
+    let region = vk::BufferCopy::default()
+        .src_offset(offset)
+        .dst_offset(at)
+        .size(bytes);
+    // SAFETY: `cb` is recording outside a rendering scope; the copy stays inside both buffers.
+    unsafe { ctx.device.cmd_copy_buffer(cb, source, r.buffer, &[region]) };
+}
+
+/// The group counts the records copied since the last call held, by pipeline: calls, the most groups one record
+/// asked for and the groups in all. Call once the submission that copied them is done.
+pub fn report_readbacks() -> Vec<(String, u32, u64, u64)> {
+    let mut slot = READBACKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(r) = slot.as_mut() else {
+        return Vec::new();
+    };
+    let mut out: Vec<(String, u32, u64, u64)> = Vec::new();
+    for (label, at, max, stride) in r.copies.drain(..) {
+        let mut most = 0u64;
+        let mut all = 0u64;
+        for i in 0..u64::from(max) {
+            let base = at + i * u64::from(stride);
+            // SAFETY: the mapping holds `READBACK` bytes and the copy that wrote these finished.
+            let words =
+                unsafe { std::slice::from_raw_parts((r.ptr + base as usize) as *const u32, 3) };
+            let groups = u64::from(words[0]) * u64::from(words[1]) * u64::from(words[2]);
+            most = most.max(groups);
+            all += groups;
+        }
+        match out.iter_mut().find(|o| o.0 == label) {
+            Some(o) => {
+                o.1 += 1;
+                o.2 = o.2.max(most);
+                o.3 += all;
+            }
+            None => out.push((label, 1, most, all)),
+        }
+    }
+    r.cursor = 0;
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

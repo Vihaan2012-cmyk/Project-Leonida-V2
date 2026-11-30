@@ -368,6 +368,16 @@ impl Replayer<'_> {
                 }
             }
         }
+        if kind == IndirectKind::DispatchMesh && crate::execute::gpu_timer::armed() {
+            let label = self.graphics.pipeline.as_ref().map_or_else(
+                || "none".to_string(),
+                |p| p.key[..4].iter().map(|x| format!("{x:02x}")).collect(),
+            );
+            self.end_rendering();
+            crate::execute::scratch::read_back_records(
+                self.ctx, self.cb, label, records, stride, max,
+            );
+        }
         if count.is_some() && kind == IndirectKind::Dispatch {
             self.note("an indirect dispatch with a count buffer runs every record");
         }
