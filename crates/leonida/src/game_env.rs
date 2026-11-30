@@ -13,7 +13,7 @@ use xbox_d3d12::assembly::bindless::Bindless;
 use xbox_d3d12::assembly::gpu::{Gpu, GpuConfig};
 use xbox_d3d12::pipeline::{
     Bytecode, CodeStore, ComputePsoDesc, CreationStats, DirectTranslation, Link, PipelineCache,
-    PipelineEnv, PipelineError, ShaderSource, TranslatedStage,
+    PipelineEnv, PipelineError, ShaderSource, Tier, TranslatedStage,
 };
 
 struct NoArena;
@@ -84,15 +84,21 @@ impl GameEnv {
 
     /// Builds a pipeline the game created and drops it again, leaving it in the cache. The shader libraries it was
     /// linked from stay until [`forget_libraries`](Self::forget_libraries), so builds on other threads can share them.
-    pub fn build_pso(&self, pso: &xbox_d3d12::compile_queue::Pso) -> Result<(), PipelineError> {
+    /// Builds `pso` at `tier`; returns its SPIR-V words.
+    pub fn build_pso(
+        &self,
+        pso: &xbox_d3d12::compile_queue::Pso,
+        tier: Tier,
+    ) -> Result<usize, PipelineError> {
         match pso {
             xbox_d3d12::compile_queue::Pso::Graphics(desc) => {
-                self.env.create_graphics(desc).map(drop)
+                self.env.create_graphics_tier(desc, tier)
             }
             xbox_d3d12::compile_queue::Pso::Compute(desc) => {
-                self.env.create_compute(desc).map(drop)
+                self.env.create_compute_tier(desc, tier)
             }
         }
+        .map(|built| built.spirv_words)
     }
 
     /// How the driver's creation feedback sorted the pipelines built so far into cache hits and misses.

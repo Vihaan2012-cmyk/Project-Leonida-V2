@@ -12,6 +12,7 @@ use shader_store::{
 
 use crate::cli::PipelinesArgs;
 use crate::game_env::GameEnv;
+use xbox_d3d12::pipeline::Tier;
 use crate::pipeline_work::{Outcomes, Partners, Selection, for_each_container, graphics_build};
 
 const BATCH: usize = 256;
@@ -428,8 +429,8 @@ fn used_pass(args: &PipelinesArgs, env: &GameEnv) -> Result<bool> {
     if let Some(limit) = args.limit {
         wanted.truncate(limit);
     }
-    // The largest programs first: the driver takes minutes over a few of them, and started last they left one
-    // worker building alone at the end of a run while the others had nothing to do.
+    // The largest programs spread through the run, one in every eight builds: last, a few of them left one worker
+    // building alone for minutes; first, all at once, they took 30 GB and the machine with them.
     let size = |entry: &xbox_d3d12::compile_queue::SeenEntry| match entry.load(&*seen.bytecode) {
         Ok(xbox_d3d12::compile_queue::Pso::Graphics(desc)) => {
             desc.vs.0.len() + desc.ps.0.len() + desc.gs.0.len() + desc.ms.0.len()
@@ -439,51 +440,101 @@ fn used_pass(args: &PipelinesArgs, env: &GameEnv) -> Result<bool> {
     };
     let mut sized: Vec<(usize, _)> = wanted.into_iter().map(|e| (size(&e), e)).collect();
     sized.sort_by_key(|(bytes, _)| std::cmp::Reverse(*bytes));
-    let wanted: Vec<_> = sized.into_iter().map(|(_, e)| e).collect();
+    let mut sized: std::collections::VecDeque<_> = sized.into_iter().map(|(_, e)| e).collect();
+    let mut wanted = Vec::with_capacity(sized.len());
+    while let Some(entry) = if wanted.len() % 8 == 0 {
+        sized.pop_front()
+    } else {
+        sized.pop_back()
+    } {
+        wanted.push(entry);
+    }
     println!(
         "{} pipelines the game drew with, {} of them described in the log",
         used.len(),
         wanted.len()
     );
+    let quick = build_all(args, env, &seen, &wanted, Tier::Quick)?;
+    // The game builds each pipeline quick and then again optimized, which took its optimizing threads minutes and
+    // gigabytes a program; built here, the game takes them from the cache. `LEONIDA_PIPELINE_FAST=1` skips this.
+    if Tier::configured() == Tier::Quick {
+        return Ok(quick.failed.is_empty());
+    }
+    let worth: Vec<_> = wanted
+        .iter()
+        .filter(|entry| quick.small.contains(&entry.key))
+        .cloned()
+        .collect();
+    let optimized = build_all(args, env, &seen, &worth, Tier::Optimized)?;
+    Ok(quick.failed.is_empty() && optimized.failed.is_empty())
+}
+
+/// What a pass built.
+struct PassResult {
+    failed: HashSet<[u8; 32]>,
+    /// Pipelines small enough for the game to build again optimized.
+    small: HashSet<[u8; 32]>,
+}
+
+/// The largest pipeline, in SPIR-V words, the game builds again optimized.
+const OPTIMIZE_WORDS: usize = 1 << 20;
+
+/// Builds `wanted` at `tier` with `--jobs` workers on one queue, saving the cache now and then and at the end.
+fn build_all(
+    args: &PipelinesArgs,
+    env: &GameEnv,
+    seen: &xbox_d3d12::assembly::pipelines::PipelinesSeen,
+    wanted: &[xbox_d3d12::compile_queue::SeenEntry],
+    tier: Tier,
+) -> Result<PassResult> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const GIB: u64 = 1 << 30;
+    // What a build may take of memory: optimized builds of the larger programs took the driver gigabytes.
+    let reserve = match tier {
+        Tier::Quick => GIB / 4,
+        _ => 3 * GIB,
+    };
     let started = Instant::now();
-    let jobs = args.jobs.max(1);
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let built = std::sync::atomic::AtomicUsize::new(0);
-    let failed = std::sync::atomic::AtomicUsize::new(0);
     let total = wanted.len();
+    println!("{tier:?}: {total} pipelines");
+    let next = AtomicUsize::new(0);
+    let done = AtomicUsize::new(0);
+    let failed = Mutex::new(HashSet::new());
+    let small = Mutex::new(HashSet::new());
     // A build starts only while the machine has room for it and for the others running: parallel driver builds
     // without such a check ran a PC out of memory.
-    let running = std::sync::atomic::AtomicUsize::new(0);
+    let running = AtomicUsize::new(0);
     let admit = || {
-        const GIB: u64 = 1 << 30;
         loop {
-            let busy = running.load(std::sync::atomic::Ordering::Acquire) as u64;
+            let busy = running.load(Ordering::Acquire) as u64;
             let free = xbox_d3d12::compile_queue::free_ram();
-            if busy == 0 || free >= 10 * GIB + GIB / 4 * busy {
-                running.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            if busy == 0 || free >= 10 * GIB + reserve * busy {
+                running.fetch_add(1, Ordering::AcqRel);
                 return;
             }
-            std::thread::sleep(std::time::Duration::from_millis(250));
+            std::thread::sleep(Duration::from_millis(250));
         }
     };
-    // One queue for every worker: batches that waited for their slowest build left the others idle for minutes.
-    let saving = std::sync::Mutex::new(Instant::now());
-    let done = std::sync::atomic::AtomicUsize::new(0);
+    let saving = Mutex::new(Instant::now());
     let finish = |entry: &xbox_d3d12::compile_queue::SeenEntry| -> Result<()> {
         let one = Instant::now();
         let outcome = entry
             .load(&*seen.bytecode)
             .map_err(|e| e.to_string())
-            .and_then(|pso| env.build_pso(&pso).map_err(|e| e.to_string()));
-        running.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            .and_then(|pso| env.build_pso(&pso, tier).map_err(|e| e.to_string()));
+        running.fetch_sub(1, Ordering::AcqRel);
         match outcome {
-            Ok(()) => built.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            Ok(words) => {
+                if words <= OPTIMIZE_WORDS {
+                    small.lock().expect("small").insert(entry.key);
+                }
+            }
             Err(e) => {
                 println!("pipeline {}: {e}", key_hex(&entry.key));
-                failed.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                failed.lock().expect("failed").insert(entry.key);
             }
-        };
-        let count = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        }
+        let count = done.fetch_add(1, Ordering::Relaxed) + 1;
         if args.each {
             println!(
                 "{count}/{total} {} in {:.2} s",
@@ -493,8 +544,8 @@ fn used_pass(args: &PipelinesArgs, env: &GameEnv) -> Result<bool> {
         }
         if count.is_multiple_of(32) || count == total {
             println!(
-                "{count}/{total} done, {} failed, {:.0} s",
-                failed.load(std::sync::atomic::Ordering::Relaxed),
+                "{tier:?} {count}/{total} done, {} failed, {:.0} s",
+                failed.lock().expect("failed").len(),
                 started.elapsed().as_secs_f64()
             );
         }
@@ -507,20 +558,18 @@ fn used_pass(args: &PipelinesArgs, env: &GameEnv) -> Result<bool> {
         }
         Ok(())
     };
-    let error = std::sync::Mutex::new(None);
+    let error = Mutex::new(None);
     std::thread::scope(|scope| {
-        for _ in 0..jobs.min(total.max(1)) {
+        for _ in 0..args.jobs.max(1).min(total.max(1)) {
             scope.spawn(|| {
                 loop {
-                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(entry) = wanted.get(i) else {
                         return;
                     };
                     admit();
                     if let Err(e) = finish(entry) {
-                        *error
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(e);
+                        *error.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(e);
                         return;
                     }
                 }
@@ -534,9 +583,12 @@ fn used_pass(args: &PipelinesArgs, env: &GameEnv) -> Result<bool> {
         return Err(e);
     }
     env.save()?;
-    let (built, failed) = (built.into_inner(), failed.into_inner());
-    println!("{built} built, {failed} failed");
-    Ok(failed == 0)
+    let failed = failed.into_inner().expect("failed");
+    println!("{tier:?}: {} built, {} failed", total - failed.len(), failed.len());
+    Ok(PassResult {
+        failed,
+        small: small.into_inner().expect("small"),
+    })
 }
 
 pub fn pipelines_command(args: &PipelinesArgs) -> Result<ExitCode> {
