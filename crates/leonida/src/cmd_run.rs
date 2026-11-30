@@ -29,6 +29,7 @@ pub fn run_command(args: &RunArgs) -> Result<ExitCode> {
         .clone()
         .or_else(|| settings.general.game_folder.clone());
     let game = resolve_game(given.as_ref(), &Manifest::builtin())?;
+    crate::game::place_driver_cache(&game);
     let plan = RuntimePlan::from(args, &settings, &game)?;
     let path = match &args.file {
         Some(name) if name.contains(['/', '\\']) || name.contains("..") => {

@@ -7,6 +7,22 @@ use game_package::{Manifest, default_roots, find_packages, match_version};
 const SEARCH_DEPTH: usize = 2;
 
 /// The game folder to use: the one given, or the only supported copy found on this PC.
+/// Has the NVIDIA driver keep its own shader cache in the game's folder (`Leonida Cache/NVIDIA`), unless
+/// `__GL_SHADER_DISK_CACHE_PATH` already names a place, rather than under the user's profile on the system drive,
+/// which parallel pipeline builds kept busy. Call it before any other thread starts.
+#[allow(unsafe_code)]
+pub fn place_driver_cache(game: &std::path::Path) {
+    const VARIABLE: &str = "__GL_SHADER_DISK_CACHE_PATH";
+    if std::env::var_os(VARIABLE).is_some() {
+        return;
+    }
+    let folder = game.join("Leonida Cache").join("NVIDIA");
+    if std::fs::create_dir_all(&folder).is_ok() {
+        // SAFETY: the caller runs before any other thread, so nothing reads the environment concurrently.
+        unsafe { std::env::set_var(VARIABLE, &folder) };
+    }
+}
+
 pub fn resolve_game(given: Option<&PathBuf>, manifests: &[Manifest]) -> Result<PathBuf> {
     if let Some(path) = given {
         if !path.is_dir() {

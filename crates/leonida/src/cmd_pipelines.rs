@@ -536,6 +536,11 @@ pub fn pipelines_command(args: &PipelinesArgs) -> Result<ExitCode> {
     let started = Instant::now();
     let mut clean = true;
     xbox_d3d12::pipeline::shaders::set_disk_cache(args.output.join("translations"));
+    if let Ok(game) =
+        crate::game::resolve_game(args.game.as_ref(), &game_package::Manifest::builtin())
+    {
+        crate::game::place_driver_cache(&game);
+    }
     let env = GameEnv::open(&cache_path)?;
     println!(
         "pipeline cache: {}",
