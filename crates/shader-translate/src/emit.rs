@@ -13,6 +13,7 @@ use shader_ir::{
 
 use crate::images::{Number, View};
 
+mod dead;
 mod flow;
 mod geometry;
 mod image;
@@ -329,6 +330,8 @@ struct Emitter {
     /// Per block and statement: `SetLane`s whose skipped lanes are never read again, so they write every lane.
     free_writes: Vec<Vec<bool>>,
     free_write: bool,
+    /// Per block and statement: statements left out (`dead`).
+    dead: Vec<Vec<bool>>,
     /// Open selections and loops: each merge block and the frame of the block being written inside it.
     frames: Vec<(Word, u32)>,
     next_frame: u32,
@@ -830,6 +833,7 @@ fn build(function: &Function, entry: Entry<'_>) -> Result<Vec<u32>, EmitError> {
         typed_cache: [None, None],
         float64: false,
         free_writes: shader_ir::free_writes(function, !heap_mode),
+        dead: dead::dead(function),
         free_write: false,
         frames: vec![(0, 0)],
         next_frame: 0,
@@ -1979,7 +1983,12 @@ impl Emitter {
         let mut at = 0;
         while at < block.stmts.len() {
             self.free_write = self.free_writes[index][at];
+            if self.dead[index][at] {
+                at += 1;
+                continue;
+            }
             let run = self.load_run(block, at);
+            let run = (1..run).find(|k| self.dead[index][at + k]).unwrap_or(run);
             if run > 1 {
                 self.load_batch(&block.stmts[at..at + run])?;
                 at += run;
