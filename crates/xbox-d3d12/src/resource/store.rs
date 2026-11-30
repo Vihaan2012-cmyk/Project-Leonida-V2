@@ -1056,10 +1056,15 @@ impl Resources {
                     partial.0.remove(&id);
                 }
             }
+            // Nothing is read until all of it is mapped: the image may hold the texels of a texture placed there
+            // before (`placed_image_of`), and zeros for the missing part wrote over the loading screen's layers.
+            if mapped < r.size {
+                return Err(ResourceError::Unmapped(id));
+            }
             static PARTIAL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if mapped < r.size && PARTIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
                 crate::com::note(format!(
-                    "a texture is read with only part of its memory mapped ({mapped} of {} bytes of {:?}, {}x{} format {}); the rest reads as zero",
+                    "a texture is not read yet: only {mapped} of {} bytes of {:?} ({}x{} format {}) are mapped; it is read once all are",
                     r.size, id, desc.width, desc.height, desc.format
                 ));
             }
