@@ -32,6 +32,7 @@ pub mod network;
 pub mod presentation;
 pub mod threads;
 pub mod trace;
+pub mod waits;
 pub mod window;
 pub mod xg;
 pub mod xmem;
@@ -59,6 +60,7 @@ pub fn builtin() -> Vec<Shim> {
     #[cfg(windows)]
     shims.extend(network::shims());
     shims.extend(threads::shims());
+    shims.extend(waits::shims());
     shims.extend(window::shims());
     shims.extend(xg::shims());
     shims

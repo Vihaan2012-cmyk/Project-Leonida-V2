@@ -647,7 +647,12 @@ impl Presentation {
     /// Device slot 80 for the present event of `token` (the one the frame's origin wait handed out): blocks until
     /// that frame is due to be presented. Never fails.
     pub fn wait_present_event_x(&self, token: u64, timeout_ms: u32) -> i32 {
-        self.events.wait_present(token, timeout_ms)
+        let started = crate::wait_trace::now();
+        let result = self.events.wait_present(token, timeout_ms);
+        crate::wait_trace::runtime_wait("WaitFrameEventX (present event)", started, || {
+            format!("token {token}, timeout {timeout_ms} ms, result {result:#x}")
+        });
+        result
     }
 
     /// Device slot 80. Blocks until the next origin event; `timeout_ms` of `u32::MAX` is `INFINITE`.
@@ -658,7 +663,15 @@ impl Presentation {
                 "WaitFrameEventX: an event after the origin, served as the origin",
             );
         }
-        self.events.wait(timeout_ms, flags)
+        let started = crate::wait_trace::now();
+        let result = self.events.wait(timeout_ms, flags);
+        crate::wait_trace::runtime_wait("WaitFrameEventX (origin event)", started, || {
+            format!(
+                "token {}, timeout {timeout_ms} ms, result {:#x}",
+                result.token, result.hresult
+            )
+        });
+        result
     }
 
     /// Device slot 81. `S_FALSE` and no entries mean "not available yet".

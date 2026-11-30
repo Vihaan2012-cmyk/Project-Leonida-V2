@@ -725,6 +725,15 @@ mod imp {
     }
 
     pub extern "win64" fn sleep(milliseconds: u32) {
+        if milliseconds == 0 || !xbox_d3d12::wait_trace::enabled() {
+            return sleep_untraced(milliseconds);
+        }
+        let start = xbox_d3d12::wait_trace::now();
+        sleep_untraced(milliseconds);
+        crate::waits::slept(milliseconds, start);
+    }
+
+    fn sleep_untraced(milliseconds: u32) {
         if let SleepPlan::Timer(due) = sleep_plan(milliseconds)
             && SLEEP_TIMER
                 .try_with(|timer| timer.wait(due))

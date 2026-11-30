@@ -17,6 +17,7 @@ use crate::com::{
 };
 use crate::device::DeviceCore;
 use crate::stream::CommandStream;
+use crate::wait_trace::{self, Phase};
 
 pub const TYPE_DIRECT: u32 = 0;
 pub const TYPE_COMPUTE: u32 = 2;
@@ -190,6 +191,10 @@ impl Executor for CountingExecutor {
     }
 }
 
+fn timeline_id(timeline: &Arc<dyn Timeline>) -> usize {
+    Arc::as_ptr(timeline) as *const () as usize
+}
+
 enum Op {
     Execute(Vec<Arc<CommandStream>>),
     Signal(Arc<dyn Timeline>, u64),
@@ -209,37 +214,106 @@ pub struct Queue {
     started: Instant,
 }
 
+/// The most lists one submission takes when queued work is merged.
+const BATCH_LISTS: usize = 64;
+
+/// Whether submissions with only fence signals between them are run as one; `LEONIDA_QUEUE_BATCH=0` keeps each
+/// signal's position, so a fence is signalled right after the lists before it.
+fn bridging_signals() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LEONIDA_QUEUE_BATCH").map_or(true, |v| v != "0"))
+}
+
 fn run_worker(
     rx: Receiver<Op>,
     executor: Arc<dyn Executor>,
     info: QueueInfo,
     abort: Arc<AtomicBool>,
 ) {
+    run_worker_with(rx, executor, info, abort, bridging_signals());
+}
+
+fn run_worker_with(
+    rx: Receiver<Op>,
+    executor: Arc<dyn Executor>,
+    info: QueueInfo,
+    abort: Arc<AtomicBool>,
+    bridge: bool,
+) {
     let mut next = None;
-    while let Some(op) = next.take().or_else(|| rx.recv().ok()) {
+    loop {
+        let idle_from = wait_trace::now();
+        let Some(op) = next.take().or_else(|| rx.recv().ok()) else {
+            break;
+        };
+        wait_trace::queue_op(info.id, Phase::Idle, idle_from, 0, "", String::new);
         match op {
             Op::Execute(mut lists) => {
-                // Lists the title executed one call after another with nothing between them run as one submission:
-                // each submission waits for the GPU, and the world's frames were made of a score of them.
-                while let Ok(more) = rx.try_recv() {
-                    match more {
-                        Op::Execute(further) => lists.extend(further),
-                        other => {
+                // Lists the title executed one call after another run as one submission: each submission waits for
+                // the GPU, and the world's frames were made of a score of them. With `bridge` the fence signals the
+                // title queued between them (one per `ExecuteCommandLists`) do not split them either; they run, in
+                // order, once the merged lists are done, which only holds a fence back past work queued behind it.
+                let mut signals = Vec::new();
+                while lists.len() < BATCH_LISTS {
+                    match rx.try_recv() {
+                        Ok(Op::Execute(further)) => lists.extend(further),
+                        Ok(Op::Signal(timeline, value)) if bridge => {
+                            signals.push((timeline, value))
+                        }
+                        Ok(other) => {
                             next = Some(other);
                             break;
                         }
+                        Err(_) => break,
                     }
                 }
-                executor.execute(&info, &lists)
+                let started = wait_trace::now();
+                executor.execute(&info, &lists);
+                wait_trace::queue_op(
+                    info.id,
+                    Phase::Execute,
+                    started,
+                    lists.len(),
+                    "Execute",
+                    || {
+                        format!(
+                            "{} lists, {} fence signals held behind them",
+                            lists.len(),
+                            signals.len()
+                        )
+                    },
+                );
+                for (timeline, value) in signals {
+                    timeline.signal(value);
+                    wait_trace::signal_ran(timeline_id(&timeline), value);
+                }
             }
-            Op::Signal(timeline, value) => timeline.signal(value),
+            Op::Signal(timeline, value) => {
+                timeline.signal(value);
+                wait_trace::signal_ran(timeline_id(&timeline), value);
+            }
             Op::Wait(timeline, value) => {
+                let started = wait_trace::now();
                 if !timeline.wait(value, &abort) {
                     return;
                 }
+                wait_trace::queue_op(info.id, Phase::Fence, started, 0, "Wait", || {
+                    format!("for value {value}")
+                });
             }
             Op::Tiles(call) => executor.tile_mappings(&info, *call),
-            Op::Custom(f) => f(),
+            Op::Custom(f) => {
+                let started = wait_trace::now();
+                f();
+                wait_trace::queue_op(
+                    info.id,
+                    Phase::Call,
+                    started,
+                    0,
+                    "a queued call (PresentX)",
+                    String::new,
+                );
+            }
             Op::Flush(done) => {
                 let _ = done.send(());
             }
@@ -534,7 +608,9 @@ unsafe extern "win64" fn q_signal(this: *mut c_void, fence: *mut c_void, value: 
         let Some(fence) = fence_of(fence) else {
             return E_INVALIDARG;
         };
-        state::<Queue>(this).send(Op::Signal(fence.timeline.clone(), value));
+        let queue = state::<Queue>(this);
+        wait_trace::signal_queued(timeline_id(&fence.timeline), queue.info.id, value);
+        queue.send(Op::Signal(fence.timeline.clone(), value));
     }
     S_OK
 }
@@ -710,9 +786,25 @@ unsafe extern "win64" fn f_set_event_on_completion(
     let fence = unsafe { state::<Fence>(this) };
     if event.is_null() {
         let never = AtomicBool::new(false);
+        let started = wait_trace::now();
         fence.timeline.wait(value, &never);
+        wait_trace::runtime_wait("SetEventOnCompletion without an event", started, || {
+            format!("waited for value {value}")
+        });
     } else {
         let handle = event as usize;
+        if wait_trace::enabled() {
+            let id = timeline_id(&fence.timeline);
+            wait_trace::event_armed(handle, id, value, fence.timeline.value());
+            fence.timeline.on_reached(
+                value,
+                Box::new(move || {
+                    set_event(handle);
+                    wait_trace::fence_event_set(handle);
+                }),
+            );
+            return S_OK;
+        }
         fence
             .timeline
             .on_reached(value, Box::new(move || set_event(handle)));
@@ -734,7 +826,10 @@ unsafe extern "win64" fn f_creation_flags(this: *mut c_void) -> u32 {
 /// Console slot 12: the address of the completed value, which the title reads directly.
 unsafe extern "win64" fn f_completed_value_address(this: *mut c_void) -> *const u64 {
     // SAFETY: a fence of this layer; the cell lives as long as the fence.
-    unsafe { state::<Fence>(this).timeline.cell().as_ptr() as *const u64 }
+    let fence = unsafe { state::<Fence>(this) };
+    let cell = fence.timeline.cell().as_ptr() as *const u64;
+    wait_trace::cell_handed_out(timeline_id(&fence.timeline), cell as usize);
+    cell
 }
 
 fn fence_vtable(core: &DeviceCore) -> *const usize {
@@ -758,3 +853,149 @@ fn fence_vtable(core: &DeviceCore) -> *const usize {
 /// What `E_NOTIMPL` is for in this file: methods the queue does not have are the trap's.
 #[allow(dead_code)]
 const _: u32 = E_NOTIMPL;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Log(Mutex<Vec<String>>);
+
+    impl Log {
+        fn push(&self, text: String) {
+            self.0.lock().unwrap().push(text);
+        }
+        fn lines(&self) -> Vec<String> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    struct Recorder(Arc<Log>);
+
+    impl Executor for Recorder {
+        fn execute(&self, _queue: &QueueInfo, lists: &[Arc<CommandStream>]) {
+            self.0.push(format!("execute {}", lists.len()));
+        }
+    }
+
+    fn lists(n: usize) -> Vec<Arc<CommandStream>> {
+        (0..n).map(|_| Arc::new(CommandStream::default())).collect()
+    }
+
+    fn fence(log: &Arc<Log>, value: u64) -> (Arc<dyn Timeline>, u64) {
+        let timeline: Arc<dyn Timeline> = Arc::new(HostTimeline::new(0));
+        let log = log.clone();
+        timeline.on_reached(value, Box::new(move || log.push(format!("signal {value}"))));
+        (timeline, value)
+    }
+
+    fn run(ops: Vec<Op>, bridge: bool, log: &Arc<Log>) {
+        let (tx, rx) = channel();
+        for op in ops {
+            tx.send(op).unwrap();
+        }
+        tx.send(Op::Shutdown).unwrap();
+        let info = QueueInfo {
+            id: 1,
+            queue_type: TYPE_DIRECT,
+            priority: 0,
+            flags: 0,
+            node_mask: 1,
+        };
+        run_worker_with(
+            rx,
+            Arc::new(Recorder(log.clone())),
+            info,
+            Arc::new(AtomicBool::new(false)),
+            bridge,
+        );
+    }
+
+    fn signal(log: &Arc<Log>, value: u64) -> Op {
+        let (timeline, value) = fence(log, value);
+        Op::Signal(timeline, value)
+    }
+
+    #[test]
+    fn signals_between_submissions_do_not_split_them() {
+        let log = Arc::new(Log::default());
+        let ops = vec![
+            Op::Execute(lists(2)),
+            signal(&log, 1),
+            Op::Execute(lists(3)),
+            signal(&log, 2),
+            Op::Execute(lists(1)),
+            signal(&log, 3),
+        ];
+        run(ops, true, &log);
+        assert_eq!(
+            log.lines(),
+            ["execute 6", "signal 1", "signal 2", "signal 3"]
+        );
+    }
+
+    #[test]
+    fn without_bridging_each_signal_follows_its_lists() {
+        let log = Arc::new(Log::default());
+        let ops = vec![
+            Op::Execute(lists(2)),
+            signal(&log, 1),
+            Op::Execute(lists(3)),
+            signal(&log, 2),
+        ];
+        run(ops, false, &log);
+        assert_eq!(
+            log.lines(),
+            ["execute 2", "signal 1", "execute 3", "signal 2"]
+        );
+    }
+
+    #[test]
+    fn a_wait_or_custom_op_ends_a_merged_submission_in_order() {
+        let log = Arc::new(Log::default());
+        let marker = log.clone();
+        let reached: Arc<dyn Timeline> = Arc::new(HostTimeline::new(5));
+        let ops = vec![
+            Op::Execute(lists(1)),
+            signal(&log, 1),
+            Op::Execute(lists(1)),
+            Op::Wait(reached, 5),
+            Op::Execute(lists(1)),
+            Op::Custom(Box::new(move || marker.push("present".into()))),
+            Op::Execute(lists(1)),
+            signal(&log, 2),
+        ];
+        run(ops, true, &log);
+        assert_eq!(
+            log.lines(),
+            [
+                "execute 2",
+                "signal 1",
+                "execute 1",
+                "present",
+                "execute 1",
+                "signal 2"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_merged_submission_takes_at_most_the_batch_size() {
+        let log = Arc::new(Log::default());
+        let ops: Vec<Op> = (0..BATCH_LISTS + 5)
+            .map(|_| Op::Execute(lists(1)))
+            .collect();
+        run(ops, true, &log);
+        assert_eq!(
+            log.lines(),
+            [format!("execute {BATCH_LISTS}"), "execute 5".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_signal_with_nothing_queued_behind_it_still_runs() {
+        let log = Arc::new(Log::default());
+        run(vec![Op::Execute(lists(1)), signal(&log, 9)], true, &log);
+        assert_eq!(log.lines(), ["execute 1", "signal 9"]);
+    }
+}

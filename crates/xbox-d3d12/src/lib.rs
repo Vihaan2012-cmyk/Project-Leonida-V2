@@ -21,6 +21,7 @@ pub mod root;
 pub mod stream;
 mod thunks;
 pub mod tilex;
+pub mod wait_trace;
 
 pub use device::{Integration, create_device};
 
