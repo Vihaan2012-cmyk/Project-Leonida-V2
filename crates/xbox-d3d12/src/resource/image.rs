@@ -20,6 +20,8 @@ const DEFERRED_BYTES: usize = 256 << 20;
 struct Deferred {
     bytes: Vec<u8>,
     copies: Vec<(vk::Image, Vec<vk::BufferImageCopy>)>,
+    /// New images to take from `UNDEFINED` to `GENERAL` before the copies.
+    layouts: Vec<(vk::Image, vk::ImageSubresourceRange)>,
 }
 
 thread_local! {
@@ -38,13 +40,32 @@ pub fn flush_uploads(h: &Handles) -> Result<(), ImageError> {
     let Some(deferred) = DEFERRED.with(|d| d.borrow_mut().take()) else {
         return Ok(());
     };
-    if deferred.copies.is_empty() {
+    if deferred.copies.is_empty() && deferred.layouts.is_empty() {
         return Ok(());
     }
     let (buffer, memory, mapped) = GpuImage::staging(h, deferred.bytes.len().max(1) as u64)?;
     // SAFETY: `mapped` is a mapping of at least `bytes.len()` bytes.
     unsafe { std::ptr::copy_nonoverlapping(deferred.bytes.as_ptr(), mapped, deferred.bytes.len()) };
     let result = submit_on(h, |device, command| {
+        let layouts: Vec<vk::ImageMemoryBarrier> = deferred
+            .layouts
+            .iter()
+            .map(|(image, range)| general_barrier(*image, *range))
+            .collect();
+        if !layouts.is_empty() {
+            // SAFETY: recording into a command buffer `submit_on` made; the images are alive.
+            unsafe {
+                device.cmd_pipeline_barrier(
+                    command,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::PipelineStageFlags::ALL_COMMANDS,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &layouts,
+                );
+            }
+        }
         let barrier = [vk::MemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
             .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)];
@@ -389,17 +410,20 @@ impl GpuImage {
         }
     }
 
-    /// Every descriptor reads the image in `GENERAL`, so that is the layout it lives in.
+    /// Every descriptor reads the image in `GENERAL`, so that is the layout it lives in. While uploads are gathered
+    /// the transition goes with them: a submission and a wait for each new image took a millisecond.
     fn to_general(&self, h: &Handles) -> Result<(), ImageError> {
+        let gathered = DEFERRED.with(|d| {
+            d.borrow_mut()
+                .as_mut()
+                .map(|d| d.layouts.push((self.image, self.range())))
+                .is_some()
+        });
+        if gathered {
+            return Ok(());
+        }
         self.submit(h, |device, command| {
-            let barrier = [vk::ImageMemoryBarrier::default()
-                .old_layout(vk::ImageLayout::UNDEFINED)
-                .new_layout(vk::ImageLayout::GENERAL)
-                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .image(self.image)
-                .subresource_range(self.range())
-                .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)];
+            let barrier = [general_barrier(self.image, self.range())];
             // SAFETY: recording into a command buffer `submit` made.
             unsafe {
                 device.cmd_pipeline_barrier(
@@ -728,4 +752,18 @@ fn submit_on(
         result?;
     }
     Ok(())
+}
+
+fn general_barrier(
+    image: vk::Image,
+    range: vk::ImageSubresourceRange,
+) -> vk::ImageMemoryBarrier<'static> {
+    vk::ImageMemoryBarrier::default()
+        .old_layout(vk::ImageLayout::UNDEFINED)
+        .new_layout(vk::ImageLayout::GENERAL)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(image)
+        .subresource_range(range)
+        .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
 }
