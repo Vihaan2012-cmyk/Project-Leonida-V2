@@ -186,6 +186,13 @@ pub struct ExecTimings {
     pub feedback: Duration,
     pub stale: Duration,
     pub reclaim: Duration,
+    /// The parts of `rewritten`: textures over written memory, small textures whose texels changed, and the
+    /// uploads of the texels read.
+    pub written_in: Duration,
+    pub small: Duration,
+    pub flushed: Duration,
+    /// Replay commands recorded.
+    pub commands: u64,
 }
 
 impl ExecTimings {
@@ -197,10 +204,11 @@ impl ExecTimings {
     pub fn summary(&self) -> String {
         let n = self.submissions.max(1);
         let (made, read) = crate::resource::store::take_texture_times();
+        let (gpu_hits, host_hits) = crate::resource::store::take_written_hits();
         let ms = |d: Duration| d.as_secs_f64() * 1000.0 / f64::from(n);
         format!(
             "{} submissions, ms each: prepare {:.2}, convert {:.2}, bindless {:.2}, memory {:.2}, record {:.2}, \
-             end {:.2}, submit {:.2}, gpu {:.2}, finish {:.2}, total {:.2}; uploads {:.1} MiB each; textures read from memory {:.1} each;              of prepare: pipeline waits {:.2}, placing {:.2}, making images {:.2}, written textures {:.2}, executor lock {:.2}, resources lock {:.2}, host writes {:.2};              of finish: feedback {:.2}, stale texels {:.2}, reclaim {:.2};              texture images made {:.2}, texels read {:.2}",
+             end {:.2}, submit {:.2}, gpu {:.2}, finish {:.2}, total {:.2}; uploads {:.1} MiB each; textures read from memory {:.1} each;              of prepare: pipeline waits {:.2}, placing {:.2}, making images {:.2}, written textures {:.2}, executor lock {:.2}, resources lock {:.2}, host writes {:.2};              of finish: feedback {:.2}, stale texels {:.2}, reclaim {:.2};              texture images made {:.2}, texels read {:.2};              of written textures: over written memory {:.2}, small {:.2}, uploads {:.2}; textures made again over GPU writes {:.1} and host writes {:.1} each; {:.0} commands each",
             self.submissions,
             ms(self.prepare),
             ms(self.convert),
@@ -226,6 +234,12 @@ impl ExecTimings {
             ms(self.reclaim),
             ms(made),
             ms(read),
+            ms(self.written_in),
+            ms(self.small),
+            ms(self.flushed),
+            gpu_hits as f64 / f64::from(n),
+            host_hits as f64 / f64::from(n),
+            self.commands as f64 / f64::from(n),
         )
     }
 }

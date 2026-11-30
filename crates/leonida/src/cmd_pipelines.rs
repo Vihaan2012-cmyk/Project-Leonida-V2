@@ -515,7 +515,6 @@ fn build_all(
             std::thread::sleep(Duration::from_millis(250));
         }
     };
-    let saving = Mutex::new(Instant::now());
     let finish = |entry: &xbox_d3d12::compile_queue::SeenEntry| -> Result<()> {
         let one = Instant::now();
         let outcome = entry
@@ -549,32 +548,46 @@ fn build_all(
                 started.elapsed().as_secs_f64()
             );
         }
-        // Each save copies the whole cache, gigabytes of it, so a run saves now and then and at its end.
-        if let Ok(mut saved) = saving.try_lock()
-            && saved.elapsed() >= SAVE_EVERY
-        {
-            env.save()?;
-            *saved = Instant::now();
-        }
         Ok(())
     };
     let error = Mutex::new(None);
+    let workers = args.jobs.max(1).min(total.max(1));
+    let live = AtomicUsize::new(workers);
     std::thread::scope(|scope| {
-        for _ in 0..args.jobs.max(1).min(total.max(1)) {
+        for _ in 0..workers {
             scope.spawn(|| {
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(entry) = wanted.get(i) else {
-                        return;
+                        break;
                     };
                     admit();
                     if let Err(e) = finish(entry) {
                         *error.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(e);
-                        return;
+                        break;
                     }
                 }
+                live.fetch_sub(1, Ordering::AcqRel);
             });
         }
+        // Each save copies the whole cache, gigabytes of it, so a run saves every few minutes, once the queue is
+        // empty, and at its end: saves made only as builds finished waited minutes behind one slow build and were
+        // lost with the run when it was stopped.
+        scope.spawn(|| {
+            let mut saved = Instant::now();
+            let mut emptied = false;
+            while live.load(Ordering::Acquire) > 0 {
+                std::thread::sleep(Duration::from_secs(1));
+                let empty = next.load(Ordering::Relaxed) >= total;
+                if saved.elapsed() >= SAVE_EVERY || (empty && !emptied) {
+                    emptied |= empty;
+                    if let Err(e) = env.save() {
+                        println!("the pipeline cache could not be saved: {e}");
+                    }
+                    saved = Instant::now();
+                }
+            }
+        });
     });
     if let Some(e) = error
         .into_inner()

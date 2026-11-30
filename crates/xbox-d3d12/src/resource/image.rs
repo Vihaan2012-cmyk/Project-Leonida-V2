@@ -35,66 +35,164 @@ pub fn gather_uploads() {
     DEFERRED.with(|d| *d.borrow_mut() = Some(Deferred::default()));
 }
 
-/// Sends the uploads gathered since `gather_uploads` in one submission, waits for it, and stops gathering.
-pub fn flush_uploads(h: &Handles) -> Result<(), ImageError> {
-    let Some(deferred) = DEFERRED.with(|d| d.borrow_mut().take()) else {
-        return Ok(());
-    };
-    if deferred.copies.is_empty() && deferred.layouts.is_empty() {
-        return Ok(());
+/// A host-visible buffer texel uploads are copied from, kept between submissions: making and freeing one for
+/// every submission was most of the time a submission spent on the textures it read.
+pub struct Staging {
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    mapped: *mut u8,
+    size: u64,
+}
+
+// SAFETY: the mapping is only written by the thread holding the buffer, which `STAGING` hands out to one at a time.
+unsafe impl Send for Staging {}
+
+static STAGING: std::sync::Mutex<Option<Staging>> = std::sync::Mutex::new(None);
+/// The largest staging buffer kept for the next submission.
+const KEEP_STAGING: u64 = 256 << 20;
+
+impl Staging {
+    /// The kept buffer when it holds `size` bytes, else a new one.
+    fn take(h: &Handles, size: u64) -> Result<Staging, ImageError> {
+        let kept = STAGING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(kept) = kept {
+            if kept.size >= size {
+                return Ok(kept);
+            }
+            GpuImage::drop_staging(h, kept.buffer, kept.memory);
+        }
+        let size = size.max(16 << 20).next_power_of_two();
+        let (buffer, memory, mapped) = GpuImage::staging(h, size)?;
+        Ok(Staging {
+            buffer,
+            memory,
+            mapped,
+            size,
+        })
     }
-    let (buffer, memory, mapped) = GpuImage::staging(h, deferred.bytes.len().max(1) as u64)?;
-    // SAFETY: `mapped` is a mapping of at least `bytes.len()` bytes.
-    unsafe { std::ptr::copy_nonoverlapping(deferred.bytes.as_ptr(), mapped, deferred.bytes.len()) };
-    let result = submit_on(h, |device, command| {
-        let layouts: Vec<vk::ImageMemoryBarrier> = deferred
-            .layouts
-            .iter()
-            .map(|(image, range)| general_barrier(*image, *range))
-            .collect();
-        if !layouts.is_empty() {
-            // SAFETY: recording into a command buffer `submit_on` made; the images are alive.
-            unsafe {
+
+    /// Keeps the buffer for the next uploads, once the GPU is done copying from it.
+    pub fn give_back(self, h: &Handles) {
+        if self.size > KEEP_STAGING {
+            GpuImage::drop_staging(h, self.buffer, self.memory);
+            return;
+        }
+        let mut kept = STAGING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(old) = kept.replace(self) {
+            GpuImage::drop_staging(h, old.buffer, old.memory);
+        }
+    }
+}
+
+/// The uploads gathered since `gather_uploads`, taken: gathering stops and they go up with `record_gathered`.
+pub struct Gathered(Option<Deferred>);
+
+pub fn take_gathered() -> Gathered {
+    Gathered(
+        DEFERRED
+            .with(|d| d.borrow_mut().take())
+            .filter(|d| !(d.copies.is_empty() && d.layouts.is_empty())),
+    )
+}
+
+/// Records the gathered uploads at the start of `command`, before anything that samples the images. The staging
+/// buffer returned must be given back once the GPU has run the command buffer.
+pub fn record_gathered(
+    h: &Handles,
+    command: vk::CommandBuffer,
+    gathered: Gathered,
+) -> Result<Option<Staging>, ImageError> {
+    let Some(deferred) = gathered.0 else {
+        return Ok(None);
+    };
+    let staging = Staging::take(h, deferred.bytes.len().max(1) as u64)?;
+    // SAFETY: `mapped` is a mapping of at least `bytes.len()` bytes, not in use by the GPU.
+    unsafe {
+        std::ptr::copy_nonoverlapping(deferred.bytes.as_ptr(), staging.mapped, deferred.bytes.len())
+    };
+    record_copies(&h.device, command, staging.buffer, &deferred);
+    // SAFETY: as in `record_copies`; makes the copies visible to the commands after them.
+    unsafe {
+        h.device.cmd_pipeline_barrier(
+            command,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::DependencyFlags::empty(),
+            &[vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)],
+            &[],
+            &[],
+        );
+    }
+    Ok(Some(staging))
+}
+
+fn record_copies(
+    device: &ash::Device,
+    command: vk::CommandBuffer,
+    buffer: vk::Buffer,
+    deferred: &Deferred,
+) {
+    let layouts: Vec<vk::ImageMemoryBarrier> = deferred
+        .layouts
+        .iter()
+        .map(|(image, range)| general_barrier(*image, *range))
+        .collect();
+    if !layouts.is_empty() {
+        // SAFETY: recording into a command buffer being recorded; the images are alive.
+        unsafe {
+            device.cmd_pipeline_barrier(
+                command,
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &layouts,
+            );
+        }
+    }
+    let barrier = [vk::MemoryBarrier::default()
+        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+        .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)];
+    for (i, (image, regions)) in deferred.copies.iter().enumerate() {
+        // SAFETY: recording into a command buffer being recorded; the buffer and images are alive, and the
+        // barrier orders copies to an image uploaded twice.
+        unsafe {
+            if i > 0 {
                 device.cmd_pipeline_barrier(
                     command,
-                    vk::PipelineStageFlags::TOP_OF_PIPE,
-                    vk::PipelineStageFlags::ALL_COMMANDS,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::TRANSFER,
                     vk::DependencyFlags::empty(),
+                    &barrier,
                     &[],
                     &[],
-                    &layouts,
                 );
             }
+            device.cmd_copy_buffer_to_image(command, buffer, *image, vk::ImageLayout::GENERAL, regions);
         }
-        let barrier = [vk::MemoryBarrier::default()
-            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-            .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)];
-        for (i, (image, regions)) in deferred.copies.iter().enumerate() {
-            // SAFETY: recording into a command buffer `submit_on` made; the buffer and images are alive, and the
-            // barrier orders copies to an image uploaded twice.
-            unsafe {
-                if i > 0 {
-                    device.cmd_pipeline_barrier(
-                        command,
-                        vk::PipelineStageFlags::TRANSFER,
-                        vk::PipelineStageFlags::TRANSFER,
-                        vk::DependencyFlags::empty(),
-                        &barrier,
-                        &[],
-                        &[],
-                    );
-                }
-                device.cmd_copy_buffer_to_image(
-                    command,
-                    buffer,
-                    *image,
-                    vk::ImageLayout::GENERAL,
-                    regions,
-                );
-            }
-        }
+    }
+}
+
+/// Sends the uploads gathered since `gather_uploads` in one submission, waits for it, and stops gathering.
+pub fn flush_uploads(h: &Handles) -> Result<(), ImageError> {
+    let Gathered(Some(deferred)) = take_gathered() else {
+        return Ok(());
+    };
+    let staging = Staging::take(h, deferred.bytes.len().max(1) as u64)?;
+    // SAFETY: `mapped` is a mapping of at least `bytes.len()` bytes, not in use by the GPU.
+    unsafe {
+        std::ptr::copy_nonoverlapping(deferred.bytes.as_ptr(), staging.mapped, deferred.bytes.len())
+    };
+    let result = submit_on(h, |device, command| {
+        record_copies(device, command, staging.buffer, &deferred)
     });
-    GpuImage::drop_staging(h, buffer, memory);
+    staging.give_back(h);
     result
 }
 
@@ -693,12 +791,16 @@ impl GpuImage {
     }
 
     /// Releases the image and its memory once the GPU is done with it.
+    /// The caller promises no work still uses the image.
     pub fn destroy(self, h: &Handles) {
-        // SAFETY: the caller promises no work still uses the image.
-        unsafe {
-            h.device.destroy_image(self.image, None);
-            h.device.free_memory(self.memory, None);
-        }
+        crate::memory::reaper::reap(
+            &h.device,
+            crate::memory::reaper::Retired {
+                images: vec![self.image],
+                buffers: Vec::new(),
+                memory: vec![self.memory],
+            },
+        );
         h.budget.release(&self.grant);
     }
 

@@ -462,6 +462,7 @@ impl AddressSpace {
                 .instance
                 .get_physical_device_memory_properties(handles.physical)
         };
+        reaper::open(&handles.device);
         let mut space = AddressSpace {
             h: handles,
             host,
@@ -1201,15 +1202,14 @@ impl AddressSpace {
     /// Frees what unbinding and rebuilding retired. Call it when the GPU is done with all work submitted before
     /// the unmapping, for instance after a frame's fence.
     pub fn reclaim(&mut self) {
-        // SAFETY: the caller promises the GPU no longer uses the retired objects.
-        unsafe {
-            for buffer in self.retired_buffers.drain(..) {
-                self.h.device.destroy_buffer(buffer, None);
-            }
-            for memory in self.retired_memory.drain(..) {
-                self.h.device.free_memory(memory, None);
-            }
-        }
+        reaper::reap(
+            &self.h.device,
+            reaper::Retired {
+                images: Vec::new(),
+                buffers: std::mem::take(&mut self.retired_buffers),
+                memory: std::mem::take(&mut self.retired_memory),
+            },
+        );
         let freed = self
             .retired_grants
             .iter()
@@ -1250,6 +1250,7 @@ impl Drop for AddressSpace {
             }
         }
         self.reclaim();
+        reaper::close(&self.h.device);
     }
 }
 
@@ -1260,6 +1261,7 @@ mod budget_tests;
 #[cfg(test)]
 mod cold_tests;
 pub mod hooks;
+pub mod reaper;
 #[cfg(test)]
 mod probe;
 #[cfg(test)]

@@ -76,3 +76,7 @@ unsafe_code = "deny"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+
+[profile.release]
+# Function names and lines for the LEONIDA_PROFILE sampler's stacks; the code is the same.
+debug = "line-tables-only"

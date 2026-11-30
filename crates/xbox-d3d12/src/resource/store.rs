@@ -1139,6 +1139,7 @@ impl Resources {
                     .map(|&(_, id)| id),
             );
         }
+        GPU_HITS.fetch_add(hit.len() as u64, std::sync::atomic::Ordering::Relaxed);
         if !host_written.is_empty() {
             let host_written = merged_ranges(host_written.to_vec());
             let sampled = || {
@@ -1181,6 +1182,10 @@ impl Resources {
             drop(space);
             let host_written = &host_written[..];
             self.note_host_refresh(host_written, &from_host);
+            HOST_HITS.fetch_add(
+                from_host.iter().filter(|id| !hit.contains(id)).count() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
             hit.extend(from_host);
         }
         hit.into_iter()
@@ -1447,6 +1452,17 @@ impl Batch {
 }
 
 static TEXTURE_READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Textures made again for memory the GPU wrote, and for memory the host wrote.
+static GPU_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static HOST_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Textures made again over GPU-written and host-written memory since the last call.
+pub fn take_written_hits() -> (u64, u64) {
+    (
+        GPU_HITS.swap(0, std::sync::atomic::Ordering::Relaxed),
+        HOST_HITS.swap(0, std::sync::atomic::Ordering::Relaxed),
+    )
+}
 static IMAGE_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static READ_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 

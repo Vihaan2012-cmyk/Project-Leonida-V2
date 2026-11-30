@@ -93,7 +93,10 @@ impl Executor for AssemblyExecutor {
                     com::note_once(format!("LEONIDA_CHECKPOINTS: markers: {markers}"));
                 }
                 if let Some(fault) = crate::execute::checkpoints::fault() {
-                    com::note_once(format!("LEONIDA_CHECKPOINTS: the device fault: {fault}"));
+                    let heap = self.asm.resources().space().heap_base();
+                    com::note_once(format!(
+                        "LEONIDA_CHECKPOINTS: the device fault: {fault} (game address = fault address - {heap:#x})"
+                    ));
                 }
             }
         }
@@ -964,14 +967,12 @@ impl Assembly {
         let host = hosting.elapsed();
         let rewriting = Instant::now();
         resources.refresh_written_in(&ranges);
+        let written_in = rewriting.elapsed();
         resources.refresh_small();
+        let small = rewriting.elapsed() - written_in;
         let handles = resources.space().handles().clone();
-        if let Err(e) = crate::resource::image::flush_uploads(&handles) {
-            com::note_once(format!(
-                "textures read from memory could not be uploaded: {e}"
-            ));
-        }
         let rewritten = rewriting.elapsed();
+        let flushed = rewritten - written_in - small;
         if let Some(filter) = &filter {
             self.filter_uploads(filter, &resources, lists);
         }
@@ -990,6 +991,7 @@ impl Assembly {
             .collect();
         drop(context);
         let convert = lap(&mut mark);
+        let commands: usize = converted.iter().map(|c| c.commands.len()).sum();
         {
             let hidden = hooks::content_filter();
             let swap = |texture: &Resource| -> Option<ResourceId> {
@@ -1040,8 +1042,17 @@ impl Assembly {
         let mut submission = Submission::new(self, pool);
         let mut uploaded = 0;
         let recording = Instant::now();
+        // Taken only now: textures first named by the conversion and the descriptor tables go up with the rest.
+        let gathered = crate::resource::image::take_gathered();
+        let mut staging = None;
         let sent = (|| -> Result<(), vk::Result> {
             let mut cb = submission.begin()?;
+            match crate::resource::image::record_gathered(&handles, cb, gathered) {
+                Ok(kept) => staging = kept,
+                Err(e) => com::note_once(format!(
+                    "textures read from memory could not be uploaded: {e}"
+                )),
+            }
             self.record_initial_states(&resources, cb);
             crate::execute::gpu_timer::start(&self.gpu.ctx.device, &self.gpu.ctx.properties, cb);
             let at = crate::execute::gpu_timer::begin(&self.gpu.ctx.device, cb, || {
@@ -1083,6 +1094,10 @@ impl Assembly {
         if let Err(e) = sent {
             drop(space);
             drop(resources);
+            drop(submission);
+            if let Some(staging) = staging {
+                staging.give_back(&handles);
+            }
             for note in report {
                 com::note_once(note);
             }
@@ -1099,6 +1114,9 @@ impl Assembly {
         exec.spare = spare;
         let mut mark = Instant::now();
         submission.wait(fence)?;
+        if let Some(staging) = staging {
+            staging.give_back(&handles);
+        }
         let gpu = lap(&mut mark);
         crate::execute::gpu_timer::finish(&self.gpu.ctx.device, gpu.as_secs_f64() * 1e3);
         drop(space);
@@ -1145,6 +1163,10 @@ impl Assembly {
         t.feedback += feedback;
         t.stale += stale;
         t.reclaim += reclaim;
+        t.written_in += written_in;
+        t.small += small;
+        t.flushed += flushed;
+        t.commands += commands as u64;
         t.total += begun.elapsed();
         let noted = *exec.timings_noted.get_or_insert_with(Instant::now);
         if noted.elapsed() >= TIMINGS_EVERY {
