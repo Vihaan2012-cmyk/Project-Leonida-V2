@@ -93,6 +93,9 @@ impl ViewCache {
 
     /// Destroys every view of `image`, which is about to be destroyed; the GPU must be done with them.
     pub fn forget(&self, image: vk::Image) {
+        if keep_views() {
+            return;
+        }
         let gone = self
             .views
             .lock()
@@ -119,4 +122,11 @@ impl Drop for ViewCache {
             unsafe { self.device.destroy_image_view(view, None) };
         }
     }
+}
+
+/// `LEONIDA_KEEP_VIEWS=1`: views of images let go are never destroyed, for telling whether a device loss comes from
+/// a descriptor naming a destroyed view.
+fn keep_views() -> bool {
+    static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *KEEP.get_or_init(|| std::env::var("LEONIDA_KEEP_VIEWS").is_ok_and(|v| v == "1"))
 }
