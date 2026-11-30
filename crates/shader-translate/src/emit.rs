@@ -1465,22 +1465,28 @@ impl Emitter {
         self.load(ptr)
     }
 
-    /// `address`, or 0 when it is at or above [`WINDOW_LIMIT`], past anything the console maps: a program that
-    /// computed one there (from a descriptor this layer has wrong, or memory nothing wrote yet) read past the end of
-    /// the window, the GPU faulted (`READ_INVALID`) and the device was lost. Address 0 of the window is an unbound
-    /// page, which reads as zero.
-    fn guarded(&mut self, address: Word) -> Result<Word, EmitError> {
+    /// `address`, or 0 when an access of `bytes` bytes there would reach [`WINDOW_LIMIT`], past anything the console
+    /// maps: a program that computed one there (from a descriptor this layer has wrong, or memory nothing wrote yet)
+    /// read past the end of the window, the GPU faulted (`READ_INVALID`) and the device was lost. Address 0 of the
+    /// window is an unbound page, which reads as zero and drops writes.
+    fn guarded(&mut self, address: Word, bytes: u64) -> Result<Word, EmitError> {
         let (u64_, bool_) = (self.t.u64_, self.t.bool_);
-        let limit = self.u64c(WINDOW_LIMIT);
+        let limit = self.u64c(WINDOW_LIMIT - bytes + 1);
         let inside = ok(self.b.u_less_than(bool_, None, address, limit))?;
         let zero = self.u64c(0);
         ok(self.b.select(u64_, None, inside, address, zero))
     }
 
+    /// The length in words of the runtime array in storage block `block`.
+    pub(super) fn words_in(&mut self, block: Word) -> Result<Word, EmitError> {
+        let u32_ = self.t.u32_;
+        ok(self.b.array_length(u32_, None, block, 0))
+    }
+
     fn heap_pointer(&mut self, address: Word) -> Result<Word, EmitError> {
         let u64_ = self.t.u64_;
         let base = self.heap.expect("heap mode");
-        let address = self.guarded(address)?;
+        let address = self.guarded(address, 4)?;
         let sum = ok(self.b.i_add(u64_, None, base, address))?;
         let ptr = self.t.ptr_heap_u32;
         ok(self.b.convert_u_to_ptr(ptr, None, sum))
@@ -1521,7 +1527,7 @@ impl Emitter {
                     ok(self.b.i_add(u64_, None, base, offset))?
                 };
                 let heap = self.heap.expect("heap mode");
-                let address = self.guarded(address)?;
+                let address = self.guarded(address, 16)?;
                 let sum = ok(self.b.i_add(u64_, None, heap, address))?;
                 let pointer = ok(self.b.convert_u_to_ptr(self.t.ptr_heap_uvec4, None, sum))?;
                 let vector = ok(self.b.load(
