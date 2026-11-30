@@ -924,6 +924,7 @@ impl Assembly {
         let filter = hooks::content_filter();
         let mut resources = self.resources();
         let materializing = Instant::now();
+        crate::resource::image::gather_uploads();
         self.materialize_used(&mut resources, lists);
         self.refresh_placed_textures(&resources, lists);
         let materialize = materializing.elapsed();
@@ -976,6 +977,12 @@ impl Assembly {
         let rewriting = Instant::now();
         resources.refresh_written_in(&ranges);
         resources.refresh_small();
+        let handles = resources.space().handles().clone();
+        if let Err(e) = crate::resource::image::flush_uploads(&handles) {
+            com::note_once(format!(
+                "textures read from memory could not be uploaded: {e}"
+            ));
+        }
         let rewritten = rewriting.elapsed();
         if let Some(filter) = &filter {
             self.filter_uploads(filter, &resources, lists);

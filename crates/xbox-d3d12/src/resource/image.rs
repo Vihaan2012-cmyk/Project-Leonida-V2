@@ -10,6 +10,73 @@ use super::desc::{Dimension, ResourceDesc};
 use crate::descriptor::format::{Format, Kind};
 use crate::memory::{Class, Grant, Handles, Placement, Request};
 
+/// Offsets of uploaded parts are multiples of every texel and block size there is (1 to 16 bytes, and 12).
+const ALIGN: usize = 48;
+/// Deferred texel bytes held before they are sent.
+const DEFERRED_BYTES: usize = 256 << 20;
+
+/// Texel uploads gathered on this thread to go up in one submission (`gather_uploads`, `flush_uploads`).
+#[derive(Default)]
+struct Deferred {
+    bytes: Vec<u8>,
+    copies: Vec<(vk::Image, Vec<vk::BufferImageCopy>)>,
+}
+
+thread_local! {
+    static DEFERRED: std::cell::RefCell<Option<Deferred>> = const { std::cell::RefCell::new(None) };
+}
+
+/// From now on this thread's texture uploads wait for `flush_uploads` and go up together: a submission read a
+/// hundred textures from memory, each with its own staging buffer, submission and wait. The images must outlive
+/// the flush.
+pub fn gather_uploads() {
+    DEFERRED.with(|d| *d.borrow_mut() = Some(Deferred::default()));
+}
+
+/// Sends the uploads gathered since `gather_uploads` in one submission, waits for it, and stops gathering.
+pub fn flush_uploads(h: &Handles) -> Result<(), ImageError> {
+    let Some(deferred) = DEFERRED.with(|d| d.borrow_mut().take()) else {
+        return Ok(());
+    };
+    if deferred.copies.is_empty() {
+        return Ok(());
+    }
+    let (buffer, memory, mapped) = GpuImage::staging(h, deferred.bytes.len().max(1) as u64)?;
+    // SAFETY: `mapped` is a mapping of at least `bytes.len()` bytes.
+    unsafe { std::ptr::copy_nonoverlapping(deferred.bytes.as_ptr(), mapped, deferred.bytes.len()) };
+    let result = submit_on(h, |device, command| {
+        let barrier = [vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)];
+        for (i, (image, regions)) in deferred.copies.iter().enumerate() {
+            // SAFETY: recording into a command buffer `submit_on` made; the buffer and images are alive, and the
+            // barrier orders copies to an image uploaded twice.
+            unsafe {
+                if i > 0 {
+                    device.cmd_pipeline_barrier(
+                        command,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::DependencyFlags::empty(),
+                        &barrier,
+                        &[],
+                        &[],
+                    );
+                }
+                device.cmd_copy_buffer_to_image(
+                    command,
+                    buffer,
+                    *image,
+                    vk::ImageLayout::GENERAL,
+                    regions,
+                );
+            }
+        }
+    });
+    GpuImage::drop_staging(h, buffer, memory);
+    result
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ImageError {
     #[error("Vulkan call failed: {0}")]
@@ -361,46 +428,7 @@ impl GpuImage {
         h: &Handles,
         record: impl FnOnce(&ash::Device, vk::CommandBuffer),
     ) -> Result<(), ImageError> {
-        let device = &h.device;
-        // SAFETY: the pool, command buffer and fence are made and destroyed here; the queue is used under its
-        // lock and waited on.
-        unsafe {
-            let pool = device.create_command_pool(
-                &vk::CommandPoolCreateInfo::default().queue_family_index(h.queue_family),
-                None,
-            )?;
-            let result = (|| {
-                let command = device.allocate_command_buffers(
-                    &vk::CommandBufferAllocateInfo::default()
-                        .command_pool(pool)
-                        .command_buffer_count(1),
-                )?[0];
-                device.begin_command_buffer(
-                    command,
-                    &vk::CommandBufferBeginInfo::default()
-                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
-                )?;
-                record(device, command);
-                device.end_command_buffer(command)?;
-                let fence = device.create_fence(&vk::FenceCreateInfo::default(), None)?;
-                let commands = [command];
-                let submitted = {
-                    let _guard = h.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
-                    device.queue_submit(
-                        h.queue,
-                        &[vk::SubmitInfo::default().command_buffers(&commands)],
-                        fence,
-                    )
-                };
-                let waited =
-                    submitted.and_then(|()| device.wait_for_fences(&[fence], true, u64::MAX));
-                device.destroy_fence(fence, None);
-                waited
-            })();
-            device.destroy_command_pool(pool, None);
-            result?;
-        }
-        Ok(())
+        submit_on(h, record)
     }
 
     fn check(&self, mip: u32, layer: u32) -> Result<(), ImageError> {
@@ -506,14 +534,15 @@ impl GpuImage {
         if self.samples > 1 || parts.is_empty() {
             return Ok(());
         }
-        // Offsets are multiples of every texel and block size there is (1 to 16 bytes, and 12).
-        const ALIGN: usize = 48;
         let mut offsets = Vec::with_capacity(parts.len());
         let mut total = 0usize;
         for (mip, layer, rows) in parts {
             self.check(*mip, *layer)?;
             offsets.push(total);
             total = (total + rows.len()).next_multiple_of(ALIGN);
+        }
+        if self.defer(h, parts, total)? {
+            return Ok(());
         }
         let (buffer, memory, mapped) = Self::staging(h, total.max(1) as u64)?;
         for ((_, _, rows), &at) in parts.iter().zip(&offsets) {
@@ -550,6 +579,53 @@ impl GpuImage {
         });
         Self::drop_staging(h, buffer, memory);
         result
+    }
+
+    /// Adds the parts to this thread's deferred uploads when they are being gathered (`gather_uploads`); false
+    /// when they are not, and the caller uploads them now.
+    fn defer(
+        &self,
+        h: &Handles,
+        parts: &[(u32, u32, Vec<u8>)],
+        total: usize,
+    ) -> Result<bool, ImageError> {
+        let full = DEFERRED.with(|d| {
+            d.borrow()
+                .as_ref()
+                .map(|d| !d.copies.is_empty() && d.bytes.len() + total > DEFERRED_BYTES)
+        });
+        match full {
+            None => return Ok(false),
+            Some(true) => {
+                flush_uploads(h)?;
+                gather_uploads();
+            }
+            Some(false) => {}
+        }
+        DEFERRED.with(|d| {
+            let mut d = d.borrow_mut();
+            let d = d.as_mut().expect("gathering");
+            let mut regions = Vec::with_capacity(parts.len());
+            for (mip, layer, rows) in parts {
+                let at = d.bytes.len();
+                d.bytes.extend_from_slice(rows);
+                d.bytes.resize(d.bytes.len().next_multiple_of(ALIGN), 0);
+                regions.push(
+                    vk::BufferImageCopy::default()
+                        .buffer_offset(at as u64)
+                        .image_subresource(
+                            vk::ImageSubresourceLayers::default()
+                                .aspect_mask(self.aspect)
+                                .mip_level(*mip)
+                                .base_array_layer(*layer)
+                                .layer_count(1),
+                        )
+                        .image_extent(self.mip_extent(*mip)),
+                );
+            }
+            d.copies.push((self.image, regions));
+        });
+        Ok(true)
     }
 
     /// Reads one subresource back as tightly packed rows of blocks; `bytes` is how many.
@@ -606,4 +682,50 @@ impl GpuImage {
     pub fn device_local(&self) -> bool {
         self.grant.placement == Placement::DeviceLocal
     }
+}
+
+/// Records into a one-time command buffer on the handles' queue, and waits.
+fn submit_on(
+    h: &Handles,
+    record: impl FnOnce(&ash::Device, vk::CommandBuffer),
+) -> Result<(), ImageError> {
+    let device = &h.device;
+    // SAFETY: the pool, command buffer and fence are made and destroyed here; the queue is used under its
+    // lock and waited on.
+    unsafe {
+        let pool = device.create_command_pool(
+            &vk::CommandPoolCreateInfo::default().queue_family_index(h.queue_family),
+            None,
+        )?;
+        let result = (|| {
+            let command = device.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(pool)
+                    .command_buffer_count(1),
+            )?[0];
+            device.begin_command_buffer(
+                command,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )?;
+            record(device, command);
+            device.end_command_buffer(command)?;
+            let fence = device.create_fence(&vk::FenceCreateInfo::default(), None)?;
+            let commands = [command];
+            let submitted = {
+                let _guard = h.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
+                device.queue_submit(
+                    h.queue,
+                    &[vk::SubmitInfo::default().command_buffers(&commands)],
+                    fence,
+                )
+            };
+            let waited = submitted.and_then(|()| device.wait_for_fences(&[fence], true, u64::MAX));
+            device.destroy_fence(fence, None);
+            waited
+        })();
+        device.destroy_command_pool(pool, None);
+        result?;
+    }
+    Ok(())
 }
