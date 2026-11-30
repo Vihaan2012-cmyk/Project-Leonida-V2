@@ -1307,12 +1307,17 @@ impl Resources {
         let written = merged_ranges(self.space().take_cold_writes());
         let mut hit = BTreeSet::new();
         if !written.is_empty() {
+            // Every texture read from memory, as before the sampled index: one only in the index when it detiles
+            // for sampling, and the loading screen's layers were read from memory without being in it.
             let detiled = self.detiled.lock().unwrap_or_else(PoisonError::into_inner);
             hit.extend(
-                self.sampled
-                    .overlapping(&written)
-                    .filter(|key| detiled.contains(key))
-                    .map(|(_, id)| id),
+                detiled
+                    .iter()
+                    .filter(|(memory, id)| {
+                        let size = self.items.get(id).map_or(0, |r| r.size);
+                        overlaps(&written, *memory, memory + size)
+                    })
+                    .map(|&(_, id)| id),
             );
         }
         GPU_HITS.fetch_add(hit.len() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -1778,7 +1783,6 @@ fn merged_ranges(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
 }
 
 /// Whether `lo..hi` overlaps any of `sorted` (from `merged_ranges`).
-#[cfg(test)]
 fn overlaps(sorted: &[(u64, u64)], lo: u64, hi: u64) -> bool {
     let at = sorted.partition_point(|&(_, end)| end <= lo);
     sorted.get(at).is_some_and(|&(start, _)| start < hi)
