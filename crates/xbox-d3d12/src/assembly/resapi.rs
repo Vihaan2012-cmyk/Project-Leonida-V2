@@ -361,6 +361,7 @@ impl Assembly {
         if let Some(image) = image
             && !resources.image_is_shared(id)
         {
+            self.bindless.audit_destroyed(image, "released");
             self.views.forget(image);
         }
         let _ = resources.destroy(id);
