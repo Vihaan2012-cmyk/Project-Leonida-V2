@@ -118,7 +118,11 @@ mod imp {
         result
     }
 
-    unsafe extern "win64" fn wait_single_ex(handle: Handle, milliseconds: u32, alertable: i32) -> u32 {
+    unsafe extern "win64" fn wait_single_ex(
+        handle: Handle,
+        milliseconds: u32,
+        alertable: i32,
+    ) -> u32 {
         if milliseconds == 0 {
             // SAFETY: the program's arguments, passed on unchanged.
             return unsafe { WaitForSingleObjectEx(handle, 0, alertable) };
@@ -181,7 +185,13 @@ mod imp {
         // SAFETY: the program's arguments, passed on unchanged.
         let result =
             unsafe { WaitForMultipleObjectsEx(count, handles, wait_all, milliseconds, alertable) };
-        finish("WaitForMultipleObjectsEx", &list, milliseconds, start, result);
+        finish(
+            "WaitForMultipleObjectsEx",
+            &list,
+            milliseconds,
+            start,
+            result,
+        );
         result
     }
 

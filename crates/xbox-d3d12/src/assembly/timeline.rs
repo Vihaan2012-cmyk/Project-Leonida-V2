@@ -2,7 +2,8 @@
 //!
 //! The value the title reads and waits on lives in host memory (`HostTimeline`: the console hands out the address of
 //! the completed value, which the title polls), and each change is mirrored into a timeline semaphore so work that
-//! is ordered on the GPU can wait on the fence. Executing a list returns only once the GPU has finished it, so a
+//! is ordered on the GPU can wait on the fence (once something asks for the semaphore; a `vkSignalSemaphore` per
+//! `Signal` that nothing waits on only costs the queue's worker a driver call). Executing a list returns only once the GPU has finished it, so a
 //! `Signal` queued behind it is ordered after its work.
 
 use std::sync::Arc;
@@ -16,6 +17,8 @@ pub struct VkTimeline {
     device: ash::Device,
     semaphore: vk::Semaphore,
     mirrored: AtomicU64,
+    /// Set by the first `semaphore()` call; until then nothing waits on the semaphore, so values are not mirrored.
+    wanted: AtomicBool,
     host: HostTimeline,
 }
 
@@ -37,12 +40,16 @@ impl VkTimeline {
             device: device.clone(),
             semaphore,
             mirrored: AtomicU64::new(initial),
+            wanted: AtomicBool::new(false),
             host: HostTimeline::new(initial),
         })
     }
 
     /// The semaphore that follows this fence's value, for GPU work that waits on it.
     pub fn semaphore(&self) -> vk::Semaphore {
+        if !self.wanted.swap(true, Ordering::AcqRel) {
+            self.mirror(self.host.value());
+        }
         self.semaphore
     }
 
@@ -72,7 +79,9 @@ impl Timeline for VkTimeline {
 
     fn signal(&self, value: u64) {
         self.host.signal(value);
-        self.mirror(value);
+        if self.wanted.load(Ordering::Acquire) {
+            self.mirror(value);
+        }
     }
 
     fn wait(&self, value: u64, abort: &AtomicBool) -> bool {

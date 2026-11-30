@@ -214,30 +214,67 @@ pub struct Queue {
     started: Instant,
 }
 
+/// The most lists one submission takes when queued work is merged.
+const BATCH_LISTS: usize = 64;
+
+/// Whether submissions with only fence signals between them are run as one; `LEONIDA_QUEUE_BATCH=0` keeps each
+/// signal's position, so a fence is signalled right after the lists before it.
+fn bridging_signals() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LEONIDA_QUEUE_BATCH").map_or(true, |v| v != "0"))
+}
+
 fn run_worker(
     rx: Receiver<Op>,
     executor: Arc<dyn Executor>,
     info: QueueInfo,
     abort: Arc<AtomicBool>,
 ) {
+    run_worker_with(rx, executor, info, abort, bridging_signals());
+}
+
+fn run_worker_with(
+    rx: Receiver<Op>,
+    executor: Arc<dyn Executor>,
+    info: QueueInfo,
+    abort: Arc<AtomicBool>,
+    bridge: bool,
+) {
     let mut next = None;
     while let Some(op) = next.take().or_else(|| rx.recv().ok()) {
         match op {
             Op::Execute(mut lists) => {
-                // Lists the title executed one call after another with nothing between them run as one submission:
-                // each submission waits for the GPU, and the world's frames were made of a score of them.
-                while let Ok(more) = rx.try_recv() {
-                    match more {
-                        Op::Execute(further) => lists.extend(further),
-                        other => {
+                // Lists the title executed one call after another run as one submission: each submission waits for
+                // the GPU, and the world's frames were made of a score of them. With `bridge` the fence signals the
+                // title queued between them (one per `ExecuteCommandLists`) do not split them either; they run, in
+                // order, once the merged lists are done, which only holds a fence back past work queued behind it.
+                let mut signals = Vec::new();
+                while lists.len() < BATCH_LISTS {
+                    match rx.try_recv() {
+                        Ok(Op::Execute(further)) => lists.extend(further),
+                        Ok(Op::Signal(timeline, value)) if bridge => {
+                            signals.push((timeline, value))
+                        }
+                        Ok(other) => {
                             next = Some(other);
                             break;
                         }
+                        Err(_) => break,
                     }
                 }
                 let started = wait_trace::now();
                 executor.execute(&info, &lists);
-                wait_trace::slow_op(info.id, "Execute", started, || format!("{} lists", lists.len()));
+                wait_trace::slow_op(info.id, "Execute", started, || {
+                    format!(
+                        "{} lists, {} fence signals held behind them",
+                        lists.len(),
+                        signals.len()
+                    )
+                });
+                for (timeline, value) in signals {
+                    timeline.signal(value);
+                    wait_trace::signal_ran(timeline_id(&timeline), value);
+                }
             }
             Op::Signal(timeline, value) => {
                 timeline.signal(value);
@@ -251,7 +288,11 @@ fn run_worker(
                 wait_trace::slow_op(info.id, "Wait", started, || format!("for value {value}"));
             }
             Op::Tiles(call) => executor.tile_mappings(&info, *call),
-            Op::Custom(f) => f(),
+            Op::Custom(f) => {
+                let started = wait_trace::now();
+                f();
+                wait_trace::slow_op(info.id, "a queued call (PresentX)", started, String::new);
+            }
             Op::Flush(done) => {
                 let _ = done.send(());
             }
@@ -764,7 +805,10 @@ unsafe extern "win64" fn f_creation_flags(this: *mut c_void) -> u32 {
 /// Console slot 12: the address of the completed value, which the title reads directly.
 unsafe extern "win64" fn f_completed_value_address(this: *mut c_void) -> *const u64 {
     // SAFETY: a fence of this layer; the cell lives as long as the fence.
-    unsafe { state::<Fence>(this).timeline.cell().as_ptr() as *const u64 }
+    let fence = unsafe { state::<Fence>(this) };
+    let cell = fence.timeline.cell().as_ptr() as *const u64;
+    wait_trace::cell_handed_out(timeline_id(&fence.timeline), cell as usize);
+    cell
 }
 
 fn fence_vtable(core: &DeviceCore) -> *const usize {
@@ -788,3 +832,149 @@ fn fence_vtable(core: &DeviceCore) -> *const usize {
 /// What `E_NOTIMPL` is for in this file: methods the queue does not have are the trap's.
 #[allow(dead_code)]
 const _: u32 = E_NOTIMPL;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Log(Mutex<Vec<String>>);
+
+    impl Log {
+        fn push(&self, text: String) {
+            self.0.lock().unwrap().push(text);
+        }
+        fn lines(&self) -> Vec<String> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    struct Recorder(Arc<Log>);
+
+    impl Executor for Recorder {
+        fn execute(&self, _queue: &QueueInfo, lists: &[Arc<CommandStream>]) {
+            self.0.push(format!("execute {}", lists.len()));
+        }
+    }
+
+    fn lists(n: usize) -> Vec<Arc<CommandStream>> {
+        (0..n).map(|_| Arc::new(CommandStream::default())).collect()
+    }
+
+    fn fence(log: &Arc<Log>, value: u64) -> (Arc<dyn Timeline>, u64) {
+        let timeline: Arc<dyn Timeline> = Arc::new(HostTimeline::new(0));
+        let log = log.clone();
+        timeline.on_reached(value, Box::new(move || log.push(format!("signal {value}"))));
+        (timeline, value)
+    }
+
+    fn run(ops: Vec<Op>, bridge: bool, log: &Arc<Log>) {
+        let (tx, rx) = channel();
+        for op in ops {
+            tx.send(op).unwrap();
+        }
+        tx.send(Op::Shutdown).unwrap();
+        let info = QueueInfo {
+            id: 1,
+            queue_type: TYPE_DIRECT,
+            priority: 0,
+            flags: 0,
+            node_mask: 1,
+        };
+        run_worker_with(
+            rx,
+            Arc::new(Recorder(log.clone())),
+            info,
+            Arc::new(AtomicBool::new(false)),
+            bridge,
+        );
+    }
+
+    fn signal(log: &Arc<Log>, value: u64) -> Op {
+        let (timeline, value) = fence(log, value);
+        Op::Signal(timeline, value)
+    }
+
+    #[test]
+    fn signals_between_submissions_do_not_split_them() {
+        let log = Arc::new(Log::default());
+        let ops = vec![
+            Op::Execute(lists(2)),
+            signal(&log, 1),
+            Op::Execute(lists(3)),
+            signal(&log, 2),
+            Op::Execute(lists(1)),
+            signal(&log, 3),
+        ];
+        run(ops, true, &log);
+        assert_eq!(
+            log.lines(),
+            ["execute 6", "signal 1", "signal 2", "signal 3"]
+        );
+    }
+
+    #[test]
+    fn without_bridging_each_signal_follows_its_lists() {
+        let log = Arc::new(Log::default());
+        let ops = vec![
+            Op::Execute(lists(2)),
+            signal(&log, 1),
+            Op::Execute(lists(3)),
+            signal(&log, 2),
+        ];
+        run(ops, false, &log);
+        assert_eq!(
+            log.lines(),
+            ["execute 2", "signal 1", "execute 3", "signal 2"]
+        );
+    }
+
+    #[test]
+    fn a_wait_or_custom_op_ends_a_merged_submission_in_order() {
+        let log = Arc::new(Log::default());
+        let marker = log.clone();
+        let reached: Arc<dyn Timeline> = Arc::new(HostTimeline::new(5));
+        let ops = vec![
+            Op::Execute(lists(1)),
+            signal(&log, 1),
+            Op::Execute(lists(1)),
+            Op::Wait(reached, 5),
+            Op::Execute(lists(1)),
+            Op::Custom(Box::new(move || marker.push("present".into()))),
+            Op::Execute(lists(1)),
+            signal(&log, 2),
+        ];
+        run(ops, true, &log);
+        assert_eq!(
+            log.lines(),
+            [
+                "execute 2",
+                "signal 1",
+                "execute 1",
+                "present",
+                "execute 1",
+                "signal 2"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_merged_submission_takes_at_most_the_batch_size() {
+        let log = Arc::new(Log::default());
+        let ops: Vec<Op> = (0..BATCH_LISTS + 5)
+            .map(|_| Op::Execute(lists(1)))
+            .collect();
+        run(ops, true, &log);
+        assert_eq!(
+            log.lines(),
+            [format!("execute {BATCH_LISTS}"), "execute 5".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_signal_with_nothing_queued_behind_it_still_runs() {
+        let log = Arc::new(Log::default());
+        run(vec![Op::Execute(lists(1)), signal(&log, 9)], true, &log);
+        assert_eq!(log.lines(), ["execute 1", "signal 9"]);
+    }
+}

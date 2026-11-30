@@ -145,16 +145,29 @@ impl Tracker {
         });
     }
 
-    pub fn signal_ran(&mut self, fence: usize, value: u64, now: Duration) {
-        if let Some(log) = self.fences.get_mut(&fence)
-            && let Some(signal) = log
-                .signals
-                .iter_mut()
-                .rev()
-                .find(|s| s.value == value && s.ran.is_none())
-        {
-            signal.ran = Some(now);
-        }
+    /// The worker ran a `Signal`; a line when it ran `threshold` or more after the title queued it.
+    pub fn signal_ran(
+        &mut self,
+        fence: usize,
+        value: u64,
+        now: Duration,
+        threshold: Duration,
+    ) -> Option<String> {
+        let log = self.fences.get_mut(&fence)?;
+        let signal = log
+            .signals
+            .iter_mut()
+            .rev()
+            .find(|s| s.value == value && s.ran.is_none())?;
+        signal.ran = Some(now);
+        let held = now.saturating_sub(signal.queued);
+        (held >= threshold).then(|| {
+            format!(
+                "fence {fence:#x} signalled late: Signal({value}) on queue {} ran {:.1} ms after the title queued it",
+                signal.queue,
+                ms(held)
+            )
+        })
     }
 
     pub fn event_armed(
@@ -217,7 +230,9 @@ impl Tracker {
                         relative(s.queued, start)
                     ));
                     match s.ran {
-                        Some(ran) => text.push_str(&format!(", run by the worker {}", relative(ran, start))),
+                        Some(ran) => {
+                            text.push_str(&format!(", run by the worker {}", relative(ran, start)))
+                        }
                         None => text.push_str(", not run by the worker yet"),
                     }
                 }
@@ -245,7 +260,10 @@ impl Tracker {
     pub fn finished(&mut self, wait: &Wait<'_>, threshold: Duration) -> Vec<String> {
         let elapsed = wait.end.saturating_sub(wait.start);
         let mut out = Vec::new();
-        let stat = self.sites.entry((wait.kind, wait.site.unwrap_or(0))).or_default();
+        let stat = self
+            .sites
+            .entry((wait.kind, wait.site.unwrap_or(0)))
+            .or_default();
         stat.waits += 1;
         stat.total += elapsed;
         stat.longest = stat.longest.max(elapsed);
@@ -285,7 +303,11 @@ impl Tracker {
     }
 
     fn summary(&mut self) -> Option<String> {
-        let mut sites: Vec<_> = self.sites.iter().filter(|(_, s)| !s.total.is_zero()).collect();
+        let mut sites: Vec<_> = self
+            .sites
+            .iter()
+            .filter(|(_, s)| !s.total.is_zero())
+            .collect();
         if sites.is_empty() {
             return None;
         }
@@ -336,7 +358,10 @@ pub fn signal_queued(fence: usize, queue: u32, value: u64) {
 
 /// A queue's worker ran the `Signal`.
 pub fn signal_ran(fence: usize, value: u64) {
-    with(|t| t.signal_ran(fence, value, now()));
+    let threshold = Duration::from_millis(threshold_ms());
+    if let Some(Some(line)) = with(|t| t.signal_ran(fence, value, now(), threshold)) {
+        write(vec![line]);
+    }
 }
 
 /// `SetEventOnCompletion` armed `handle` for `value`.
@@ -347,6 +372,17 @@ pub fn event_armed(handle: usize, fence: usize, value: u64, completed: u64) {
 /// The fence reached the value and the runtime set the event.
 pub fn fence_event_set(handle: usize) {
     with(|t| t.fence_event_set(handle, now()));
+}
+
+/// The title asked for a fence's completed-value address, which it polls (with `Sleep(1)` between looks, or spinning).
+/// Noted for the first few fences, so the long `Sleep` sites in the summary can be tied to fences.
+pub fn cell_handed_out(fence: usize, cell: usize) {
+    static NOTED: AtomicU64 = AtomicU64::new(0);
+    if enabled() && NOTED.fetch_add(1, Ordering::Relaxed) < 32 {
+        com::note(format!(
+            "the title polls fence {fence:#x} through its completed-value address {cell:#x}"
+        ));
+    }
 }
 
 /// The title set an event or released a semaphore.
@@ -424,15 +460,32 @@ mod tests {
         let mut t = Tracker::default();
         t.event_armed(0x40, 0xf0, 7, 6, d(10));
         t.signal_queued(0xf0, 2, 7, d(12));
-        t.signal_ran(0xf0, 7, d(900));
+        t.signal_ran(0xf0, 7, d(900), d(100));
         t.fence_event_set(0x40, d(900));
         let lines = t.finished(&wait(&[0x40], 20, 901), d(100));
         assert_eq!(lines.len(), 1);
         let line = &lines[0];
         assert!(line.contains("for value 7"), "{line}");
-        assert!(line.contains("Signal(7) on queue 2 queued -8.0 ms"), "{line}");
+        assert!(
+            line.contains("Signal(7) on queue 2 queued -8.0 ms"),
+            "{line}"
+        );
         assert!(line.contains("run by the worker +880.0 ms"), "{line}");
         assert!(line.contains("event set +880.0 ms"), "{line}");
+    }
+
+    #[test]
+    fn a_signal_run_late_is_reported_and_a_prompt_one_is_not() {
+        let mut t = Tracker::default();
+        t.signal_queued(0xf0, 3, 4, d(10));
+        t.signal_queued(0xf0, 3, 5, d(10));
+        let late = t.signal_ran(0xf0, 4, d(450), d(100)).unwrap();
+        assert!(
+            late.contains("Signal(4) on queue 3 ran 440.0 ms after"),
+            "{late}"
+        );
+        assert_eq!(t.signal_ran(0xf0, 5, d(50), d(100)), None);
+        assert_eq!(t.signal_ran(0xf0, 5, d(900), d(100)), None);
     }
 
     #[test]
@@ -441,7 +494,11 @@ mod tests {
         t.event_armed(0x40, 0xf0, 9, 6, d(10));
         t.signal_queued(0xf0, 2, 7, d(12));
         let lines = t.finished(&wait(&[0x40], 20, 500), d(100));
-        assert!(lines[0].contains("no Signal for it queued yet"), "{}", lines[0]);
+        assert!(
+            lines[0].contains("no Signal for it queued yet"),
+            "{}",
+            lines[0]
+        );
         assert!(lines[0].contains("event not set yet"), "{}", lines[0]);
     }
 
@@ -460,14 +517,22 @@ mod tests {
         t.event_signalled(0x50, Some(0x99), d(300));
         t.event_signalled(0x50, Some(0x98), d(700));
         let lines = t.finished(&wait(&[0x50], 100, 701), d(100));
-        assert!(lines[0].contains("set or released 2 times, last +600.0 ms from image offset 0x98"), "{}", lines[0]);
+        assert!(
+            lines[0].contains("set or released 2 times, last +600.0 ms from image offset 0x98"),
+            "{}",
+            lines[0]
+        );
     }
 
     #[test]
     fn an_unknown_handle_is_said_to_be_unknown() {
         let mut t = Tracker::default();
         let lines = t.finished(&wait(&[0x60], 0, 300), d(100));
-        assert!(lines[0].contains("nobody signalled through SetEvent"), "{}", lines[0]);
+        assert!(
+            lines[0].contains("nobody signalled through SetEvent"),
+            "{}",
+            lines[0]
+        );
     }
 
     #[test]
@@ -488,7 +553,10 @@ mod tests {
         let lines = t.finished(&sleep(0x20, 12_000, 12_010), d(100));
         assert_eq!(lines.len(), 1);
         let line = &lines[0];
-        assert!(line.find("0x20").unwrap() < line.find("0x10").unwrap(), "{line}");
+        assert!(
+            line.find("0x20").unwrap() < line.find("0x10").unwrap(),
+            "{line}"
+        );
         assert!(line.contains("2 waits, 20 ms in all"), "{line}");
         assert!(t.sites.is_empty());
     }
